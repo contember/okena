@@ -78,6 +78,18 @@ impl Runtime {
             .max()
     }
 
+    /// A 429 cooldown can last until a weekly reset days away; the provider can lift
+    /// the limit sooner, so a reading with room in every window ends it.
+    fn clear_cooldown_with_room(&mut self, now: i64) {
+        let exhausted = [self.five_hour.as_ref(), self.seven_day.as_ref()]
+            .into_iter()
+            .flatten()
+            .any(|usage| usage.is_exhausted(now));
+        if !exhausted {
+            self.cooldown_until_ms = None;
+        }
+    }
+
     /// Room in the 5-hour window; an unknown window or one that has reset has room.
     fn has_session_room(&self, now: i64) -> bool {
         current(self.five_hour.as_ref(), now)
@@ -788,11 +800,15 @@ impl Accounts {
                     let sample = {
                         let mut state = self.state.lock();
                         if let Ok(account) = state.account(&id) {
+                            let polled_weekly = usage.seven_day.is_some();
                             // The 5-hour window is being phased out: an omitted one is gone,
                             // not unchanged.
                             account.runtime.five_hour = usage.five_hour;
                             account.runtime.seven_day =
                                 usage.seven_day.or(account.runtime.seven_day.take());
+                            if polled_weekly {
+                                account.runtime.clear_cooldown_with_room(now_ms());
+                            }
                             Some(usage_sample(account))
                         } else {
                             None

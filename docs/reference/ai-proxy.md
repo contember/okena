@@ -87,11 +87,13 @@ covers accounts added later.
   passed counts as empty until new usage arrives; its weekly reset counts as
   unknown.
 - **429**: the account cools down until the provider's reset time
-  (`anthropic-ratelimit-unified-reset`), else `retry-after`, else one minute,
-  and the request moves to the next permitted account. Each permitted account
-  is tried once per request, plus once more after its token refresh. When all
-  permitted accounts are limited, the provider's 429 is returned and `claude` waits and
-  retries itself; a project that must use A waits for A.
+  (`anthropic-ratelimit-unified-reset`), else `retry-after`, else one minute.
+  A usage poll that reports the weekly window and shows neither window at 100%
+  ends the cooldown early. The request moves to the next permitted account.
+  Each permitted account is tried once per request, plus once more after its
+  token refresh. When all permitted accounts are limited, the provider's 429 is
+  returned and `claude` waits and retries itself; a project that must use A
+  waits for A.
   When the proxy rejects a request locally, a known exhausted quota window
   includes the unified status, representative claim and reset headers that
   let Claude Code display the usage limit and resume time. They describe the
@@ -131,6 +133,10 @@ and its reset (**7d limit until …**), the activity view as **5h/7d limit
 reached**.
 **429 cooldown** means the provider returned 429 and the proxy is waiting before trying that
 account again. A 429 alone does not establish that either quota is at 100%.
+The provider can lift a limit before the reset it named, so a usage poll that
+reports the weekly window and shows neither window at 100% ends the cooldown
+early; a poll at 100% leaves the cooldown in place, and the full window keeps
+the account blocked until a later poll shows room.
 The activity view records these responses as HTTP 429 events separately from
 the account's current quota state.
 
@@ -384,7 +390,9 @@ headers. Response diagnostics additionally allow `x-ratelimit-*`,
   the policies.
 
 - Cooldown is per account, not per model: a weekly Opus limit also pauses Sonnet
-  requests on that account until the reported reset.
+  requests on that account until the next usage poll with room. The poll does
+  not report per-model limits, so after it each Opus request costs one more 429
+  and fails over, once per poll interval.
 - Accounts belong to the host that runs the daemon; a remote host has its own
   pool, managed through its own daemon.
 - Only the desktop has management UI; the `ai_proxy` action is available to any
