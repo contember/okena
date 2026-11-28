@@ -19,6 +19,7 @@ use okena_workspace::settings::{
     MAX_FONT_SIZE, MAX_LINE_HEIGHT, MAX_TERMINAL_CLOSE_GRACE_SECS, MAX_UI_FONT_SIZE, MIN_FONT_SIZE,
     MIN_LINE_HEIGHT, MIN_UI_FONT_SIZE,
 };
+#[cfg(feature = "gpui")]
 use okena_workspace::toast::ToastManager;
 
 /// Global settings wrapper for app-wide access
