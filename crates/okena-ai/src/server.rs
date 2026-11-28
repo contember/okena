@@ -1410,7 +1410,12 @@ mod tests {
         assert_eq!(selectable().await, None);
 
         poll(100.0, weekly_reset).await;
-        assert_eq!(selectable().await, None, "a full week keeps the cooldown");
+        assert_eq!(selectable().await, None);
+        let status = accounts.status(0, okena_core::ai_proxy::AiActivity::default());
+        assert!(
+            status.accounts[0].cooldown_until_ms.is_some(),
+            "a full week keeps the cooldown"
+        );
 
         // The provider lifted the limit within the same week.
         poll(0.0, weekly_reset).await;
