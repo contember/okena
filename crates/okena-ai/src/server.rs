@@ -1345,6 +1345,79 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn usage_poll_with_room_ends_a_429_cooldown_before_its_reset() {
+        use crate::accounts::Selection;
+
+        let dir = tempfile::tempdir().unwrap();
+        okena_core::ai_proxy::write_private(
+            &dir.path().join("accounts.json"),
+            &serde_json::to_vec(&serde_json::json!({
+                "accounts": [account("a", "token-a", "uuid-a")]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let fake = Arc::new(Fake::default());
+        let api = fake_upstream(fake.clone()).await;
+        let upstream = Upstream {
+            token_url: format!("{api}/v1/oauth/token"),
+            api,
+            ..Upstream::default()
+        };
+        let accounts =
+            Arc::new(Accounts::open(dir.path(), reqwest::Client::new(), upstream).unwrap());
+        let poll = |utilization: f64, reset: i64| {
+            fake.usage.lock().insert(
+                "Bearer token-a".into(),
+                serde_json::json!({
+                    "seven_day": {"utilization": utilization, "resets_at": reset},
+                }),
+            );
+            accounts.poll_usage()
+        };
+        let selectable = || async {
+            match accounts.select(None, None, &[]).await {
+                Selection::Selected(selected) => Some(selected.id),
+                Selection::Exhausted { .. } => None,
+                _ => panic!("the pool has an account"),
+            }
+        };
+
+        let weekly_reset = crate::now_ms() / 1000 + 5 * 24 * 60 * 60;
+        let mut headers = HeaderMap::new();
+        for (name, value) in [
+            ("anthropic-ratelimit-unified-status", "rejected".to_owned()),
+            (
+                "anthropic-ratelimit-unified-representative-claim",
+                "seven_day".to_owned(),
+            ),
+            (
+                "anthropic-ratelimit-unified-reset",
+                weekly_reset.to_string(),
+            ),
+            (
+                "anthropic-ratelimit-unified-7d-utilization",
+                "1.0".to_owned(),
+            ),
+            (
+                "anthropic-ratelimit-unified-7d-reset",
+                weekly_reset.to_string(),
+            ),
+        ] {
+            headers.insert(name, value.parse().unwrap());
+        }
+        accounts.observe("a", None, 429, &headers);
+        assert_eq!(selectable().await, None);
+
+        poll(100.0, weekly_reset).await;
+        assert_eq!(selectable().await, None, "a full week keeps the cooldown");
+
+        // The provider lifted the limit within the same week.
+        poll(0.0, weekly_reset).await;
+        assert_eq!(selectable().await.as_deref(), Some("a"));
+    }
+
+    #[tokio::test]
     async fn usage_history_is_persisted_per_account_and_loaded_on_demand() {
         let h = harness(vec![
             account("a", "token-a", "uuid-a"),

@@ -88,8 +88,10 @@ covers accounts added later.
   unknown.
 - **429**: the account cools down until the provider's reset time
   (`anthropic-ratelimit-unified-reset`), else `retry-after`, else one minute,
-  and the request moves to the next permitted account. Each permitted account
-  is tried once per request, plus once more after its token refresh. When all
+  or until a usage poll that reports the weekly window shows neither window
+  at 100%, whichever comes first; the request moves to the next permitted
+  account. Each permitted account is tried once per request, plus once more
+  after its token refresh. When all
   permitted accounts are limited, the provider's 429 is returned and `claude` waits and
   retries itself; a project that must use A waits for A.
   When the proxy rejects a request locally, a known exhausted quota window
@@ -131,6 +133,9 @@ and its reset (**7d limit until …**), the activity view as **5h/7d limit
 reached**.
 **429 cooldown** means the provider returned 429 and the proxy is waiting before trying that
 account again. A 429 alone does not establish that either quota is at 100%.
+The provider can lift a limit before the reset it named, so a usage poll that
+reports the weekly window and shows neither window at 100% ends the cooldown
+early; a poll at 100% leaves the account blocked until that window resets.
 The activity view records these responses as HTTP 429 events separately from
 the account's current quota state.
 
