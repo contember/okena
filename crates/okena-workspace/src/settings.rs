@@ -678,6 +678,9 @@ pub struct AppSettings {
     /// session whose agent is (still) running, so nothing is resumed.
     #[serde(default)]
     pub auto_resume_agent_sessions: bool,
+    /// Reveal a newly opened desktop terminal in its window's sidebar.
+    #[serde(default)]
+    pub expand_terminal_list_on_open: bool,
     /// Claude remote: let other clients (phone, web) follow and steer `claude`
     /// sessions in panes. When on, new panes get a `BUN_OPTIONS` preload that
     /// adds Okena's hooks (and the MCP channel, see `claude_remote_channel`)
@@ -908,6 +911,7 @@ impl Default for AppSettings {
             session_backend: SessionBackend::default(),
             pane_memory: PaneMemoryLimits::default(),
             auto_resume_agent_sessions: false,
+            expand_terminal_list_on_open: false,
             claude_remote: false,
             claude_remote_channel: true,
             ai_proxy_enabled: false,
@@ -1721,6 +1725,30 @@ mod tests {
         assert_eq!(recovered.font_size, 18.0);
         assert_eq!(recovered.file_line_height, 1.4);
         assert_eq!(recovered.scrollback_lines, 12000);
+    }
+
+    // Written by the v0.45.0 encoder from a file with user-changed values.
+    const V0_45_SETTINGS: &str = include_str!("../tests/fixtures/v0.45.0/settings.json");
+
+    #[test]
+    fn v0_45_settings_load_unchanged_with_new_settings_off() {
+        // Same parse and migration as the clean branch of `load_settings`.
+        let loaded = migrate_settings(serde_json::from_str::<AppSettings>(V0_45_SETTINGS).unwrap());
+        assert!(!loaded.expand_terminal_list_on_open);
+
+        let fixture: serde_json::Value = serde_json::from_str(V0_45_SETTINGS).unwrap();
+        // A changed version would make `load_settings` rewrite the file.
+        assert_eq!(loaded.version, fixture["version"]);
+
+        // Re-saving keeps every v0.45.0 key and value; keys added since then
+        // appear with their defaults.
+        let mut expected = fixture.as_object().unwrap().clone();
+        expected.insert("diff_wrap_lines".into(), false.into());
+        expected.insert("expand_terminal_list_on_open".into(), false.into());
+        // Same encoder as `write_settings_locked`.
+        let saved: serde_json::Value =
+            serde_json::from_str(&serde_json::to_string_pretty(&loaded).unwrap()).unwrap();
+        assert_eq!(saved, serde_json::Value::Object(expected));
     }
 
     #[test]
