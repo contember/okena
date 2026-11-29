@@ -265,9 +265,7 @@ pub struct Okena {
     /// line, and holds the panes it deferred.
     repaint_pacer: WindowRepaintPacer<WindowId, String>,
     pending_title_repaints: title_repaints::PendingTitleRepaints<WindowId>,
-    /// Sender handed to desktop-notification threads. When a user clicks an
-    /// XDG notification, the thread sends a `NotificationJump` here and the
-    /// click loop focuses the originating pane. See `app/notifications.rs`.
+    /// Native notification clicks are routed to the originating pane on the UI thread.
     notification_jump_tx: async_channel::Sender<notifications::NotificationJump>,
     /// Child this GUI spawned, retained for owner-checked recovery fallback.
     spawned_daemon: Option<std::process::Child>,
