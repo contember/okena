@@ -1475,9 +1475,9 @@ mod tests {
         accounts.observe("a", None, 429, &headers);
         assert_eq!(selectable().await, None);
 
-        // A poll with no reading drops the stale window, but is no evidence of room.
+        // A poll with no window at all is no reading: the full week and the cooldown stay.
         poll(serde_json::json!({})).await;
-        assert_eq!(status().seven_day, None);
+        assert_eq!(status().seven_day.unwrap().utilization, 100.0);
         assert!(status().cooldown_until_ms.is_some());
         assert_eq!(selectable().await, None);
 

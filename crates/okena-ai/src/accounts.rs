@@ -56,6 +56,8 @@ struct StoredAccounts {
 #[derive(Default)]
 struct Runtime {
     cooldown_until_ms: Option<i64>,
+    /// When the last 429 set the cooldown; a usage reading taken before it cannot end it.
+    cooldown_set_ms: i64,
     five_hour: Option<AiUsage>,
     seven_day: Option<AiUsage>,
     requests: u64,
@@ -79,13 +81,13 @@ impl Runtime {
     }
 
     /// A 429 cooldown can last until a weekly reset days away; the provider can lift
-    /// the limit sooner, so a reading with room in every window ends it.
-    fn clear_cooldown_with_room(&mut self, now: i64) {
+    /// the limit sooner, so a reading taken after the 429 with room in every window ends it.
+    fn clear_cooldown_with_room(&mut self, now: i64, read_at: i64) {
         let exhausted = [self.five_hour.as_ref(), self.seven_day.as_ref()]
             .into_iter()
             .flatten()
             .any(|usage| usage.is_exhausted(now));
-        if !exhausted {
+        if !exhausted && self.cooldown_set_ms < read_at {
             self.cooldown_until_ms = None;
         }
     }
@@ -748,6 +750,7 @@ impl Accounts {
         }
         if status == 429 {
             account.runtime.cooldown_until_ms = Some(cooldown_until(headers, now));
+            account.runtime.cooldown_set_ms = now;
         }
     }
 
@@ -795,19 +798,20 @@ impl Accounts {
                 }
             };
             self.learn_plan(&id, &selected.access_token).await;
+            let read_at = now_ms();
             match oauth::fetch_usage(&self.http, &self.upstream, &selected.access_token).await {
+                Ok(usage) if usage.five_hour.is_none() && usage.seven_day.is_none() => {
+                    log::warn!("[ai-proxy] usage poll for {id} reported no window; kept the last");
+                }
                 Ok(usage) => {
                     let sample = {
                         let mut state = self.state.lock();
                         if let Ok(account) = state.account(&id) {
-                            let polled_any = usage.five_hour.is_some() || usage.seven_day.is_some();
-                            // The poll is a full snapshot: an omitted window is gone, not
+                            // A reading is a full snapshot: an omitted window is gone, not
                             // unchanged, so a 100 % left by a 429's headers cannot outlive it.
                             account.runtime.five_hour = usage.five_hour;
                             account.runtime.seven_day = usage.seven_day;
-                            if polled_any {
-                                account.runtime.clear_cooldown_with_room(now_ms());
-                            }
+                            account.runtime.clear_cooldown_with_room(now_ms(), read_at);
                             Some(usage_sample(account))
                         } else {
                             None
@@ -1015,6 +1019,19 @@ mod tests {
             runtime.blocked_until(3_000),
             Some(3_000 + DEFAULT_COOLDOWN_MS)
         );
+    }
+
+    #[test]
+    fn a_reading_taken_before_the_429_keeps_its_cooldown() {
+        let mut runtime = Runtime {
+            cooldown_until_ms: Some(10_000),
+            cooldown_set_ms: 2_000,
+            ..Runtime::default()
+        };
+        runtime.clear_cooldown_with_room(3_000, 1_000);
+        assert_eq!(runtime.cooldown_until_ms, Some(10_000));
+        runtime.clear_cooldown_with_room(3_000, 2_500);
+        assert_eq!(runtime.cooldown_until_ms, None);
     }
 
     fn open_pool(dir: &Path, ids: &[&str]) -> Arc<Accounts> {
