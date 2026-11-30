@@ -86,6 +86,38 @@ else
   echo "ok   missing sha rejected"
 fi
 
+# nightly-release-gate.sh <event> <tag> < existing tags of the same commit
+release_gate="$(dirname "$0")/nightly-release-gate.sh"
+today=nightly-20261130-aaaaaaa
+earlier=nightly-20261129-aaaaaaa
+
+# release <name> <event> <existing tags> <expected prefix>
+release() {
+  local name=$1 event=$2 tags=$3 want=$4 got status
+  got=$(printf '%s' "$tags" | "$release_gate" "$event" "$today")
+  status=$?
+  if [[ $status -eq 0 && "$got" == "$want"* ]]; then
+    echo "ok   $name"
+  else
+    echo "FAIL $name: want '$want…' and exit 0, got '$got' and exit $status"
+    failures=$((failures + 1))
+  fi
+}
+
+release "schedule, no nightly yet" schedule "" "build"
+release "schedule, nightly from an earlier day" schedule "$earlier" "skip: the commit already has a nightly: $earlier"
+release "schedule, nightly from today" schedule "$today" "skip: the commit already has a nightly: $today"
+release "dispatch, no nightly yet" workflow_dispatch "" "build"
+release "dispatch, nightly from an earlier day" workflow_dispatch "$earlier" "build"
+release "dispatch, today's tag taken" workflow_dispatch "$earlier"$'\n'"$today" "taken: $today is already published"
+
+if "$release_gate" schedule < /dev/null > /dev/null 2>&1; then
+  echo "FAIL release gate without a tag accepted"
+  failures=$((failures + 1))
+else
+  echo "ok   release gate without a tag rejected"
+fi
+
 if [[ $failures -ne 0 ]]; then
   echo "$failures failed"
   exit 1
