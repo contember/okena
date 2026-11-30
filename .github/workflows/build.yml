@@ -75,6 +75,13 @@ jobs:
       - name: Clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
 
+      # Releases build okena-daemon in its own cargo invocation, without the gpui
+      # features the workspace-wide clippy above unifies in. Compile the Linux
+      # side of that build here, or a gpui-only item outside its cfg breaks only
+      # the tag build.
+      - name: Check the daemon build without gpui
+        run: cargo check -p okena-daemon
+
       - name: Nightly gate tests
         run: scripts/nightly-gate-test.sh
 

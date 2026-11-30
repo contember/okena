@@ -14,6 +14,10 @@ cargo run
 cargo test --workspace
 ```
 
+On a machine that leases CPU cores to agents, run `cargo test` under a 2-vCPU
+lease; a build may take 4. `cargo test` averages about one busy core, so a
+wider lease only holds vCPUs other sessions are waiting for.
+
 On Windows, build from **x64 Native Tools Command Prompt for VS 2022** to avoid link.exe PATH conflicts with Git for Windows.
 
 **Don't share one `CARGO_TARGET_DIR` between git worktrees.** Cargo keys a

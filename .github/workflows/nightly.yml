@@ -4,8 +4,12 @@ name: Nightly
 # prerelease tagged `nightly-YYYYMMDD-<sha7>`, but only when that commit's
 # Build run on main completed green; otherwise the night is skipped. An older
 # commit is never built: its tag would need the `workflows` permission the
-# workflow token cannot hold. The desktop updater offers these builds to
-# users on the Nightly channel. Install scripts and the Homebrew cask use stable releases.
+# workflow token cannot hold. A scheduled run also skips a commit that already
+# has a nightly, so a night without new commits on main costs nothing; a
+# manual dispatch builds and publishes it again under today's tag, and fails
+# early when that tag is already published. The desktop updater offers these
+# builds to users on the Nightly channel. Install scripts and the Homebrew cask
+# use stable releases.
 
 on:
   schedule:
@@ -36,6 +40,7 @@ jobs:
         with:
           sparse-checkout: |
             /scripts/nightly-gate.sh
+            /scripts/nightly-release-gate.sh
             /Cargo.toml
           sparse-checkout-cone-mode: false
 
@@ -46,6 +51,7 @@ jobs:
           REPO: ${{ github.repository }}
           REF: ${{ github.ref }}
           SHA: ${{ github.sha }}
+          EVENT: ${{ github.event_name }}
         run: |
           set -euo pipefail
           gh api "repos/$REPO/actions/workflows/build.yml/runs?head_sha=$SHA&per_page=100" > runs.json
@@ -56,15 +62,26 @@ jobs:
             exit 0
           fi
 
-          existing=$(gh api --paginate "repos/$REPO/releases?per_page=100" \
-            --jq ".[] | select(.tag_name | startswith(\"nightly-\") and endswith(\"-${SHA:0:7}\")) | .tag_name")
-          if [[ -n "$existing" ]]; then
-            echo "::notice::No nightly tonight, $SHA already has one: $existing"
-            echo "skip=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "skip=false" >> "$GITHUB_OUTPUT"
-            echo "tag=nightly-$(date -u +%Y%m%d)-${SHA:0:7}" >> "$GITHUB_OUTPUT"
-          fi
+          tag="nightly-$(date -u +%Y%m%d)-${SHA:0:7}"
+          gh api --paginate "repos/$REPO/releases?per_page=100" \
+            --jq ".[] | select(.tag_name | startswith(\"nightly-\") and endswith(\"-${SHA:0:7}\")) | .tag_name" \
+            > existing.txt
+          decision=$(scripts/nightly-release-gate.sh "$EVENT" "$tag" < existing.txt)
+          case "$decision" in
+            build)
+              echo "skip=false" >> "$GITHUB_OUTPUT"
+              echo "tag=$tag" >> "$GITHUB_OUTPUT"
+              ;;
+            skip:*)
+              echo "::notice::No nightly tonight, ${decision#skip: }"
+              echo "skip=true" >> "$GITHUB_OUTPUT"
+              ;;
+            *)
+              # Fail before the build, not at publish after it.
+              echo "::error::${decision#taken: }"
+              exit 1
+              ;;
+          esac
 
       - name: Identify the nightly build
         id: identity
