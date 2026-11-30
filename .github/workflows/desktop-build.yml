@@ -131,8 +131,15 @@ jobs:
               path = pathlib.Path("target", os.environ["TARGET"], "release", name)
               if os.name == "nt":
                   path = path.with_suffix(".exe")
-              actual = subprocess.check_output([path, "--version"], encoding="utf-8", timeout=15).strip()
-              assert actual == f"{name} {version}", repr(actual)
+              command = [path, "--version"]
+              try:
+                  actual = subprocess.check_output(command, encoding="utf-8", timeout=15)
+              except subprocess.TimeoutExpired:
+                  if os.environ["TARGET"] != "x86_64-apple-darwin":
+                      raise
+                  print(f"::warning::{name} --version timed out after 15s on macOS x64. Retrying once with a 60s timeout.", flush=True)
+                  actual = subprocess.check_output(command, encoding="utf-8", timeout=60)
+              assert actual.strip() == f"{name} {version}", repr(actual)
 
       - name: Prepare artifact (Linux)
         if: runner.os == 'Linux'
