@@ -1307,7 +1307,10 @@ fn save_settings_locked(settings: &AppSettings) -> Result<()> {
 
 /// Write a complete settings value. Caller holds both settings locks.
 fn write_settings_locked(settings: &AppSettings) -> Result<()> {
-    let path = get_settings_path();
+    write_settings_file(&get_settings_path(), settings)
+}
+
+fn write_settings_file(path: &std::path::Path, settings: &AppSettings) -> Result<()> {
     let content = serde_json::to_string_pretty(settings)?;
 
     // Atomic write: tmp + fsync + rename ensures the file is never partial.
@@ -1323,7 +1326,7 @@ fn write_settings_locked(settings: &AppSettings) -> Result<()> {
         use std::os::unix::fs::PermissionsExt;
         let _ = std::fs::set_permissions(&tmp_path, std::fs::Permissions::from_mode(0o600));
     }
-    std::fs::rename(&tmp_path, &path)?;
+    std::fs::rename(&tmp_path, path)?;
     Ok(())
 }
 
@@ -1338,17 +1341,48 @@ where
     let _guard = SETTINGS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let _file_guard = acquire_settings_file_lock()?;
 
-    let path = get_settings_path();
+    let result = update_remote_connections_at(&get_settings_path(), updater);
+    if let Err(error) = &result {
+        log::error!("[settings] remote connections not saved: {error:#}");
+    }
+    result
+}
+
+/// The whole file is rewritten, so it is read like `load_settings` does: a
+/// wrong-typed key falls back to its default and every other key is kept.
+/// A file that cannot be read or is not JSON is never overwritten.
+fn update_remote_connections_at<F>(path: &std::path::Path, updater: F) -> Result<()>
+where
+    F: FnOnce(&mut Vec<RemoteConnectionConfig>),
+{
+    use anyhow::Context;
+
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-
-    let mut settings: AppSettings = std::fs::read_to_string(&path)
-        .ok()
-        .and_then(|content| serde_json::from_str(&content).ok())
-        .unwrap_or_default();
+    let mut settings = match std::fs::read_to_string(path) {
+        Ok(content) => settings_for_update(&content)
+            .with_context(|| format!("refusing to overwrite {}", path.display()))?,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => AppSettings::default(),
+        Err(error) => {
+            return Err(error).with_context(|| format!("could not read {}", path.display()));
+        }
+    };
     updater(&mut settings.remote_connections);
-    write_settings_locked(&settings)
+    write_settings_file(path, &settings)
+}
+
+fn settings_for_update(content: &str) -> Result<AppSettings> {
+    let settings = migrate_settings(recover_settings_from_json(content)?);
+    // Recovery drops a key it cannot parse; for this key the rewrite would erase every
+    // saved connection with its token and pinned certificate.
+    let raw: serde_json::Value = serde_json::from_str(content)?;
+    if let Some(connections) = raw.get("remote_connections")
+        && Vec::<RemoteConnectionConfig>::deserialize(connections).is_err()
+    {
+        anyhow::bail!("remote_connections does not parse");
+    }
+    Ok(settings)
 }
 
 #[cfg(test)]
@@ -1708,6 +1742,119 @@ mod tests {
         assert_eq!(recovered.version, default_settings_version());
         assert_eq!(recovered.cursor_blink, default_cursor_blink());
         assert_eq!(recovered.file_line_height, 1.8);
+    }
+
+    /// A temp directory removed on drop, also when an assertion fails.
+    struct TestDir(std::path::PathBuf);
+
+    impl TestDir {
+        fn new() -> Self {
+            let dir =
+                std::env::temp_dir().join(format!("okena-settings-test-{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+
+        fn settings(&self) -> std::path::PathBuf {
+            self.0.join("settings.json")
+        }
+    }
+
+    impl Drop for TestDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn remote_connection(id: &str) -> RemoteConnectionConfig {
+        serde_json::from_value(serde_json::json!({
+            "id": id, "name": id, "host": "127.0.0.1", "port": 19100
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn adding_a_remote_connection_keeps_settings_beside_a_wrong_typed_key() {
+        let dir = TestDir::new();
+        let path = dir.settings();
+        std::fs::write(
+            &path,
+            r#"{
+                "font_family": "Fira Code",
+                "font_size": "not-a-number",
+                "file_line_height": 1.4,
+                "remote_connections": [{"id": "old", "name": "old", "host": "127.0.0.1", "port": 19100}]
+            }"#,
+        )
+        .unwrap();
+
+        update_remote_connections_at(&path, |connections| {
+            connections.push(remote_connection("new"))
+        })
+        .unwrap();
+
+        let saved: AppSettings =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(saved.font_family, "Fira Code");
+        assert_eq!(saved.file_line_height, 1.4);
+        assert_eq!(saved.font_size, default_font_size());
+        let ids: Vec<&str> = saved
+            .remote_connections
+            .iter()
+            .map(|c| c.id.as_str())
+            .collect();
+        assert_eq!(ids, ["old", "new"]);
+    }
+
+    #[test]
+    fn a_settings_file_that_is_not_json_is_not_overwritten() {
+        let dir = TestDir::new();
+        let path = dir.settings();
+        let content = r#"{"font_family": "Fira Code", "#;
+        std::fs::write(&path, content).unwrap();
+
+        let result = update_remote_connections_at(&path, |connections| {
+            connections.push(remote_connection("new"))
+        });
+
+        assert!(result.is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), content);
+    }
+
+    #[test]
+    fn a_wrong_typed_remote_connection_is_not_overwritten() {
+        let dir = TestDir::new();
+        let path = dir.settings();
+        let content = r#"{
+            "font_family": "Fira Code",
+            "remote_connections": [
+                {"id": "a", "name": "a", "host": "127.0.0.1", "port": 19100},
+                {"id": "b", "name": "b", "host": "127.0.0.1", "port": "19101"}
+            ]
+        }"#;
+        std::fs::write(&path, content).unwrap();
+
+        let result = update_remote_connections_at(&path, |connections| {
+            connections.push(remote_connection("new"))
+        });
+
+        assert!(result.is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), content);
+    }
+
+    #[test]
+    fn a_missing_settings_file_is_created_with_the_connection() {
+        let dir = TestDir::new();
+        let path = dir.settings();
+
+        update_remote_connections_at(&path, |connections| {
+            connections.push(remote_connection("new"))
+        })
+        .unwrap();
+
+        let saved: AppSettings =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(saved.remote_connections.len(), 1);
     }
 
     #[test]
