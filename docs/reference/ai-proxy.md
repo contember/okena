@@ -72,8 +72,10 @@ covers accounts added later.
   attempt diagnostics show the rewritten model.
 - Only accounts the terminal's policy does not forbid are used.
 - An account with a known 5-hour or weekly utilization of 100% is skipped
-  until that window resets or a usage update reports remaining quota. This
-  does not require a preceding 429 response.
+  until that window resets, or a usage update reports remaining quota or
+  omits that window. This does not require a preceding 429 response. A usage
+  poll that reports any window replaces both: a window it omits counts as
+  unknown, not as unchanged. A poll that reports no window changes nothing.
 - A conversation (`x-claude-code-session-id`) stays on the account that served
   it last while that account is usable and permitted, so prompt caches keep
   working. A preferred account does not pull a conversation away from its
@@ -86,10 +88,12 @@ covers accounts added later.
   to the account that served fewer requests. A window whose reset time has
   passed counts as empty until new usage arrives; its weekly reset counts as
   unknown.
-- **429**: the account cools down until the provider's reset time
-  (`anthropic-ratelimit-unified-reset`), else `retry-after`, else one minute.
-  A usage poll that reports the weekly window and shows neither window at 100%
-  ends the cooldown early. The request moves to the next permitted account.
+- **429**: when `anthropic-ratelimit-unified-status` is `rejected` (a quota
+  rejection), the account cools down until the provider's reset time
+  (`anthropic-ratelimit-unified-reset`), else `retry-after`, else one minute;
+  any other 429 cools down for `retry-after`, else one minute.
+  A usage poll started after the 429 that reports at least one window and
+  shows none at 100% ends the cooldown early. The request moves to the next permitted account.
   Each permitted account is tried once per request, plus once more after its
   token refresh. When all permitted accounts are limited, the provider's 429 is
   returned and `claude` waits and retries itself; a project that must use A
@@ -133,9 +137,9 @@ and its reset (**7d limit until …**), the activity view as **5h/7d limit
 reached**.
 **429 cooldown** means the provider returned 429 and the proxy is waiting before trying that
 account again. A 429 alone does not establish that either quota is at 100%.
-The provider can lift a limit before the reset it named, so a usage poll that
-reports the weekly window and shows neither window at 100% ends the cooldown
-early; a poll at 100% leaves the cooldown in place, and the full window keeps
+The provider can lift a limit before the reset it named, so a usage poll started
+after the 429 that reports at least one window and shows none at 100% ends the
+cooldown early; a poll at 100% leaves the cooldown in place, and the full window keeps
 the account blocked until a later poll shows room.
 The activity view records these responses as HTTP 429 events separately from
 the account's current quota state.

@@ -1423,6 +1423,73 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn usage_poll_without_a_weekly_window_drops_a_429_set_full_week() {
+        use crate::accounts::Selection;
+
+        let dir = tempfile::tempdir().unwrap();
+        okena_core::ai_proxy::write_private(
+            &dir.path().join("accounts.json"),
+            &serde_json::to_vec(&serde_json::json!({
+                "accounts": [account("a", "token-a", "uuid-a")]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let fake = Arc::new(Fake::default());
+        let api = fake_upstream(fake.clone()).await;
+        let upstream = Upstream {
+            token_url: format!("{api}/v1/oauth/token"),
+            api,
+            ..Upstream::default()
+        };
+        let accounts =
+            Arc::new(Accounts::open(dir.path(), reqwest::Client::new(), upstream).unwrap());
+        let poll = |usage: serde_json::Value| {
+            fake.usage.lock().insert("Bearer token-a".into(), usage);
+            accounts.poll_usage()
+        };
+        let selectable = || async {
+            match accounts.select(None, None, &[]).await {
+                Selection::Selected(selected) => Some(selected.id),
+                Selection::Exhausted { .. } => None,
+                _ => panic!("the pool has an account"),
+            }
+        };
+        let status = || {
+            accounts
+                .status(0, okena_core::ai_proxy::AiActivity::default())
+                .accounts
+                .remove(0)
+        };
+
+        let weekly_reset = (crate::now_ms() / 1000 + 5 * 24 * 60 * 60).to_string();
+        let mut headers = HeaderMap::new();
+        for (name, value) in [
+            ("anthropic-ratelimit-unified-status", "rejected"),
+            ("anthropic-ratelimit-unified-reset", &weekly_reset),
+            ("anthropic-ratelimit-unified-7d-utilization", "1.0"),
+            ("anthropic-ratelimit-unified-7d-reset", &weekly_reset),
+        ] {
+            headers.insert(name, value.parse().unwrap());
+        }
+        accounts.observe("a", None, 429, &headers);
+        assert_eq!(selectable().await, None);
+
+        // A poll with no window at all is no reading: the full week and the cooldown stay.
+        poll(serde_json::json!({})).await;
+        assert_eq!(status().seven_day.unwrap().utilization, 100.0);
+        assert!(status().cooldown_until_ms.is_some());
+        assert_eq!(selectable().await, None);
+
+        poll(serde_json::json!({
+            "five_hour": {"utilization": 10.0, "resets_at": "2099-01-01T00:00:00Z"},
+        }))
+        .await;
+        assert_eq!(status().seven_day, None);
+        assert_eq!(selectable().await.as_deref(), Some("a"));
+    }
+
+    #[tokio::test]
     async fn usage_history_is_persisted_per_account_and_loaded_on_demand() {
         let h = harness(vec![
             account("a", "token-a", "uuid-a"),

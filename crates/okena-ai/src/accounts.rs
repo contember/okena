@@ -56,6 +56,8 @@ struct StoredAccounts {
 #[derive(Default)]
 struct Runtime {
     cooldown_until_ms: Option<i64>,
+    /// When the last 429 set the cooldown; a usage reading taken before it cannot end it.
+    cooldown_set_ms: i64,
     five_hour: Option<AiUsage>,
     seven_day: Option<AiUsage>,
     requests: u64,
@@ -79,13 +81,13 @@ impl Runtime {
     }
 
     /// A 429 cooldown can last until a weekly reset days away; the provider can lift
-    /// the limit sooner, so a reading with room in every window ends it.
-    fn clear_cooldown_with_room(&mut self, now: i64) {
+    /// the limit sooner, so a reading taken after the 429 with room in every window ends it.
+    fn clear_cooldown_with_room(&mut self, now: i64, read_at: i64) {
         let exhausted = [self.five_hour.as_ref(), self.seven_day.as_ref()]
             .into_iter()
             .flatten()
             .any(|usage| usage.is_exhausted(now));
-        if !exhausted {
+        if !exhausted && self.cooldown_set_ms < read_at {
             self.cooldown_until_ms = None;
         }
     }
@@ -748,6 +750,7 @@ impl Accounts {
         }
         if status == 429 {
             account.runtime.cooldown_until_ms = Some(cooldown_until(headers, now));
+            account.runtime.cooldown_set_ms = now;
         }
     }
 
@@ -795,20 +798,20 @@ impl Accounts {
                 }
             };
             self.learn_plan(&id, &selected.access_token).await;
+            let read_at = now_ms();
             match oauth::fetch_usage(&self.http, &self.upstream, &selected.access_token).await {
+                Ok(usage) if usage.five_hour.is_none() && usage.seven_day.is_none() => {
+                    log::warn!("[ai-proxy] usage poll for {id} reported no window; kept the last");
+                }
                 Ok(usage) => {
                     let sample = {
                         let mut state = self.state.lock();
                         if let Ok(account) = state.account(&id) {
-                            let polled_weekly = usage.seven_day.is_some();
-                            // The 5-hour window is being phased out: an omitted one is gone,
-                            // not unchanged.
+                            // A reading is a full snapshot: an omitted window is gone, not
+                            // unchanged, so a 100 % left by a 429's headers cannot outlive it.
                             account.runtime.five_hour = usage.five_hour;
-                            account.runtime.seven_day =
-                                usage.seven_day.or(account.runtime.seven_day.take());
-                            if polled_weekly {
-                                account.runtime.clear_cooldown_with_room(now_ms());
-                            }
+                            account.runtime.seven_day = usage.seven_day;
+                            account.runtime.clear_cooldown_with_room(now_ms(), read_at);
                             Some(usage_sample(account))
                         } else {
                             None
@@ -905,8 +908,12 @@ fn header_usage(headers: &HeaderMap, window: &str) -> Option<AiUsage> {
 }
 
 /// Rate-limited until the provider's reset time, else `retry-after`, else a minute.
+/// The unified reset names a quota window, so only a quota rejection waits for it;
+/// another 429 carries the reset of a window that still has room.
 fn cooldown_until(headers: &HeaderMap, now: i64) -> i64 {
-    let reset = header(headers, "anthropic-ratelimit-unified-reset")
+    let reset = (header(headers, "anthropic-ratelimit-unified-status") == Some("rejected"))
+        .then(|| header(headers, "anthropic-ratelimit-unified-reset"))
+        .flatten()
         .and_then(|value| value.parse::<i64>().ok())
         .map(|seconds| seconds * 1000)
         .filter(|reset| *reset > now);
@@ -943,11 +950,12 @@ mod tests {
     }
 
     #[test]
-    fn cooldown_prefers_provider_reset() {
+    fn cooldown_prefers_provider_reset_of_a_quota_rejection() {
         let now = 1_000_000;
         assert_eq!(
             cooldown_until(
                 &headers(&[
+                    ("anthropic-ratelimit-unified-status", "rejected"),
                     ("anthropic-ratelimit-unified-reset", "2000"),
                     ("retry-after", "5")
                 ]),
@@ -955,6 +963,21 @@ mod tests {
             ),
             2_000_000
         );
+        for status in [None, Some("allowed"), Some("allowed_warning")] {
+            let mut pairs = vec![("anthropic-ratelimit-unified-reset", "2000")];
+            pairs.extend(status.map(|status| ("anthropic-ratelimit-unified-status", status)));
+            assert_eq!(
+                cooldown_until(&headers(&pairs), now),
+                now + DEFAULT_COOLDOWN_MS,
+                "status {status:?}"
+            );
+            pairs.push(("retry-after", "5"));
+            assert_eq!(
+                cooldown_until(&headers(&pairs), now),
+                now + 5_000,
+                "status {status:?}"
+            );
+        }
         assert_eq!(
             cooldown_until(&headers(&[("retry-after", "5")]), now),
             now + 5_000
@@ -996,6 +1019,19 @@ mod tests {
             runtime.blocked_until(3_000),
             Some(3_000 + DEFAULT_COOLDOWN_MS)
         );
+    }
+
+    #[test]
+    fn a_reading_taken_before_the_429_keeps_its_cooldown() {
+        let mut runtime = Runtime {
+            cooldown_until_ms: Some(10_000),
+            cooldown_set_ms: 2_000,
+            ..Runtime::default()
+        };
+        runtime.clear_cooldown_with_room(3_000, 1_000);
+        assert_eq!(runtime.cooldown_until_ms, Some(10_000));
+        runtime.clear_cooldown_with_room(3_000, 2_500);
+        assert_eq!(runtime.cooldown_until_ms, None);
     }
 
     fn open_pool(dir: &Path, ids: &[&str]) -> Arc<Accounts> {
@@ -1074,6 +1110,33 @@ mod tests {
             panic!("both accounts have exhausted their quota");
         };
         assert_eq!(retry_at_ms, Some(reset.parse::<i64>().unwrap() * 1000));
+    }
+
+    #[tokio::test]
+    async fn short_429_without_a_quota_rejection_does_not_wait_for_the_weekly_reset() {
+        let dir = tempfile::tempdir().unwrap();
+        let accounts = open_pool(dir.path(), &["a"]);
+        let weekly_reset = (now_ms() / 1000 + 5 * 24 * 60 * 60).to_string();
+        let before = now_ms();
+        accounts.observe(
+            "a",
+            None,
+            429,
+            &headers(&[
+                ("anthropic-ratelimit-unified-status", "allowed"),
+                ("anthropic-ratelimit-unified-reset", &weekly_reset),
+                ("anthropic-ratelimit-unified-7d-utilization", "0.3"),
+                ("anthropic-ratelimit-unified-7d-reset", &weekly_reset),
+                ("retry-after", "5"),
+            ]),
+        );
+        let after = now_ms();
+        let status = accounts.status(0, AiActivity::default());
+        let until = status.accounts[0].cooldown_until_ms.unwrap();
+        assert!(
+            (before + 5_000..=after + 5_000).contains(&until),
+            "cooldown {until} should follow retry-after, not the weekly reset"
+        );
     }
 
     const HOUR_MS: i64 = 60 * 60 * 1000;
