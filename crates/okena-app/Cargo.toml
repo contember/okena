@@ -53,9 +53,6 @@ serde_json = "1.0"
 # System info (status bar memory/cpu readout)
 sysinfo = "0.33"
 
-# Native desktop notifications (OSC 9 / OSC 777 terminal alerts).
-notify-rust = "4"
-
 # Utilities
 uuid = { version = "1.10", features = ["v4"] }
 dirs = "5.0"
@@ -77,8 +74,11 @@ anyhow = "1.0"
 # Time handling (cross-platform, thread-safe)
 time = { version = "0.3", features = ["local-offset"] }
 
-# Registers the AppUserModelID that attributes Windows toasts to Okena.
+[target.'cfg(not(windows))'.dependencies]
+notify-rust = "4"
+
 [target.'cfg(windows)'.dependencies]
+tauri-winrt-notification = "0.7.2"
 windows-registry = "0.6"
 
 [dev-dependencies]

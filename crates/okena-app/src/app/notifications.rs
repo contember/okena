@@ -10,15 +10,13 @@
 //! focus). So background tabs, inactive detached windows, and "the whole app
 //! isn't focused" all notify, matching the issue's intent.
 //!
-//! Click-to-focus is best-effort and platform-dependent. On XDG (Linux/BSD)
-//! clicking the bubble invokes its `default` action, which routes a
-//! [`NotificationJump`] back to the GPUI thread to focus the originating pane
-//! (and raise its window). `notify-rust` can't surface a click callback on
-//! macOS/Windows, so there the bubble is shown without a jump.
+//! On Windows and XDG, clicking an alert sends its [`NotificationJump`] to
+//! the running GPUI client to focus the originating pane and raise its window.
 
 use crate::views::window::WindowView;
 use crate::workspace::state::WindowId;
 use gpui::*;
+#[cfg(not(windows))]
 use notify_rust::Notification;
 
 use super::Okena;
@@ -27,7 +25,6 @@ use super::Okena;
 /// terminal that raised the alert.
 #[derive(Clone, Debug)]
 pub(crate) struct NotificationJump {
-    pub project_id: String,
     pub terminal_id: String,
 }
 
@@ -83,7 +80,7 @@ fn windows_app_id() -> Option<&'static str> {
             .and_then(|key| key.set_string("DisplayName", "Okena"));
         if let Err(error) = &result {
             // Without the entry Windows drops toasts sent under our ID, so keep
-            // notify-rust's PowerShell fallback instead.
+            // the PowerShell fallback instead.
             log::warn!("cannot register the Windows notification identity: {error}");
         }
         result.is_ok()
@@ -91,12 +88,36 @@ fn windows_app_id() -> Option<&'static str> {
     registered.then_some(APP_ID)
 }
 
-/// Fire a single native OS notification on a dedicated thread.
-///
-/// `notify-rust`'s `show()` (and, on XDG, `wait_for_action`) block, so each
-/// notification owns a short-lived thread that ends when the OS closes the
-/// bubble. On XDG a click invokes the `default` action and sends `jump` back
-/// through `tx`; elsewhere the bubble is shown without click handling.
+/// Show a WinRT toast whose activation callback belongs to this exact pane.
+#[cfg(windows)]
+pub(crate) fn show_notification(
+    title: String,
+    body: String,
+    jump: Option<NotificationJump>,
+    tx: async_channel::Sender<NotificationJump>,
+) {
+    use tauri_winrt_notification::{Duration, Toast};
+
+    std::thread::spawn(move || {
+        let mut toast = Toast::new(windows_app_id().unwrap_or(Toast::POWERSHELL_APP_ID))
+            .title(&title)
+            .text1(&body)
+            .sound(None)
+            .duration(Duration::Short);
+        if let Some(jump) = jump {
+            toast = toast.on_activated(move |_| {
+                let _ = tx.try_send(jump.clone());
+                Ok(())
+            });
+        }
+        if let Err(error) = toast.show() {
+            log::warn!("desktop notification failed: {error}");
+        }
+    });
+}
+
+/// Show a notification off the UI thread. XDG waits for the default action.
+#[cfg(not(windows))]
 pub(crate) fn show_notification(
     title: String,
     body: String,
@@ -106,13 +127,6 @@ pub(crate) fn show_notification(
     std::thread::spawn(move || {
         let mut builder = Notification::new();
         builder.summary(&title).body(&body).appname("Okena");
-
-        // Windows ignores appname; without a registered AUMID, notify-rust
-        // attributes the toast to Windows PowerShell.
-        #[cfg(windows)]
-        if let Some(app_id) = windows_app_id() {
-            builder.app_id(app_id);
-        }
 
         // A "default" action makes the whole bubble clickable on XDG; only add
         // it when we actually have somewhere to jump.
@@ -142,9 +156,7 @@ pub(crate) fn show_notification(
 }
 
 impl Okena {
-    /// Spawn the loop that turns clicked XDG notifications into pane jumps.
-    /// The notification threads (see [`show_notification`]) send a
-    /// [`NotificationJump`] here; on other platforms nothing is ever sent.
+    /// Dispatch native notification clicks on the GPUI thread.
     pub(super) fn start_notification_click_loop(
         &mut self,
         rx: async_channel::Receiver<NotificationJump>,
@@ -153,7 +165,15 @@ impl Okena {
         cx.spawn(async move |this: WeakEntity<Okena>, cx| {
             while let Ok(jump) = rx.recv().await {
                 let _ = this.update(cx, |this, cx| {
-                    this.jump_to_terminal(&jump.project_id, &jump.terminal_id, None, cx);
+                    // Resolve ownership at click time: the pane may have moved or closed.
+                    if let Some(project) = this
+                        .workspace
+                        .read(cx)
+                        .find_project_for_terminal(&jump.terminal_id)
+                    {
+                        let project_id = project.id.clone();
+                        this.jump_to_terminal(&project_id, &jump.terminal_id, None, cx);
+                    }
                 });
             }
         })
@@ -232,8 +252,7 @@ impl Okena {
                 continue;
             }
 
-            let jump = resolved.as_ref().map(|(pid, _, _, _)| NotificationJump {
-                project_id: pid.clone(),
+            let jump = resolved.as_ref().map(|_| NotificationJump {
                 terminal_id: tid.clone(),
             });
             let source = resolved

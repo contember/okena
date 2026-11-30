@@ -6656,6 +6656,7 @@ dependencies = [
  "serde_json",
  "smol",
  "sysinfo 0.33.1",
+ "tauri-winrt-notification",
  "time",
  "tokio",
  "unicode-segmentation",
