@@ -251,17 +251,23 @@ impl Workspace {
         }
     }
 
-    /// Focus a confirmed launch when its ID reaches this window's layout mirror.
+    /// Focus a requested terminal when its ID reaches this window's layout mirror.
+    /// Optionally reveal its sidebar branch only once the target is present.
     pub fn request_terminal_focus(
         &mut self,
         focus_manager: &mut FocusManager,
         window_id: WindowId,
         project_id: String,
         terminal_id: String,
+        expand_terminal_list: bool,
         cx: &mut impl WorkspaceCx,
     ) {
-        self.remote_sync
-            .queue_requested_terminal_focus(window_id, project_id, terminal_id);
+        self.remote_sync.queue_requested_terminal_focus(
+            window_id,
+            project_id,
+            terminal_id,
+            expand_terminal_list,
+        );
         self.apply_requested_terminal_focus(focus_manager, window_id, cx);
     }
 
@@ -277,14 +283,14 @@ impl Workspace {
         if self.data().window(window_id).is_none() {
             return;
         }
-        let Some(project) = self.project(&request.project_id) else {
-            return;
-        };
-        let known = project
-            .layout
-            .as_ref()
+        let known = self
+            .project(&request.project_id)
+            .and_then(|project| project.layout.as_ref())
             .is_some_and(|layout| layout.find_terminal_path(&request.terminal_id).is_some());
         if known {
+            if request.expand_terminal_list {
+                self.expand_terminal_list(window_id, &request.project_id, cx);
+            }
             self.focus_terminal_by_id(
                 focus_manager,
                 window_id,
@@ -773,6 +779,87 @@ mod jump_gpui_tests {
             project_order: vec!["p1".to_string(), "w1".to_string(), "p2".to_string()],
             ..workspace_data(&[])
         }
+    }
+
+    #[gpui::test]
+    fn requested_terminal_focus_reveals_only_its_window_when_enabled(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        for expand in [false, true] {
+            let mut data = workspace_with_worktree();
+            data.folders.push(crate::state::FolderData {
+                id: "folder".into(),
+                name: "Folder".into(),
+                project_ids: vec!["p1".into()],
+                folder_color: FolderColor::default(),
+            });
+            data.project_order = vec!["folder".into(), "p2".into()];
+            data.main_window
+                .folder_collapsed
+                .insert("folder".into(), true);
+            data.main_window
+                .sidebar_tree
+                .collapsed_worktrees
+                .insert("p1".into());
+            data.main_window
+                .sidebar_tree
+                .collapsed_terminals
+                .insert("w1".into());
+            let original = data.main_window.clone();
+            let extra = WindowState {
+                sidebar_tree: original.sidebar_tree.clone(),
+                folder_collapsed: original.folder_collapsed.clone(),
+                ..WindowState::default()
+            };
+            let target = WindowId::Extra(extra.id);
+            data.extra_windows.push(extra);
+            let workspace = cx.new(|_| Workspace::new(data));
+            let mut fm = FocusManager::new();
+
+            workspace.update(cx, |ws, cx| {
+                ws.request_terminal_focus(&mut fm, target, "w1".into(), "tw".into(), expand, cx);
+                let window = ws.data().window(target).unwrap();
+                assert_eq!(window.sidebar_tree.expanded_projects.contains("w1"), expand);
+                assert_eq!(
+                    window.sidebar_tree.collapsed_terminals.contains("w1"),
+                    !expand
+                );
+                assert_eq!(
+                    window.sidebar_tree.collapsed_worktrees.contains("p1"),
+                    !expand
+                );
+                assert_eq!(window.folder_collapsed.contains_key("folder"), !expand);
+                assert_eq!(ws.data().main_window.sidebar_tree, original.sidebar_tree);
+                assert_eq!(
+                    ws.data().main_window.folder_collapsed,
+                    original.folder_collapsed
+                );
+            });
+            assert_eq!(
+                fm.focused_terminal_state().map(|f| f.project_id).as_deref(),
+                Some("w1")
+            );
+        }
+    }
+
+    #[gpui::test]
+    fn ordinary_terminal_navigation_keeps_the_sidebar_collapsed(cx: &mut gpui::TestAppContext) {
+        let mut data = workspace_data(&[]);
+        data.main_window
+            .sidebar_tree
+            .collapsed_terminals
+            .insert("p2".into());
+        let original = data.main_window.sidebar_tree.clone();
+        let workspace = cx.new(|_| Workspace::new(data));
+        let mut fm = FocusManager::new();
+        workspace.update(cx, |ws, cx| {
+            ws.focus_terminal_by_id(&mut fm, WindowId::Main, "p2", "t2", cx);
+            assert_eq!(ws.data().main_window.sidebar_tree, original);
+        });
+        assert_eq!(
+            fm.focused_terminal_state().map(|f| f.project_id).as_deref(),
+            Some("p2")
+        );
     }
 
     #[gpui::test]

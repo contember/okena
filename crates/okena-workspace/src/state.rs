@@ -4903,9 +4903,17 @@ mod gpui_tests {
                 WindowId::Main,
                 project_id.into(),
                 "remote:c1:command".into(),
+                true,
                 cx,
             );
         });
+        assert!(!workspace.read_with(cx, |ws, _| {
+            ws.data()
+                .main_window
+                .sidebar_tree
+                .expanded_projects
+                .contains(project_id)
+        }));
         let mut children = vec![api_terminal("original"), api_terminal("other-client")];
         assert_eq!(
             sync_and_read_focus(
@@ -4920,6 +4928,22 @@ mod gpui_tests {
             Some(vec![0])
         );
         assert_eq!(fm.fullscreen_state(), Some((project_id, original)));
+
+        // Notification navigation remains immediate and must not replace the
+        // confirmed launch waiting for its own layout.
+        workspace.update(cx, |ws, cx| {
+            ws.focus_terminal_by_id(
+                &mut fm,
+                WindowId::Main,
+                project_id,
+                "remote:c1:other-client",
+                cx,
+            );
+        });
+        assert_eq!(
+            fm.fullscreen_state(),
+            Some((project_id, "remote:c1:other-client"))
+        );
 
         children.push(api_terminal("command"));
         assert_eq!(
@@ -4939,6 +4963,14 @@ mod gpui_tests {
             Some((project_id, "remote:c1:command"))
         );
 
+        assert!(workspace.read_with(cx, |ws, _| {
+            ws.data()
+                .main_window
+                .sidebar_tree
+                .expanded_projects
+                .contains(project_id)
+        }));
+
         // The next reply arrives after its layout: focus applies immediately.
         workspace.update(cx, |ws, cx| {
             ws.request_terminal_focus(
@@ -4946,6 +4978,7 @@ mod gpui_tests {
                 WindowId::Main,
                 project_id.into(),
                 "remote:c1:other-client".into(),
+                false,
                 cx,
             );
         });
@@ -4953,6 +4986,52 @@ mod gpui_tests {
             fm.fullscreen_state(),
             Some((project_id, "remote:c1:other-client"))
         );
+    }
+
+    #[gpui::test]
+    fn requested_terminal_focus_waits_for_a_project_missing_from_the_snapshot(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let workspace = workspace_hiding_projects_without_terminals(cx, false);
+        let mut fm = crate::focus::FocusManager::new();
+        let project_id = "remote:c1:p1";
+        workspace.update(cx, |ws, cx| {
+            ws.request_terminal_focus(
+                &mut fm,
+                WindowId::Main,
+                project_id.into(),
+                "remote:c1:command".into(),
+                true,
+                cx,
+            );
+            assert!(
+                ws.data()
+                    .main_window
+                    .sidebar_tree
+                    .expanded_projects
+                    .is_empty()
+            );
+        });
+        sync_and_read_focus(&workspace, &mut fm, cx, api_terminal("other-client"));
+        assert!(!workspace.read_with(cx, |ws, _| {
+            ws.data()
+                .main_window
+                .sidebar_tree
+                .expanded_projects
+                .contains(project_id)
+        }));
+        sync_and_read_focus(&workspace, &mut fm, cx, api_terminal("command"));
+        assert_eq!(
+            fm.focused_terminal_state().map(|f| f.project_id).as_deref(),
+            Some(project_id)
+        );
+        assert!(workspace.read_with(cx, |ws, _| {
+            ws.data()
+                .main_window
+                .sidebar_tree
+                .expanded_projects
+                .contains(project_id)
+        }));
     }
 
     #[gpui::test]

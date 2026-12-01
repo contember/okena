@@ -172,7 +172,7 @@ impl Okena {
                         .find_project_for_terminal(&jump.terminal_id)
                     {
                         let project_id = project.id.clone();
-                        this.jump_to_terminal(&project_id, &jump.terminal_id, None, cx);
+                        this.jump_to_terminal(&project_id, &jump.terminal_id, None, None, cx);
                     }
                 });
             }
@@ -414,11 +414,14 @@ impl Okena {
     }
 
     /// Focus an exact terminal in the requested or best matching window.
+    /// `Some(expand)` queues an external request until its layout arrives;
+    /// `None` keeps notification navigation immediate without replacing that intent.
     pub(super) fn jump_to_terminal(
         &mut self,
         project_id: &str,
         terminal_id: &str,
         requested_window: Option<WindowId>,
+        expand_terminal_list: Option<bool>,
         cx: &mut Context<Self>,
     ) {
         let target = requested_window.unwrap_or_else(|| {
@@ -443,7 +446,11 @@ impl Okena {
                 // focused project drops that context) before the reveal could
                 // retarget it, so a jump out of a fullscreened pane dumped the
                 // user back into the overview.
-                ws.focus_terminal_by_id(fm, target, &pid, &tid, cx);
+                if let Some(expand) = expand_terminal_list {
+                    ws.request_terminal_focus(fm, target, pid, tid, expand, cx);
+                } else {
+                    ws.focus_terminal_by_id(fm, target, &pid, &tid, cx);
+                }
             });
             cx.notify();
         });
