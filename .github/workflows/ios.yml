@@ -54,7 +54,7 @@ jobs:
       CARGO_INCREMENTAL: "0"
       OKENA_BUILD_NUMBER: ${{ inputs.build_number || '1' }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Check build number
         run: |
           [[ "$OKENA_BUILD_NUMBER" =~ ^[1-9][0-9]{0,8}$ ]] || {
@@ -77,7 +77,7 @@ jobs:
           printf '%s\n' "$API_KEY_P8" > "$RUNNER_TEMP/AuthKey.p8"
       - name: Show Xcode version
         run: xcodebuild -version
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: "24"
           cache: npm
@@ -106,7 +106,7 @@ jobs:
           echo "key=ubrn-${{ runner.os }}-$(node -p "require('./node_modules/uniffi-bindgen-react-native/package.json').version")-$(rustc -V | cut -d' ' -f2)" >> "$GITHUB_OUTPUT"
       - name: Restore ubrn build
         id: ubrn-cache
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@v6
         with:
           path: mobile/rn/node_modules/uniffi-bindgen-react-native/target
           key: ${{ steps.ubrn.outputs.key }}
@@ -117,7 +117,7 @@ jobs:
         run: npm run ubrn:ios -- --no-sim
       - name: Save ubrn build
         if: ${{ github.ref == 'refs/heads/main' && steps.ubrn-cache.outputs.cache-hit != 'true' }}
-        uses: actions/cache/save@v4
+        uses: actions/cache/save@v6
         with:
           path: mobile/rn/node_modules/uniffi-bindgen-react-native/target
           key: ${{ steps.ubrn.outputs.key }}
@@ -142,7 +142,7 @@ jobs:
         run: bundle exec pod install
       - name: Upload regenerated Podfile.lock
         if: failure() && steps.pods.outcome == 'failure'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: Podfile.lock
           path: mobile/rn/ios/Podfile.lock

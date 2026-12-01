@@ -49,7 +49,7 @@ jobs:
     timeout-minutes: 120
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Record source commit
         shell: bash
@@ -106,7 +106,7 @@ jobs:
       - name: Build daemon (separate resolution — keeps it GPUI-free)
         run: cargo build --release --target ${{ matrix.target }} -p okena-daemon
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         if: inputs.nightly_manifest != ''
         with:
           python-version: '3.12'
@@ -172,7 +172,7 @@ jobs:
           copy target\${{ matrix.target }}\release\okena-daemon.exe dist\
 
       - name: Upload artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: ${{ matrix.artifact }}
           path: dist/
@@ -185,7 +185,7 @@ jobs:
 
     steps:
       - name: Download all artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           path: artifacts
 
@@ -267,7 +267,7 @@ jobs:
           cat SHA256SUMS
 
       - name: Upload release assets
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: release-assets
           if-no-files-found: error
