@@ -411,6 +411,12 @@ impl RemoteSyncState {
         }
         self.pending_project_visibility
             .retain(|pending| active_connection_ids.contains(&pending.connection_id));
+        // Both wait for projects that may never have materialized, so no
+        // removed project ID above covers them.
+        self.requested_terminal_focus.retain(|_, request| {
+            remote_connection_id(&request.project_id)
+                .is_none_or(|id| active_connection_ids.contains(id))
+        });
         self.requested_fullscreen.retain(|_, request| {
             remote_connection_id(&request.project_id)
                 .is_none_or(|id| active_connection_ids.contains(id))
@@ -515,6 +521,32 @@ mod tests {
             assert_eq!(request.terminal_id, "remote:a:t1");
             sync.retry_requested_terminal_focus(window, request);
         }
+        assert!(sync.take_requested_terminal_focus(window).is_none());
+    }
+
+    #[test]
+    fn requested_terminal_focus_for_an_unsynced_project_drops_with_its_connection() {
+        let window = WindowId::Main;
+        let mut sync = RemoteSyncState::new();
+        sync.queue_requested_terminal_focus(
+            window,
+            "remote:a:p1".into(),
+            "remote:a:t1".into(),
+            true,
+        );
+        let none = HashSet::new();
+
+        let active = HashSet::from(["a".to_string()]);
+        sync.prune_project_state(&active, &none, &none);
+        assert!(sync.take_requested_terminal_focus(window).is_some());
+
+        sync.queue_requested_terminal_focus(
+            window,
+            "remote:a:p1".into(),
+            "remote:a:t1".into(),
+            true,
+        );
+        sync.prune_project_state(&none, &none, &none);
         assert!(sync.take_requested_terminal_focus(window).is_none());
     }
 
