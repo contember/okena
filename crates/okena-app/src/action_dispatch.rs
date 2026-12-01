@@ -210,10 +210,14 @@ impl ActionDispatcher {
                 let terminal_id = make_prefixed_id(&connection_id, terminal_id);
                 let _ = focus_manager.update(cx, |fm, cx| {
                     let _ = workspace.update(cx, |ws, cx| {
-                        if reveal_terminals {
-                            ws.expand_terminal_list(window_id, &project_id, cx);
-                        }
-                        ws.request_terminal_focus(fm, window_id, project_id, terminal_id, cx);
+                        ws.request_terminal_focus(
+                            fm,
+                            window_id,
+                            project_id,
+                            terminal_id,
+                            reveal_terminals,
+                            cx,
+                        );
                     });
                     cx.notify();
                 });

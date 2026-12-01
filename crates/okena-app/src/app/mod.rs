@@ -629,7 +629,17 @@ impl Okena {
                 terminal_id,
                 window,
             } => {
-                this.jump_to_terminal(project_id, terminal_id, *window, cx);
+                let expand_terminal_list = crate::settings::settings_entity(cx)
+                    .read(cx)
+                    .settings
+                    .expand_terminal_list_on_open;
+                this.jump_to_terminal(
+                    project_id,
+                    terminal_id,
+                    *window,
+                    Some(expand_terminal_list),
+                    cx,
+                );
             }
             RemoteManagerEvent::ProjectVisibilityRequested {
                 project_id,

@@ -76,6 +76,7 @@ pub struct PendingRemoteFocus {
 pub(crate) struct PendingTerminalFocus {
     pub project_id: String,
     pub terminal_id: String,
+    pub expand_terminal_list: bool,
     attempts: u8,
 }
 
@@ -148,12 +149,14 @@ impl RemoteSyncState {
         window_id: WindowId,
         project_id: String,
         terminal_id: String,
+        expand_terminal_list: bool,
     ) {
         self.requested_terminal_focus.insert(
             window_id,
             PendingTerminalFocus {
                 project_id,
                 terminal_id,
+                expand_terminal_list,
                 attempts: 0,
             },
         );
@@ -501,7 +504,12 @@ mod tests {
         let window = WindowId::Extra(Uuid::new_v4());
         let mut sync = RemoteSyncState::new();
 
-        sync.queue_requested_terminal_focus(window, "remote:a:p1".into(), "remote:a:t1".into());
+        sync.queue_requested_terminal_focus(
+            window,
+            "remote:a:p1".into(),
+            "remote:a:t1".into(),
+            false,
+        );
         for _ in 0..MAX_REMOTE_FOCUS_ATTEMPTS {
             let request = sync.take_requested_terminal_focus(window).unwrap();
             assert_eq!(request.terminal_id, "remote:a:t1");
