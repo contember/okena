@@ -1653,7 +1653,10 @@ pub fn terminal_launch_plan(
     on_create: Option<&str>,
     env_vars: &HashMap<String, String>,
 ) -> TerminalLaunchPlan {
-    if shell_wrapper.is_none() && on_create.is_none() {
+    // A direct program owns the pane: no hook or wrapper runs in front of it.
+    if (shell_wrapper.is_none() && on_create.is_none())
+        || matches!(shell, ShellType::Program { .. })
+    {
         return TerminalLaunchPlan::for_shell(shell);
     }
 
@@ -2579,6 +2582,23 @@ mod tests {
             }
             other => panic!("Expected ShellType::Custom, got: {:?}", other),
         }
+    }
+
+    #[test]
+    fn direct_program_skips_create_hook_and_shell_wrapper() {
+        let program = ShellType::Program {
+            path: "codex".into(),
+            args: vec!["--no-daemon".into()],
+        };
+        let env = HashMap::from([("OKENA_PROJECT_ID".to_string(), "p".to_string())]);
+        let plan = terminal_launch_plan(
+            program.clone(),
+            Some("wrap {shell}"),
+            Some("echo ready"),
+            &env,
+        );
+
+        assert_eq!(plan, TerminalLaunchPlan::for_shell(program));
     }
 
     #[cfg(windows)]

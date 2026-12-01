@@ -863,9 +863,6 @@ fn effective_terminal_launch(
     env: &HashMap<String, String>,
 ) -> TerminalLaunchPlan {
     let shell = shell_type.resolve_default(project_default_shell, global_default_shell);
-    if matches!(shell, ShellType::Program { .. }) {
-        return TerminalLaunchPlan::for_shell(shell);
-    }
     let composed = match (on_create, startup_command) {
         (Some(hook), Some(command)) => Some(format!(
             "{hook}{}{command}",
