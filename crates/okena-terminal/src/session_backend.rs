@@ -264,10 +264,16 @@ impl ResolvedBackend {
                         format!(" {} '-ic' {}", shell_escape(&sh), shell_escape(cmd))
                     }
                     Some(SessionCommand::Program { program, args }) => {
-                        let mut parts = Vec::with_capacity(args.len() + 1);
-                        parts.push(shell_escape(program));
-                        parts.extend(args.iter().map(|arg| shell_escape(arg)));
-                        format!(" {}", parts.join(" "))
+                        if args.is_empty() {
+                            // tmux runs a single command string in a shell.
+                            let exec = format!("exec {}", shell_escape(program));
+                            format!(" {}", shell_escape(&exec))
+                        } else {
+                            let mut parts = Vec::with_capacity(args.len() + 1);
+                            parts.push(shell_escape(program));
+                            parts.extend(args.iter().map(|arg| shell_escape(arg)));
+                            format!(" {}", parts.join(" "))
+                        }
                     }
                     None => String::new(),
                 };

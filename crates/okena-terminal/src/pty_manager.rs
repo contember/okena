@@ -1017,6 +1017,28 @@ impl PtyManager {
             active: true,
         };
 
+        if let ShellType::Program { path, .. } = &plan.route
+            && path.trim().is_empty()
+        {
+            anyhow::bail!("program must not be empty");
+        }
+        #[cfg(windows)]
+        if let ShellType::Program { path, args } = &plan.route {
+            match self.session_backend() {
+                ResolvedBackend::Psmux { direct_argv: false } => {
+                    anyhow::bail!("direct programs require psmux 3.4 or later");
+                }
+                ResolvedBackend::Psmux { direct_argv: true }
+                    if std::iter::once(path)
+                        .chain(args)
+                        .any(|arg| matches!(arg.as_str(), ";" | "\\;")) =>
+                {
+                    anyhow::bail!("psmux reserves standalone semicolons as command separators");
+                }
+                _ => {}
+            }
+        }
+
         let pty_system = native_pty_system();
         let pair = pty_system.openpty(PtySize {
             rows: 24,
@@ -1375,9 +1397,31 @@ impl PtyManager {
         environment
     }
 
-    /// Build the command to run in the terminal.
-    /// On Unix, returns just the CommandBuilder.
-    /// On Windows, also returns WSL distro/backend info for session persistence.
+    /// Select the command passed to the session manager.
+    fn session_command(plan: &TerminalLaunchPlan) -> Option<SessionCommand<'_>> {
+        if let Some(command) = &plan.initial_command {
+            return Some(SessionCommand::Program {
+                program: &command.program,
+                args: &command.args,
+            });
+        }
+        let (program, args) = match &plan.route {
+            ShellType::Program { path, args } => (path, args),
+            // Preserve the original custom-shell handling on each platform.
+            #[cfg(windows)]
+            ShellType::Custom { path, args } => (path, args),
+            #[cfg(unix)]
+            ShellType::Custom { args, .. }
+                if args.len() == 2 && matches!(args[0].as_str(), "-c" | "-ic") =>
+            {
+                return Some(SessionCommand::ShellScript(&args[1]));
+            }
+            _ => return None,
+        };
+        Some(SessionCommand::Program { program, args })
+    }
+
+    /// Build the Unix PTY command, including the session manager when configured.
     #[cfg(unix)]
     fn build_terminal_command(
         &self,
@@ -1387,24 +1431,7 @@ impl PtyManager {
         launch_environment: &[(String, Option<String>)],
     ) -> CommandBuilder {
         let session_backend = self.session_backend();
-        // Extract custom command from ShellType::Custom{path:<shell>, args:["-c"/"-ic", cmd]}
-        // so it can be passed to the session backend
-        let custom_command = plan.initial_command.as_ref().map_or_else(
-            || match &plan.route {
-                ShellType::Custom { args, .. }
-                    if args.len() == 2 && (args[0] == "-c" || args[0] == "-ic") =>
-                {
-                    Some(SessionCommand::ShellScript(args[1].as_str()))
-                }
-                _ => None,
-            },
-            |command| {
-                Some(SessionCommand::Program {
-                    program: command.program.as_str(),
-                    args: &command.args,
-                })
-            },
-        );
+        let custom_command = Self::session_command(plan);
 
         // Cloned out: the first call probes the user manager.
         let pane_memory = self.pane_memory.lock().clone();
@@ -1479,23 +1506,7 @@ impl PtyManager {
         let session_backend = self.session_backend();
         let session_backend_preference = self.session_backend_preference();
 
-        // Preserve the exact executable and argv for psmux. In particular,
-        // keep-alive hooks require cmd.exe delayed expansion via `/V:ON`.
-        let custom_command = plan.initial_command.as_ref().map_or_else(
-            || match &plan.route {
-                ShellType::Custom { path, args } => Some(SessionCommand::Program {
-                    program: path.as_str(),
-                    args,
-                }),
-                _ => None,
-            },
-            |command| {
-                Some(SessionCommand::Program {
-                    program: command.program.as_str(),
-                    args: &command.args,
-                })
-            },
-        );
+        let custom_command = Self::session_command(plan);
 
         // Wrap a non-WSL shell through the host session backend (psmux) when one
         // is available. WSL terminals get their own per-distro backend below

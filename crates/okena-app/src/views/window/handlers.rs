@@ -48,7 +48,7 @@ fn start_page_shortcut_action<'a>(
     focus: StartPageShortcutFocus<'_>,
     project_layout: impl Fn(&str) -> Option<Option<&'a LayoutNode>>,
     show_start_page: bool,
-) -> Option<(String, ActionRequest)> {
+) -> Option<Result<(String, ActionRequest), &'static str>> {
     let project_id = focus
         .fullscreen
         .map(|(project_id, _)| project_id)
@@ -64,32 +64,31 @@ fn start_page_shortcut_action<'a>(
         None => return None,
     };
 
-    let shell = button.shell.clone().unwrap_or_default();
-    let command = button.command.clone();
-    let action = match node {
+    let (terminal_id, page_id) = match node {
         Some(LayoutNode::Terminal {
             terminal_id: Some(terminal_id),
             ..
-        }) => ActionRequest::AddCommandTab {
-            project_id: project_id.to_owned(),
-            terminal_id: terminal_id.clone(),
-            shell,
-            command,
-        },
-        Some(node) => ActionRequest::LaunchStartPage {
-            project_id: project_id.to_owned(),
-            page_id: Some(node.start_page()?.id.clone()),
-            shell,
-            command: Some(command),
-        },
-        None => ActionRequest::LaunchStartPage {
-            project_id: project_id.to_owned(),
-            page_id: None,
-            shell,
-            command: Some(command),
-        },
+        }) => (Some(terminal_id), None),
+        Some(node) => (None, Some(node.start_page()?.id.clone())),
+        None => (None, None),
     };
-    Some((project_id.to_owned(), action))
+    Some(button.launch().map(|(shell, command)| {
+        let action = match terminal_id {
+            Some(terminal_id) => ActionRequest::AddCommandTab {
+                project_id: project_id.to_owned(),
+                terminal_id: terminal_id.clone(),
+                shell,
+                command: command.unwrap_or_default(),
+            },
+            None => ActionRequest::LaunchStartPage {
+                project_id: project_id.to_owned(),
+                page_id,
+                shell,
+                command,
+            },
+        };
+        (project_id.to_owned(), action)
+    }))
 }
 
 impl WindowView {
@@ -240,9 +239,16 @@ impl WindowView {
             cx.propagate();
             return;
         }
-        let Some((project_id, action)) = self.start_page_shortcut_request(shortcut, cx) else {
-            cx.propagate();
-            return;
+        let (project_id, action) = match self.start_page_shortcut_request(shortcut, cx) {
+            Some(Ok(request)) => request,
+            Some(Err(error)) => {
+                okena_workspace::toast::ToastManager::error(error, cx);
+                return;
+            }
+            None => {
+                cx.propagate();
+                return;
+            }
         };
         if let Some(dispatcher) = self.dispatcher_for_project(&project_id, cx) {
             dispatcher.dispatch(action, cx);
@@ -253,7 +259,7 @@ impl WindowView {
         &self,
         shortcut: &str,
         cx: &Context<Self>,
-    ) -> Option<(String, ActionRequest)> {
+    ) -> Option<Result<(String, ActionRequest), &'static str>> {
         let settings = crate::settings::settings_entity(cx);
         let settings = &settings.read(cx).settings;
         let button = crate::keybindings::start_page_button_for_shortcut(
@@ -1786,6 +1792,7 @@ mod start_page_shortcut_tests {
                 args: vec![],
             }),
             shortcut: Some("ctrl-alt-shift-x".into()),
+            run_directly: false,
         }
     }
 
@@ -1810,7 +1817,8 @@ mod start_page_shortcut_tests {
             },
             show_start_page,
         )
-        .map(|(project_id, action)| {
+        .map(|request| {
+            let (project_id, action) = request.unwrap();
             let mut value = serde_json::to_value(action).unwrap();
             value["target_project"] = project_id.into();
             value
@@ -1845,6 +1853,40 @@ mod start_page_shortcut_tests {
         assert_eq!(launched["action"], "launch_start_page");
         assert_eq!(launched["page_id"], "page");
         assert_eq!(launched["command"], "git status");
+    }
+
+    #[test]
+    fn direct_program_shortcut_preserves_argv_in_both_panes() {
+        let direct = StartPageButton {
+            command: r#"codex.exe --no-daemon "two words""#.into(),
+            run_directly: true,
+            ..button()
+        };
+        let program = ShellType::Program {
+            path: "codex.exe".into(),
+            args: vec!["--no-daemon".into(), "two words".into()],
+        };
+        let layout = LayoutNode::Tabs {
+            active_tab: 0,
+            children: vec![running("t1"), start_page("page")],
+        };
+        for (index, action_name) in [(0, "add_command_tab"), (1, "launch_start_page")] {
+            let (_, action) = start_page_shortcut_action(
+                &direct,
+                terminal("a", &[index]),
+                |_| Some(Some(&layout)),
+                true,
+            )
+            .unwrap()
+            .unwrap();
+            let launch = serde_json::to_value(action).unwrap();
+            assert_eq!(launch["action"], action_name);
+            assert_eq!(launch["shell"], json!(program));
+            assert_eq!(
+                launch["command"],
+                if index == 0 { json!("") } else { Value::Null }
+            );
+        }
     }
 
     #[test]

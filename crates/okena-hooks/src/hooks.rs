@@ -1653,7 +1653,10 @@ pub fn terminal_launch_plan(
     on_create: Option<&str>,
     env_vars: &HashMap<String, String>,
 ) -> TerminalLaunchPlan {
-    if shell_wrapper.is_none() && on_create.is_none() {
+    // A direct program owns the pane: no hook or wrapper runs in front of it.
+    if (shell_wrapper.is_none() && on_create.is_none())
+        || matches!(shell, ShellType::Program { .. })
+    {
         return TerminalLaunchPlan::for_shell(shell);
     }
 
@@ -1712,7 +1715,7 @@ fn terminal_launch_parts(shell: &ShellType) -> (String, Vec<String>, String, &'s
             "; ",
             true,
         ),
-        ShellType::Custom { path, args } => {
+        ShellType::Custom { path, args } | ShellType::Program { path, args } => {
             let mut command_args = args.clone();
             command_args.push("-ic".to_string());
             (
@@ -1728,7 +1731,9 @@ fn terminal_launch_parts(shell: &ShellType) -> (String, Vec<String>, String, &'s
     #[cfg(not(windows))]
     {
         let (program, mut args) = match shell {
-            ShellType::Custom { path, args } => (path.clone(), args.clone()),
+            ShellType::Custom { path, args } | ShellType::Program { path, args } => {
+                (path.clone(), args.clone())
+            }
             ShellType::Default => (
                 std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".to_string()),
                 Vec::new(),
@@ -2577,6 +2582,23 @@ mod tests {
             }
             other => panic!("Expected ShellType::Custom, got: {:?}", other),
         }
+    }
+
+    #[test]
+    fn direct_program_skips_create_hook_and_shell_wrapper() {
+        let program = ShellType::Program {
+            path: "codex".into(),
+            args: vec!["--no-daemon".into()],
+        };
+        let env = HashMap::from([("OKENA_PROJECT_ID".to_string(), "p".to_string())]);
+        let plan = terminal_launch_plan(
+            program.clone(),
+            Some("wrap {shell}"),
+            Some("echo ready"),
+            &env,
+        );
+
+        assert_eq!(plan, TerminalLaunchPlan::for_shell(program));
     }
 
     #[cfg(windows)]
