@@ -60,24 +60,24 @@ jobs:
       OKENA_VERSION_CODE: ${{ inputs.version_code || '1' }}
       OKENA_APPLICATION_ID: ${{ inputs.application_id || vars.ANDROID_APPLICATION_ID || 'com.contember.okena' }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Derive version code from the run number
         if: ${{ env.OKENA_SIGNED == 'true' && github.event_name == 'push' }}
         # The offset keeps automatic main builds above the manually dispatched version codes.
         run: echo "OKENA_VERSION_CODE=$((1000 + GITHUB_RUN_NUMBER))" >> "$GITHUB_ENV"
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: "24"
           cache: npm
           cache-dependency-path: mobile/rn/package-lock.json
-      - uses: actions/setup-java@v4
+      - uses: actions/setup-java@v6
         with:
           distribution: temurin
           java-version: "17"
-      - uses: android-actions/setup-android@v3
+      - uses: android-actions/setup-android@v4
         with:
           packages: platform-tools
-      - uses: gradle/actions/setup-gradle@v4
+      - uses: gradle/actions/setup-gradle@v5
       - name: Prepare upload key
         if: ${{ env.OKENA_SIGNED == 'true' }}
         env:
@@ -116,7 +116,7 @@ jobs:
           echo "key=ubrn-${{ runner.os }}-$(node -p "require('./node_modules/uniffi-bindgen-react-native/package.json').version")-$(rustc -V | cut -d' ' -f2)" >> "$GITHUB_OUTPUT"
       - name: Restore ubrn build
         id: ubrn-cache
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@v6
         with:
           path: mobile/rn/node_modules/uniffi-bindgen-react-native/target
           key: ${{ steps.ubrn.outputs.key }}
@@ -135,7 +135,7 @@ jobs:
         run: npm run ubrn:android
       - name: Save ubrn build
         if: ${{ github.ref == 'refs/heads/main' && steps.ubrn-cache.outputs.cache-hit != 'true' }}
-        uses: actions/cache/save@v4
+        uses: actions/cache/save@v6
         with:
           path: mobile/rn/node_modules/uniffi-bindgen-react-native/target
           key: ${{ steps.ubrn.outputs.key }}
@@ -176,7 +176,7 @@ jobs:
         run: |
           jarsigner -verify android/app/build/outputs/bundle/release/app-release.aab | tee "$RUNNER_TEMP/signature.txt"
           grep -q 'jar verified' "$RUNNER_TEMP/signature.txt"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: okena-android-${{ env.OKENA_SIGNED == 'true' && 'signed' || 'unsigned-validation' }}-${{ env.OKENA_APPLICATION_ID }}-${{ env.OKENA_VERSION_CODE }}
           path: |
