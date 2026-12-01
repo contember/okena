@@ -20,7 +20,8 @@ pub fn parse_direct_command(command: &str) -> Result<ShellType, &'static str> {
     if command.contains('\0') {
         return Err("The command contains a null character.");
     }
-    let mut args = split_command_line(command.trim())?.into_iter();
+    let mut args =
+        split_command_line(command.trim_matches(|ch: char| ch.is_ascii_whitespace()))?.into_iter();
     let path = args
         .next()
         .filter(|path| !path.trim().is_empty())
@@ -159,6 +160,24 @@ mod tests {
         for command in ["", "\"\" argument", "codex \"open quote", "codex\0ignored"] {
             assert!(parse_direct_command(command).is_err(), "{command:?}");
         }
+    }
+
+    #[test]
+    fn start_page_splits_and_trims_only_on_ascii_whitespace() {
+        assert_eq!(
+            parse_direct_command(" \tcodex\u{a0}x --flag\n").unwrap(),
+            ShellType::Program {
+                path: "codex\u{a0}x".into(),
+                args: vec!["--flag".into()],
+            }
+        );
+        assert_eq!(
+            parse_direct_command("\u{a0}codex").unwrap(),
+            ShellType::Program {
+                path: "\u{a0}codex".into(),
+                args: Vec::new(),
+            }
+        );
     }
 
     #[test]
