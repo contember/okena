@@ -104,14 +104,12 @@ impl SettingsPanel {
                 .placeholder("Command")
                 .default_value(
                     value
-                        .map(|button| button.command_line().into_owned())
+                        .map(|button| button.command.clone())
                         .unwrap_or_default(),
                 )
         });
-        let direct = value.is_some_and(StartPageButton::is_direct);
-        let shell = value
-            .and_then(|button| button.shell.clone())
-            .filter(|shell| !matches!(shell, ShellType::Program { .. }));
+        let direct = value.is_some_and(|button| button.run_directly);
+        let shell = value.and_then(|button| button.shell.clone());
         for input in [&name, &command] {
             cx.subscribe(input, |_, _, _: &InputChangedEvent, cx| cx.notify())
                 .detach();
@@ -561,14 +559,13 @@ impl SettingsPanel {
                         if draft_index == Some(index) {
                             return self.render_start_page_button_editor(cx).into_any_element();
                         }
-                        let mode = if item.is_direct() {
+                        let mode = if item.run_directly {
                             "Run directly".to_owned()
                         } else {
                             item.shell
                                 .as_ref()
                                 .map_or_else(|| PROJECT_DEFAULT.to_owned(), ShellType::display_name)
                         };
-                        let command = item.command_line().into_owned();
                         let details = match item.shortcut.as_deref() {
                             Some(shortcut) => format!("{mode} · {}", format_keystroke(shortcut)),
                             None => mode,
@@ -589,7 +586,7 @@ impl SettingsPanel {
                                 .whitespace_nowrap()
                                 .text_size(ui_text_md(cx))
                                 .text_color(rgb(t.text_secondary))
-                                .child(command),
+                                .child(item.command.clone()),
                         )
                         .when_some(shortcut_error, |row, error| {
                             row.child(

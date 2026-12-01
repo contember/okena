@@ -1,31 +1,17 @@
-use std::borrow::Cow;
-
 use okena_core::shell::ShellType;
 
 use super::StartPageButton;
 
 impl StartPageButton {
-    pub fn is_direct(&self) -> bool {
-        self.run_directly || matches!(self.shell, Some(ShellType::Program { .. }))
-    }
-
-    pub fn command_line(&self) -> Cow<'_, str> {
-        // The first preview stored structured arguments in the button's shell.
-        if let Some(ShellType::Program { path, args }) = &self.shell
-            && !self.run_directly
-        {
-            return Cow::Owned(format_command_line(path, args));
-        }
-        Cow::Borrowed(&self.command)
-    }
-
+    /// The shell and optional shell command a click on this button launches.
     pub fn launch(&self) -> Result<(ShellType, Option<String>), &'static str> {
         if self.run_directly {
             return Ok((parse_direct_command(&self.command)?, None));
         }
-        let shell = self.shell.clone().unwrap_or_default();
-        let command = (!matches!(shell, ShellType::Program { .. })).then(|| self.command.clone());
-        Ok((shell, command))
+        Ok((
+            self.shell.clone().unwrap_or_default(),
+            Some(self.command.clone()),
+        ))
     }
 }
 
@@ -90,39 +76,6 @@ fn split_command_line(command: &str) -> Result<Vec<String>, &'static str> {
     Ok(args)
 }
 
-fn format_command_line(path: &str, args: &[String]) -> String {
-    std::iter::once(path)
-        .chain(args.iter().map(String::as_str))
-        .map(quote_command_arg)
-        .collect::<Vec<_>>()
-        .join(" ")
-}
-
-fn quote_command_arg(arg: &str) -> Cow<'_, str> {
-    if !arg.is_empty() && !arg.chars().any(|ch| ch.is_whitespace() || ch == '"') {
-        return Cow::Borrowed(arg);
-    }
-    let mut quoted = String::from("\"");
-    let mut backslashes = 0;
-    for ch in arg.chars() {
-        if ch == '\\' {
-            backslashes += 1;
-            continue;
-        }
-        let escapes = if ch == '"' {
-            2 * backslashes + 1
-        } else {
-            backslashes
-        };
-        quoted.extend(std::iter::repeat_n('\\', escapes));
-        quoted.push(ch);
-        backslashes = 0;
-    }
-    quoted.extend(std::iter::repeat_n('\\', 2 * backslashes));
-    quoted.push('"');
-    Cow::Owned(quoted)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -152,9 +105,53 @@ mod tests {
                 None,
             )
         );
-        assert_eq!(button.command_line(), text);
+        assert_eq!(button.command, text);
         button.run_directly = false;
         assert_eq!(button.launch().unwrap(), shell_launch);
+    }
+
+    #[test]
+    fn start_page_buttons_without_run_directly_load_and_save_unchanged() {
+        let saved = serde_json::json!([
+            {"name": "Git", "command": "git status", "shell": null},
+            {
+                "name": "Login shell",
+                "command": "htop",
+                "shell": {"type": "Custom", "path": "/bin/bash", "args": ["-l"]},
+                "shortcut": "ctrl-alt-shift-x"
+            }
+        ]);
+        let buttons: Vec<StartPageButton> = serde_json::from_value(saved.clone()).unwrap();
+        assert!(buttons.iter().all(|button| !button.run_directly));
+        assert_eq!(serde_json::to_value(&buttons).unwrap(), saved);
+        assert_eq!(
+            buttons[0].launch().unwrap(),
+            (ShellType::Default, Some("git status".into()))
+        );
+    }
+
+    #[test]
+    fn start_page_direct_button_round_trips_through_settings_json() {
+        let button = StartPageButton {
+            name: "Codex".into(),
+            command: r#""C:\Program Files\Codex\codex.exe" --no-daemon"#.into(),
+            run_directly: true,
+            ..Default::default()
+        };
+        let saved = serde_json::to_value(&button).unwrap();
+        assert_eq!(saved["run_directly"], true);
+        let loaded: StartPageButton = serde_json::from_value(saved).unwrap();
+        assert_eq!(loaded, button);
+        assert_eq!(
+            loaded.launch().unwrap(),
+            (
+                ShellType::Program {
+                    path: r"C:\Program Files\Codex\codex.exe".into(),
+                    args: vec!["--no-daemon".into()],
+                },
+                None,
+            )
+        );
     }
 
     #[test]
@@ -162,28 +159,6 @@ mod tests {
         for command in ["", "\"\" argument", "codex \"open quote", "codex\0ignored"] {
             assert!(parse_direct_command(command).is_err(), "{command:?}");
         }
-    }
-
-    #[test]
-    fn start_page_preview_arguments_round_trip_through_one_line() {
-        let legacy = StartPageButton {
-            shell: Some(ShellType::Program {
-                path: "tools with spaces/codex".into(),
-                args: vec![
-                    "--no-daemon".into(),
-                    "two words\\".into(),
-                    "\"quoted\"".into(),
-                    String::new(),
-                ],
-            }),
-            ..Default::default()
-        };
-        let command = legacy.command_line();
-        assert!(legacy.is_direct());
-        assert_eq!(
-            parse_direct_command(&command).unwrap(),
-            legacy.launch().unwrap().0
-        );
     }
 
     #[test]
