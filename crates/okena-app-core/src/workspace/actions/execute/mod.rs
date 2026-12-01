@@ -863,6 +863,9 @@ fn effective_terminal_launch(
     env: &HashMap<String, String>,
 ) -> TerminalLaunchPlan {
     let shell = shell_type.resolve_default(project_default_shell, global_default_shell);
+    if matches!(shell, ShellType::Program { .. }) {
+        return TerminalLaunchPlan::for_shell(shell);
+    }
     let composed = match (on_create, startup_command) {
         (Some(hook), Some(command)) => Some(format!(
             "{hook}{}{command}",
@@ -1138,7 +1141,7 @@ fn spawn_terminals(
             .cloned();
         let resume_command = pending_session
             .as_ref()
-            .filter(|_| auto_resume)
+            .filter(|_| auto_resume && !matches!(shell_type, ShellType::Program { .. }))
             .and_then(|session| {
                 okena_core::agent_harness::resume_command_line(
                     session,
@@ -1640,6 +1643,27 @@ mod reconnect_shell_tests {
         let body = plan.initial_command.unwrap().args.join(" ");
         assert!(body.find("echo hook").unwrap() < body.find("my-alias --check").unwrap());
         assert!(backend.input_transport.input.lock().unwrap().is_empty());
+
+        let program = ShellType::Program {
+            path: "codex".into(),
+            args: vec!["--no-daemon".into()],
+        };
+        let direct_tab = ActionRequest::AddCommandTab {
+            project_id: "project".into(),
+            terminal_id: "source".into(),
+            shell: program.clone(),
+            command: String::new(),
+        };
+        assert!(matches!(
+            run(direct_tab, &mut ws, &mut focus),
+            ActionResult::Ok(Some(_))
+        ));
+        let direct_plan = backend.plans.lock().unwrap().last().unwrap().clone();
+        assert_eq!(direct_plan.route, program);
+        assert!(direct_plan.initial_command.is_none());
+        let layout = ws.project("project").unwrap().layout.as_ref().unwrap();
+        assert_eq!(layout.find_terminal_path("source"), Some(vec![0]));
+        assert_eq!(ws.get_terminal_shell("project", &[3]), Some(program));
     }
 
     #[test]
@@ -1738,6 +1762,74 @@ mod reconnect_shell_tests {
         let body = plan.initial_command.unwrap().args.join(" ");
         assert!(body.find("echo hook").unwrap() < body.find("my-alias --check").unwrap());
         assert!(backend.input_transport.input.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn start_page_direct_program_is_persisted_for_reconnect() {
+        use super::{ActionRequest, ActionResult, WindowId, execute_action};
+
+        let mut ws = workspace_with_terminal(ShellType::Default, None, None, None);
+        ws.with_project("project", &mut TestCx, |p| {
+            p.layout = None;
+            true
+        });
+        let backend = RecordingBackend::default();
+        let terminals: TerminalsRegistry = Arc::new(Default::default());
+        let mut focus = crate::workspace::focus::FocusManager::default();
+        let mut settings = super::AppSettings::default();
+        settings.hooks.terminal.on_create = Some("echo hook".into());
+        settings.hooks.terminal.shell_wrapper = Some("wrap {shell}".into());
+        let program = serde_json::json!({
+            "type": "Program",
+            "path": "codex.exe",
+            "args": ["--no-daemon", "two words", ""]
+        });
+        let request: ActionRequest = serde_json::from_value(serde_json::json!({
+            "action": "launch_start_page",
+            "project_id": "project",
+            "shell": program
+        }))
+        .expect("Start Page accepts a direct program");
+        assert!(matches!(
+            execute_action(
+                request,
+                &mut ws,
+                WindowId::Main,
+                &mut focus,
+                &backend,
+                &terminals,
+                &settings,
+                &mut TestCx,
+            ),
+            ActionResult::Ok(Some(_))
+        ));
+        let plan = backend.plans.lock().unwrap()[0].clone();
+        assert_eq!(serde_json::to_value(&plan.route).unwrap(), program);
+        assert_eq!(plan.initial_command, None);
+
+        let layout = ws.project("project").unwrap().layout.as_ref().unwrap();
+        let snapshot = serde_json::to_value(layout.to_api()).unwrap();
+        let mut display_shell = program;
+        display_shell["type"] = "Custom".into();
+        assert_eq!(snapshot["shell_type"], display_shell);
+        assert!(matches!(
+            layout.clone_structure(),
+            LayoutNode::Terminal {
+                shell_type: ShellType::Default,
+                ..
+            }
+        ));
+        let restored = serde_json::from_value(serde_json::to_value(layout).unwrap()).unwrap();
+        ws.with_project("project", &mut TestCx, |p| {
+            p.layout = Some(restored);
+            true
+        });
+        let restored_terminals: TerminalsRegistry = Arc::new(Default::default());
+        assert!(
+            super::ensure_terminal("terminal", &restored_terminals, &backend, &ws, &settings)
+                .is_some()
+        );
+        assert_eq!(backend.plans.lock().unwrap()[1], plan);
     }
 
     #[test]

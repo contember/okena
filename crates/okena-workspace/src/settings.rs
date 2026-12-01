@@ -533,9 +533,14 @@ pub struct StartPageButton {
     pub name: String,
     pub command: String,
     pub shell: Option<okena_core::shell::ShellType>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub run_directly: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub shortcut: Option<String>,
 }
+
+mod start_page;
+pub use start_page::parse_direct_command;
 
 /// App settings (persisted separately from workspace)
 #[derive(Clone, Debug, Serialize, Deserialize)]

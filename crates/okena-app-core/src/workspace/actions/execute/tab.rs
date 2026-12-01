@@ -72,7 +72,7 @@ pub(super) fn add_command_tab(
     settings: &AppSettings,
     cx: &mut impl WorkspaceCx,
 ) -> ActionResult {
-    if command.trim().is_empty() {
+    if !matches!(shell, ShellType::Program { .. }) && command.trim().is_empty() {
         return ActionResult::Err("command must not be empty".to_owned());
     }
     let Some(project) = ws.project(project_id) else {

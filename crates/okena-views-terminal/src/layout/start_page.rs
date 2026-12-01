@@ -71,20 +71,13 @@ fn render_start_page_buttons<D: ActionDispatch>(
     cx: &App,
 ) -> impl IntoElement {
     let t = theme(cx);
-    let launcher = |id: SharedString,
-                    label: SharedString,
-                    shell,
-                    command: Option<String>,
-                    shortcut: Option<String>| {
-        let primary = command.is_none();
-        let action = if buttons.is_some() {
-            launch_request(project_id, page_id, shell, command)
-        } else {
-            ActionRequest::CreateTerminal {
-                project_id: project_id.to_owned(),
-                start_page: false,
-            }
-        };
+    let launcher = |id: SharedString, label: SharedString, button: Option<&StartPageButton>| {
+        let primary = button.is_none();
+        let shortcut = button.and_then(|button| button.shortcut.clone());
+        let button = button.cloned();
+        let project_id = project_id.to_owned();
+        let page_id = page_id.map(str::to_owned);
+        let show_start_page = buttons.is_some();
         let dispatcher = dispatcher.cloned();
         let (fg, bg, hover) = if primary {
             (
@@ -136,7 +129,23 @@ fn render_start_page_buttons<D: ActionDispatch>(
             })
             .on_click(move |_, _, cx| {
                 if let Some(dispatcher) = &dispatcher {
-                    dispatcher.dispatch(action.clone(), cx);
+                    let launch = button
+                        .as_ref()
+                        .map_or_else(|| Ok((ShellType::Default, None)), StartPageButton::launch);
+                    match launch {
+                        Ok((shell, command)) => {
+                            let action = if show_start_page {
+                                launch_request(&project_id, page_id.as_deref(), shell, command)
+                            } else {
+                                ActionRequest::CreateTerminal {
+                                    project_id: project_id.clone(),
+                                    start_page: false,
+                                }
+                            };
+                            dispatcher.dispatch(action, cx);
+                        }
+                        Err(error) => okena_workspace::toast::ToastManager::error(error, cx),
+                    }
                 }
                 cx.stop_propagation();
             })
@@ -152,8 +161,6 @@ fn render_start_page_buttons<D: ActionDispatch>(
         .child(launcher(
             "start-terminal-btn".into(),
             "Start Terminal".into(),
-            ShellType::Default,
-            None,
             None,
         ))
         .children(
@@ -165,9 +172,7 @@ fn render_start_page_buttons<D: ActionDispatch>(
                     launcher(
                         format!("start-page-button-{index}").into(),
                         button.name.clone().into(),
-                        button.shell.clone().unwrap_or_default(),
-                        Some(button.command.clone()),
-                        button.shortcut.clone(),
+                        Some(button),
                     )
                 }),
         )

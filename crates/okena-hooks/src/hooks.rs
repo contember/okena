@@ -1712,7 +1712,7 @@ fn terminal_launch_parts(shell: &ShellType) -> (String, Vec<String>, String, &'s
             "; ",
             true,
         ),
-        ShellType::Custom { path, args } => {
+        ShellType::Custom { path, args } | ShellType::Program { path, args } => {
             let mut command_args = args.clone();
             command_args.push("-ic".to_string());
             (
@@ -1728,7 +1728,9 @@ fn terminal_launch_parts(shell: &ShellType) -> (String, Vec<String>, String, &'s
     #[cfg(not(windows))]
     {
         let (program, mut args) = match shell {
-            ShellType::Custom { path, args } => (path.clone(), args.clone()),
+            ShellType::Custom { path, args } | ShellType::Program { path, args } => {
+                (path.clone(), args.clone())
+            }
             ShellType::Default => (
                 std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".to_string()),
                 Vec::new(),

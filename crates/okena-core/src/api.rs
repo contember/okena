@@ -1033,6 +1033,7 @@ pub enum ActionRequest {
         /// The source terminal whose current directory and tab group are used.
         terminal_id: String,
         shell: ShellType,
+        /// The shell command, or an empty string when the pane runs a program directly.
         command: String,
     },
     SetActiveTab {

@@ -482,7 +482,7 @@ fn terminal_shell(node: &ApiLayoutNode, terminal_id: &str) -> Option<ShellType> 
 /// looking through an `env` wrapper.
 fn reads_posix_quoting(shell: &ShellType) -> bool {
     let program = match shell {
-        ShellType::Custom { path, args } => {
+        ShellType::Custom { path, args } | ShellType::Program { path, args } => {
             if program_name(path) == "env" {
                 match args
                     .iter()

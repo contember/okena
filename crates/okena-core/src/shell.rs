@@ -37,6 +37,12 @@ pub enum ShellType {
         distro: Option<String>,
     },
 
+    /// Run a program directly and preserve its argv when the pane is recreated.
+    Program {
+        path: String,
+        #[serde(default)]
+        args: Vec<String>,
+    },
     /// Custom shell with path and arguments
     Custom {
         path: String,
@@ -95,7 +101,7 @@ impl ShellType {
             ShellType::Wsl { distro: None } => "WSL (Default)".to_string(),
             #[cfg(windows)]
             ShellType::Wsl { distro: Some(d) } => format!("WSL ({})", d),
-            ShellType::Custom { path, .. } => {
+            ShellType::Custom { path, .. } | ShellType::Program { path, .. } => {
                 // Extract filename from path
                 std::path::Path::new(path)
                     .file_name()
@@ -123,6 +129,7 @@ impl ShellType {
             #[cfg(windows)]
             ShellType::Wsl { .. } => "WSL",
             ShellType::Custom { .. } => "Custom",
+            ShellType::Program { .. } => "Program",
         }
     }
 
@@ -145,7 +152,7 @@ impl ShellType {
                 Some(d) => format!("wsl.exe -d {}", d),
                 None => "wsl.exe".to_string(),
             },
-            ShellType::Custom { path, args } => {
+            ShellType::Custom { path, args } | ShellType::Program { path, args } => {
                 if args.is_empty() {
                     shell_quote(path)
                 } else {

@@ -939,7 +939,11 @@ impl LayoutNode {
                 pending_agent_resume: None,
                 minimized: false,
                 detached: false,
-                shell_type: shell_type.clone(),
+                // A fresh pane in a cloned project should open a shell.
+                shell_type: match shell_type {
+                    ShellType::Program { .. } => ShellType::Default,
+                    shell => shell.clone(),
+                },
                 zoom_level: *zoom_level,
             },
             LayoutNode::Split {
@@ -1275,12 +1279,21 @@ impl LayoutNode {
                     .and_then(|id| sizes.get(id))
                     .map(|&(c, r)| (Some(c), Some(r)))
                     .unwrap_or((None, None));
+                // The daemon keeps the launch mode. Clients only need the
+                // program identity to display the pane and quote pasted paths.
+                let shell_type = match shell_type {
+                    ShellType::Program { path, args } => ShellType::Custom {
+                        path: path.clone(),
+                        args: args.clone(),
+                    },
+                    shell => shell.clone(),
+                };
                 okena_core::api::ApiLayoutNode::Terminal {
                     start_page: start_page.clone(),
                     terminal_id: terminal_id.clone(),
                     minimized: *minimized,
                     detached: *detached,
-                    shell_type: shell_type.clone(),
+                    shell_type,
                     cols,
                     rows,
                 }

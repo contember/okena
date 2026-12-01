@@ -641,6 +641,7 @@ mod tests {
                     args: vec!["-l".into()],
                 }),
                 shortcut: Some("ctrl-alt-shift-x".into()),
+                run_directly: false,
             },
         ];
         edited.start_page_buttons.swap(0, 1);

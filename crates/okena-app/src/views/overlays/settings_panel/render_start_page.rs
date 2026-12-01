@@ -6,15 +6,18 @@ use crate::settings::settings_entity;
 use crate::theme::theme;
 use crate::ui::tokens::ui_text_md;
 use crate::views::components::simple_input::{InputChangedEvent, SimpleInput, SimpleInputState};
-use crate::workspace::settings::StartPageButton;
+use crate::workspace::settings::{StartPageButton, parse_direct_command};
 use gpui::prelude::*;
 use gpui::*;
 use okena_core::shell::ShellType;
 use okena_ui::button::{button, button_primary};
 use okena_ui::dropdown::{dropdown_button, dropdown_option, dropdown_overlay};
+use okena_ui::toggle::toggle_switch;
 
 use super::SettingsPanel;
-use super::components::{input_box, section_container, section_header, settings_input_row};
+use super::components::{
+    input_box, section_container, section_header, settings_input_row, settings_row_with_desc,
+};
 
 const PROJECT_DEFAULT: &str = "Project default";
 const SHORTCUT_DAEMON_UNAVAILABLE: &str = "Connect to a local daemon that supports command shortcuts. Update and restart the daemon if needed.";
@@ -24,6 +27,7 @@ pub(super) struct StartPageButtonDraft {
     name: Entity<SimpleInputState>,
     command: Entity<SimpleInputState>,
     shell: Option<ShellType>,
+    direct: bool,
     shortcut: Option<String>,
     shortcut_error: Option<String>,
     shortcut_focus: FocusHandle,
@@ -31,6 +35,14 @@ pub(super) struct StartPageButtonDraft {
 }
 
 impl StartPageButtonDraft {
+    fn command_error(&self, cx: &App) -> Option<&'static str> {
+        let command = self.command.read(cx).value();
+        if self.direct && !command.trim().is_empty() {
+            return parse_direct_command(command).err();
+        }
+        None
+    }
+
     fn matches_saved_button(&self, buttons: &[StartPageButton]) -> bool {
         self.original
             .as_ref()
@@ -92,15 +104,18 @@ impl SettingsPanel {
                 .placeholder("Command")
                 .default_value(
                     value
-                        .map(|button| button.command.clone())
+                        .map(|button| button.command_line().into_owned())
                         .unwrap_or_default(),
                 )
         });
+        let direct = value.is_some_and(StartPageButton::is_direct);
+        let shell = value
+            .and_then(|button| button.shell.clone())
+            .filter(|shell| !matches!(shell, ShellType::Program { .. }));
         for input in [&name, &command] {
             cx.subscribe(input, |_, _, _: &InputChangedEvent, cx| cx.notify())
                 .detach();
         }
-        let shell = value.and_then(|button| button.shell.clone());
         let shortcut = value.and_then(|button| button.shortcut.clone());
         let shortcut_error = original.as_ref().and_then(|(index, _)| {
             let buttons = &settings_entity(cx).read(cx).settings.start_page_buttons;
@@ -112,6 +127,7 @@ impl SettingsPanel {
             name,
             command,
             shell,
+            direct,
             shortcut,
             shortcut_error,
             shortcut_focus: cx.focus_handle(),
@@ -198,8 +214,8 @@ impl SettingsPanel {
             return;
         };
         let name = draft.name.read(cx).value().trim().to_string();
-        let command = draft.command.read(cx).value().to_string();
-        if name.is_empty() || command.trim().is_empty() {
+        let command = draft.command.read(cx).value().to_owned();
+        if name.is_empty() || command.trim().is_empty() || draft.command_error(cx).is_some() {
             return;
         }
 
@@ -243,6 +259,7 @@ impl SettingsPanel {
             name,
             command,
             shell: draft.shell.clone(),
+            run_directly: draft.direct,
             shortcut,
         };
         if let Some(index) = editing_index {
@@ -268,8 +285,10 @@ impl SettingsPanel {
             .as_ref()
             .expect("active button draft");
         let supports_shortcuts = self.supports_start_page_shortcuts(cx);
+        let command_error = draft.command_error(cx);
         let can_save = !draft.name.read(cx).value().trim().is_empty()
             && !draft.command.read(cx).value().trim().is_empty()
+            && command_error.is_none()
             && (supports_shortcuts || !draft.shortcut_changed());
         let shell_label = draft
             .shell
@@ -294,14 +313,61 @@ impl SettingsPanel {
                 ),
             )
             .child(
-                settings_input_row("start-page-button-command", "Command", "", &t, cx, false)
-                    .child(
-                        input_box(&t)
-                            .child(SimpleInput::new(&draft.command).text_size(ui_text_md(cx))),
+                settings_row_with_desc(
+                    "start-page-button-direct",
+                    "Run directly",
+                    "Start the executable without a shell or shell startup hooks.",
+                    &t,
+                    cx,
+                    false,
+                )
+                .child(
+                    toggle_switch("start-page-button-direct-toggle", draft.direct, &t).on_click(
+                        cx.listener(|this, _, _, cx| {
+                            this.stop_start_page_shortcut_recording(cx);
+                            this.close_all_dropdowns();
+                            if let Some(draft) = &mut this.start_page_button_draft {
+                                draft.direct = !draft.direct;
+                            }
+                            cx.notify();
+                        }),
                     ),
+                ),
             )
             .child(
-                super::components::settings_row("start-page-button-shell", "Shell", &t, cx, false)
+                settings_input_row(
+                    "start-page-button-command",
+                    "Command",
+                    if draft.direct {
+                        "Use double quotes to group words. Single quotes and backslashes before spaces are literal."
+                    } else {
+                        ""
+                    },
+                    &t,
+                    cx,
+                    false,
+                )
+                .child(
+                    input_box(&t).child(SimpleInput::new(&draft.command).text_size(ui_text_md(cx))),
+                )
+                .when_some(command_error, |row, error| {
+                    row.child(
+                        div()
+                            .text_size(ui_text_md(cx))
+                            .text_color(rgb(t.error))
+                            .child(error),
+                    )
+                }),
+            )
+            .when(!draft.direct, |editor| {
+                editor.child(
+                    super::components::settings_row(
+                        "start-page-button-shell",
+                        "Shell",
+                        &t,
+                        cx,
+                        false,
+                    )
                     .child(
                         dropdown_button(
                             "start-page-button-shell-picker",
@@ -322,7 +388,8 @@ impl SettingsPanel {
                             }),
                         ),
                     ),
-            )
+                )
+            })
             .child(
                 settings_input_row(
                     "start-page-button-shortcut",
@@ -494,13 +561,17 @@ impl SettingsPanel {
                         if draft_index == Some(index) {
                             return self.render_start_page_button_editor(cx).into_any_element();
                         }
-                        let shell = item
-                            .shell
-                            .as_ref()
-                            .map_or_else(|| PROJECT_DEFAULT.to_string(), ShellType::display_name);
+                        let mode = if item.is_direct() {
+                            "Run directly".to_owned()
+                        } else {
+                            item.shell
+                                .as_ref()
+                                .map_or_else(|| PROJECT_DEFAULT.to_owned(), ShellType::display_name)
+                        };
+                        let command = item.command_line().into_owned();
                         let details = match item.shortcut.as_deref() {
-                            Some(shortcut) => format!("{shell} · {}", format_keystroke(shortcut)),
-                            None => shell,
+                            Some(shortcut) => format!("{mode} · {}", format_keystroke(shortcut)),
+                            None => mode,
                         };
                         let shortcut_error = start_page_shortcut_error(index, &buttons, cx);
                         let row = settings_input_row(
@@ -518,7 +589,7 @@ impl SettingsPanel {
                                 .whitespace_nowrap()
                                 .text_size(ui_text_md(cx))
                                 .text_color(rgb(t.text_secondary))
-                                .child(item.command.clone()),
+                                .child(command),
                         )
                         .when_some(shortcut_error, |row, error| {
                             row.child(
@@ -651,6 +722,7 @@ mod shortcut_recording_tests {
                 name: cx.new(SimpleInputState::new),
                 command: cx.new(SimpleInputState::new),
                 shell: None,
+                direct: false,
                 shortcut: original.shortcut.clone(),
                 shortcut_error: None,
                 shortcut_focus: cx.focus_handle(),

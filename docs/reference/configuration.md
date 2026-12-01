@@ -173,14 +173,42 @@ If the file contains invalid JSON, Okena recovers as many fields as possible and
 | `default_shell` | string | `"Default"` | Shell for new terminals. `"Default"` uses the system shell. On Linux/macOS you can also use `"Bash"`, `"Zsh"`, `"Fish"`, etc. |
 | `show_shell_selector` | bool | `false` | Show shell picker in the terminal header |
 | `show_start_page` | bool | `false` | New projects, tabs and splits open a Start Page instead of a shell. The page offers **Start Terminal** and the `start_page_buttons`; nothing runs until one is chosen. A remote daemon without Start Page support keeps starting terminals directly |
-| `start_page_buttons` | array | `[]` | Start Page buttons, in display order. Each has `name`, `command`, an optional `shell` (same format as `default_shell`; `null` uses the project's shell), and an optional `shortcut`. A button starts a terminal that runs the `terminal.on_create` hook, then `command`, then stays interactive. Like the hook, `command` runs before `shell_wrapper` takes effect. On Windows, end `command` without a trailing comment: for WSL and custom shells it is joined to the shell handoff on one line |
+| `start_page_buttons` | array | `[]` | Start Page buttons in display order. Each has `name` and an optional `shortcut`. Shell commands use `command` and an optional `shell` (same format as `default_shell`; `null` uses the project's shell). Set `run_directly` to `true` to launch a program directly. |
 | `auto_hide_single_terminal_header` | bool | `false` | Hide the 28px terminal header for standalone terminals. Its actions remain available from the owning project's focused-terminal menu. Multi-tab headers remain visible. |
 | `show_active_terminal_title` | bool | `false` | Show the active terminal display name followed by ` – Okena` in the native window title (including Task View and time trackers), regardless of maximization. Custom terminal names take precedence. Each window uses its own terminal; no active terminal means `Okena`. |
 | `show_terminal_name_when_inactive` | bool | `false` | Draw the terminal's name over every pane that does not have focus |
 | `idle_timeout_secs` | int | `0` | Seconds before a terminal is considered idle (0 = disabled) |
 | `terminal_option_as_meta` | bool | `false` | macOS only: Option+key sends the Meta escape prefix (`ESC` + character) instead of composing a character (Option+B is `∫`). No effect on Linux/Windows, where Alt already encodes Meta. |
 
-In **Settings → Start Page → Command Buttons**, record a shortcut while
+In **Settings → Start Page → Command Buttons**, a shell command runs after the
+`terminal.on_create` hook and before the interactive shell handoff. On Windows,
+end the command without a trailing comment when targeting WSL or a custom shell,
+because the handoff is appended to the same line.
+
+Enable **Run directly** to launch the executable and arguments from the same
+**Command** field. Quote paths and arguments that contain spaces, for example
+`"C:\Program Files\Codex\codex.exe" --no-daemon`. Direct commands use the same
+Windows-style double quoting on all platforms, including remote projects.
+Use double quotes to group words. Single quotes and backslashes before spaces
+are literal. Use shell mode for pipes, redirection or variable expansion. The direct program
+owns the pane and skips shell startup hooks. If the persistent
+session must be recreated, Okena starts the saved program with the same
+arguments. With a live session, Okena attaches to it. Direct launch with psmux
+requires psmux 3.4 or newer. Standalone `;` and `\\;` arguments are reserved
+by psmux.
+
+```json
+{
+  "name": "Codex",
+  "command": "codex.exe --no-daemon",
+  "run_directly": true
+}
+```
+
+Use a version of Okena with direct launch support when opening a profile that
+contains direct command buttons or direct panes.
+
+Record a shortcut while
 adding or editing a button. The shortcut launches the configured command and shell
 in the active Start Page pane or in a new tab beside the active running terminal.
 It can also start the first terminal in a focused empty project when **Show Start Page

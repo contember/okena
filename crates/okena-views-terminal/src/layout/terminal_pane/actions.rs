@@ -371,7 +371,9 @@ impl PathQuoting {
             ShellType::PowerShell { .. } => Self::PowerShell,
             #[cfg(target_os = "windows")]
             ShellType::Wsl { .. } => Self::Posix,
-            ShellType::Custom { path, .. } => Self::for_program(path),
+            ShellType::Custom { path, .. } | ShellType::Program { path, .. } => {
+                Self::for_program(path)
+            }
             // Unresolved `Default` is whatever the OS spawns: ComSpec, i.e. cmd.exe.
             ShellType::Default => {
                 if cfg!(target_os = "windows") {
