@@ -2072,10 +2072,15 @@ impl Workspace {
     }
 
     /// Whether a window's overview stands its columns in status lanes.
+    ///
+    /// Never while the overview shows agents: lanes group by a project's board
+    /// status, which agent sessions rarely carry, so every card would land in
+    /// "No status". The flag is kept, and applies again on the way back to the
+    /// projects overview.
     pub fn status_lanes_overview(&self, window_id: WindowId) -> bool {
         self.data
             .window(window_id)
-            .is_some_and(|w| w.status_lanes_overview)
+            .is_some_and(|w| w.status_lanes_overview && !w.agents_overview)
     }
 
     /// Whether the window's current view shows lanes: the focused family's
@@ -5059,6 +5064,20 @@ mod workspace_tests {
             Some(true)
         );
         assert!(!ws.status_lanes_overview(WindowId::Main));
+    }
+
+    #[test]
+    fn the_agents_overview_sets_overview_lanes_aside_without_forgetting_them() {
+        let data = make_workspace_data(vec![make_project("p1")], vec!["p1"]);
+        let mut ws = Workspace::new(data);
+        ws.data.set_status_lanes_overview(WindowId::Main, true);
+
+        ws.data.set_agents_overview(WindowId::Main, true);
+        assert!(!ws.status_lanes_overview(WindowId::Main));
+        assert!(!ws.status_lanes_for_view(WindowId::Main, None));
+
+        ws.data.set_agents_overview(WindowId::Main, false);
+        assert!(ws.status_lanes_overview(WindowId::Main));
     }
 }
 

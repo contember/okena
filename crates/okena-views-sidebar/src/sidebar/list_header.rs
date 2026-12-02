@@ -560,7 +560,14 @@ impl Sidebar {
                 // Lanes for the overview grid (no project focused); a focused
                 // family keeps its own toggle in the project menu.
                 if okena_ui::board::status_board_enabled(cx) {
-                    let overview_lanes = self.workspace.read(cx).status_lanes_overview(window_id);
+                    // The stored choice: what the toggle flips, even while
+                    // the agents overview sets lanes aside.
+                    let overview_lanes = self
+                        .workspace
+                        .read(cx)
+                        .data()
+                        .window(window_id)
+                        .is_some_and(|w| w.status_lanes_overview);
                     panel = panel
                         .child(okena_ui::menu::menu_section("Overview", &t))
                         .child(self.menu_toggle(
