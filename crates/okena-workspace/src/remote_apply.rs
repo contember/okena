@@ -117,6 +117,16 @@ pub fn apply_remote_snapshot(
     window_id: WindowId,
     active_space: &str,
 ) -> RemoteSyncOutcome {
+    // Another machine's projects are stamped with the space showing, so they
+    // show in every space. When this very pass also carries the local
+    // daemon's switch to another space, stamp them with that one; the
+    // caller's `active_space` is still the space being left, and the rows
+    // would hide until the next snapshot.
+    let local_daemon_space = snapshots
+        .iter()
+        .filter(|s| s.config.id == okena_transport::LOCAL_DAEMON_CONNECTION_ID)
+        .find_map(|s| s.state.as_ref().map(|state| state.active_space.clone()));
+    let active_space = local_daemon_space.as_deref().unwrap_or(active_space);
     let mut local_active_space: Option<String> = None;
     let mut expected_remote_ids: HashSet<String> = HashSet::new();
     let mut synced_conn_ids: HashSet<String> = HashSet::new();
@@ -871,6 +881,41 @@ mod tests {
         assert!(data.folders.iter().all(|f| f.space_id == "client-a"));
         // And it does not drag the local selector along with it.
         assert!(outcome.local_active_space.is_none());
+    }
+
+    #[test]
+    fn another_machines_projects_follow_a_space_switch_in_the_same_pass() {
+        // The pass that carries the local daemon's switch to "client-b" is
+        // applied while "client-a" is still showing. Stamped with "client-a",
+        // the other machine's rows would hide until the next snapshot.
+        let mut data = empty_data();
+        let mut rs = RemoteSyncState::new();
+        let mut local = state_with(vec![], vec![], vec![]);
+        local.active_space = "client-b".into();
+        let local = RemoteSnapshot {
+            config: config(okena_transport::LOCAL_DAEMON_CONNECTION_ID),
+            state: Some(local),
+        };
+        let theirs = RemoteSnapshot {
+            config: config("c1"),
+            state: Some(state_with(
+                vec![api_project("a", Some(terminal("ta")))],
+                vec!["a".into()],
+                vec![],
+            )),
+        };
+
+        let outcome = apply_remote_snapshot(
+            &mut data,
+            &mut rs,
+            &[theirs, local],
+            WindowId::Main,
+            "client-a",
+        );
+
+        assert_eq!(outcome.local_active_space.as_deref(), Some("client-b"));
+        let remote = data.projects.iter().find(|p| p.id == "remote:c1:a").unwrap();
+        assert_eq!(remote.space_id, "client-b");
     }
 
     #[test]
