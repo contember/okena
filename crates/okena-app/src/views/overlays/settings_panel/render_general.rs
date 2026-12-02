@@ -48,12 +48,6 @@ impl SettingsPanel {
                 "whats-new-after-update", "Show What's New After an Update", s.show_whats_new_after_update, true,
                 |state, val, cx| state.set_show_whats_new_after_update(val, cx), cx,
             ))
-            .child(self.render_remote_sidebar_layout_row(s.sidebar.remote_layout, cx))
-            .child(self.render_host_stats_row(s.sidebar.host_stats, cx))
-            .child(self.render_toggle(
-                "sidebar-show-agents", "Show Agents in Sidebar", s.sidebar.show_agents, true,
-                |state, val, cx| state.set_sidebar_show_agents(val, cx), cx,
-            ))
             .child(Self::render_toggle_with_desc(
                 "hide-projects-without-terminals", "Hide Projects Without Terminals",
                 "Unpinned projects leave the overview when their last terminal closes. The sidebar still lists them.",
@@ -68,15 +62,6 @@ impl SettingsPanel {
                 d.child(self.render_worktree_marker_row(s.sidebar.worktree_marker, cx))
                     .child(self.render_board_columns(cx))
             })
-            .child(self.render_toggle(
-                "sidebar-worktree-guide", "Sidebar Family Guide", s.sidebar.worktree_guide, true,
-                |state, val, cx| state.set_sidebar_worktree_guide(val, cx), cx,
-            ))
-            .child(self.render_toggle(
-                "sidebar-worktree-attention", "Bell on Worktrees Needing Attention",
-                s.sidebar.worktree_attention, true,
-                |state, val, cx| state.set_sidebar_worktree_attention(val, cx), cx,
-            ))
             .child(self.render_toggle(
                 "remote-server", "Remote Server", s.remote_server_enabled, true,
                 |state, val, cx| state.set_remote_server_enabled(val, cx), cx,
@@ -144,9 +129,31 @@ impl SettingsPanel {
                 |state, val, cx| state.set_min_tile_height(val, cx), cx,
             ));
 
+        // Every sidebar option in one place. Upstream's (LOCAL / REMOTE, host
+        // stats, family guide, worktree bell) and the fork's had ended up
+        // interleaved with the appearance options.
+        let sidebar = section_container(&t)
+            .child(self.render_remote_sidebar_layout_row(s.sidebar.remote_layout, cx))
+            .child(self.render_host_stats_row(s.sidebar.host_stats, cx))
+            .child(self.render_toggle(
+                "sidebar-show-agents", "Show Agents Outside Sessions", s.sidebar.show_agents, true,
+                |state, val, cx| state.set_sidebar_show_agents(val, cx), cx,
+            ))
+            .child(self.render_toggle(
+                "sidebar-worktree-guide", "Family Guide", s.sidebar.worktree_guide, true,
+                |state, val, cx| state.set_sidebar_worktree_guide(val, cx), cx,
+            ))
+            .child(self.render_toggle(
+                "sidebar-worktree-attention", "Bell on Worktrees Needing Attention",
+                s.sidebar.worktree_attention, true,
+                |state, val, cx| state.set_sidebar_worktree_attention(val, cx), cx,
+            ));
+
         div()
             .child(section_header("Appearance", &t, cx))
             .child(section)
+            .child(section_header("Sidebar", &t, cx))
+            .child(sidebar)
             .child(section_header("File Opener", &t, cx))
             .child(
                 section_container(&t)

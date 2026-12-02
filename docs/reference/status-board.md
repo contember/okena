@@ -53,7 +53,7 @@ as it did before.
   group's status (*No status* clears it), and a worktree dropped on a
   worktree also takes that row's place. Within a group, dragging a worktree
   reorders as before. The main checkout drags too, while the board is on;
-  it only changes status. Settings > General > *Sidebar Family Guide* (off
+  it only changes status. Settings > General > Sidebar > *Family Guide* (off
   by default, independent of the board) draws a thin guide in the parent's
   colour down the expanded family, under the family's expand arrow, so a
   worktree still reads as its parent's while the captions say where it
