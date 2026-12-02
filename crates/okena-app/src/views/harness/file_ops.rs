@@ -707,7 +707,8 @@ impl HarnessPane {
                     cx,
                 ),
             )
-        } else if let Some(path) = files.pending_delete.clone() {
+        } else {
+            let path = files.pending_delete.clone()?;
             let unsaved = self.open_buffer().is_some_and(|b| b.dirty);
             (
                 bar.child(self.file_note(
@@ -729,8 +730,6 @@ impl HarnessPane {
                     cx,
                 ),
             )
-        } else {
-            return None;
         };
 
         let mut bar = bar;

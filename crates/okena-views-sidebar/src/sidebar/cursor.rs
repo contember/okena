@@ -168,6 +168,7 @@ impl Sidebar {
     }
 
     /// Helper: push a project row + its expanded terminals/services + worktree children into cursor items
+    #[allow(clippy::too_many_arguments)]
     fn push_project_cursor_items(
         &self,
         project: &ProjectData,

@@ -4035,14 +4035,12 @@ pub(super) fn delete_workspace(
     }
 
     for (id, name) in sessions {
-        match {
-            // An agent session is no linked checkout, so resolving reads no
-            // git state worth taking off the lock.
-            let checkout = ws
-                .project(&id)
-                .map(okena_workspace::actions::worktree::LinkedCheckout::resolve);
-            super::project::delete_project(ws, focus_manager, id.clone(), checkout, settings, cx)
-        } {
+        // An agent session is no linked checkout, so resolving reads no git
+        // state worth taking off the lock.
+        let checkout = ws
+            .project(&id)
+            .map(okena_workspace::actions::worktree::LinkedCheckout::resolve);
+        match super::project::delete_project(ws, focus_manager, id.clone(), checkout, settings, cx) {
             ActionResult::Ok(_) => removed.push(serde_json::json!({
                 "project": name,
                 "kind": "agent session",
