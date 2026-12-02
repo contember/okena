@@ -388,8 +388,7 @@ fn post(
 #[cfg(test)]
 mod tests {
     use super::{
-        interpret, own_status_line, push_dir, pushed_from, run_status_line, settings_files,
-        usage_report,
+        interpret, own_status_line, push_dir, pushed_from, settings_files, usage_report,
     };
     use okena_core::agent_activity::AgentHookEvent;
     use serde_json::Value;
@@ -594,6 +593,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn the_users_status_line_is_run_on_the_same_input() {
+        use super::run_status_line;
         let dir = tempfile::tempdir().expect("tempdir");
         let seen = dir.path().join("seen");
         // Its stdout is inherited, so what it was handed is checked on disk.
