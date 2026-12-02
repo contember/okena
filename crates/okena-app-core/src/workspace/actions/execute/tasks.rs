@@ -974,6 +974,9 @@ fn start_work_with(
                 project_id.clone(),
                 work_branch.clone(),
                 new_branch,
+                None,
+                None,
+                false,
                 // Never the agent. A worktree copies its repo's layout, so an
                 // agent set as the worktree's shell started once per terminal
                 // in that layout — four identical agents for a four-pane repo
@@ -4032,7 +4035,14 @@ pub(super) fn delete_workspace(
     }
 
     for (id, name) in sessions {
-        match super::project::delete_project(ws, focus_manager, id.clone(), settings, cx) {
+        match {
+            // An agent session is no linked checkout, so resolving reads no
+            // git state worth taking off the lock.
+            let checkout = ws
+                .project(&id)
+                .map(okena_workspace::actions::worktree::LinkedCheckout::resolve);
+            super::project::delete_project(ws, focus_manager, id.clone(), checkout, settings, cx)
+        } {
             ActionResult::Ok(_) => removed.push(serde_json::json!({
                 "project": name,
                 "kind": "agent session",
@@ -4429,6 +4439,7 @@ mod delete_workspace_tests {
             worktree("wt-dirty", &dirty, "feat/unmerged", "t-dirty"),
         ];
         let ws = Workspace::new(WorkspaceData {
+            dismissed_worktree_paths: Vec::new(),
             version: 1,
             projects,
             project_order: vec!["repo".into(), "s1".into()],

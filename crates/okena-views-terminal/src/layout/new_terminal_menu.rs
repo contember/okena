@@ -183,12 +183,14 @@ impl<D: ActionDispatch + Send + Sync + 'static> LayoutContainer<D> {
         let shell_type = choice_shell(choice);
         let request = match menu.target {
             NewTerminalTarget::Split(direction) => okena_core::api::ActionRequest::SplitTerminal {
+                start_page: false,
                 project_id,
                 path: menu.layout_path,
                 direction,
                 shell_type,
             },
             NewTerminalTarget::Tab { in_group } => okena_core::api::ActionRequest::AddTab {
+                start_page: false,
                 project_id,
                 path: menu.layout_path,
                 in_group,

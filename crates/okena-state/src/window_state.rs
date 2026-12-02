@@ -5,60 +5,10 @@
 //! filter, per-project column widths, sidebar folder-collapse map, and OS
 //! window bounds. Pure data — see ADR `docs/decisions/0002-window-as-viewport.md`.
 
-use okena_core::types::SplitDirection;
+pub use okena_core::types::ProjectLayoutMode;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use uuid::Uuid;
-
-/// How project columns are arranged in a window's grid.
-///
-/// `Columns` (default) lays projects out side by side, each with a width;
-/// `Rows` stacks them vertically, each with a height. Stored per-window so
-/// each window can flip its own orientation independently. The persisted
-/// `project_widths` map holds axis-agnostic weights, so it carries over
-/// unchanged when the orientation flips.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ProjectLayoutMode {
-    /// Projects laid out side by side (horizontal, width-resized). Default.
-    #[default]
-    Columns,
-    /// Projects stacked vertically (height-resized).
-    Rows,
-    /// Projects as map cards on an open canvas, linked where their maps say
-    /// they connect. Projects overview only; the agents overview has no maps.
-    Canvas,
-}
-
-impl ProjectLayoutMode {
-    /// Return the opposite orientation. The canvas has no orientation, so
-    /// flipping it goes back to columns.
-    pub fn toggled(self) -> Self {
-        match self {
-            ProjectLayoutMode::Columns => ProjectLayoutMode::Rows,
-            ProjectLayoutMode::Rows | ProjectLayoutMode::Canvas => ProjectLayoutMode::Columns,
-        }
-    }
-
-    /// True when projects are shown on the canvas.
-    pub fn is_canvas(self) -> bool {
-        matches!(self, ProjectLayoutMode::Canvas)
-    }
-
-    /// True when projects are stacked vertically.
-    pub fn is_rows(self) -> bool {
-        matches!(self, ProjectLayoutMode::Rows)
-    }
-
-    /// Transform the daemon's canonical split direction for this window.
-    pub fn presented_split_direction(self, direction: SplitDirection) -> SplitDirection {
-        if self.is_rows() {
-            direction.flipped()
-        } else {
-            direction
-        }
-    }
-}
 
 /// How the sidebar orders projects in a window.
 ///
@@ -136,6 +86,71 @@ pub struct WindowBounds {
     pub origin_y: f32,
     pub width: f32,
     pub height: f32,
+}
+
+/// Expansion preferences for project branches and terminal lists in one sidebar.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SidebarTreeState {
+    #[serde(default, skip_serializing_if = "HashSet::is_empty")]
+    pub expanded_projects: HashSet<String>,
+    #[serde(default, skip_serializing_if = "HashSet::is_empty")]
+    pub collapsed_worktrees: HashSet<String>,
+    #[serde(default, skip_serializing_if = "HashSet::is_empty")]
+    pub collapsed_terminals: HashSet<String>,
+}
+
+impl SidebarTreeState {
+    fn is_empty(&self) -> bool {
+        self.expanded_projects.is_empty()
+            && self.collapsed_worktrees.is_empty()
+            && self.collapsed_terminals.is_empty()
+    }
+
+    pub fn set_project_expanded(&mut self, project_id: &str, expanded: bool) -> bool {
+        if expanded {
+            self.expanded_projects.insert(project_id.to_owned())
+        } else {
+            self.expanded_projects.remove(project_id)
+        }
+    }
+
+    pub fn expand_terminal_list(&mut self, project_id: &str) -> bool {
+        let project_changed = self.set_project_expanded(project_id, true);
+        let terminals_changed = self.collapsed_terminals.remove(project_id);
+        project_changed || terminals_changed
+    }
+
+    fn project_sets_mut(&mut self) -> [&mut HashSet<String>; 3] {
+        [
+            &mut self.expanded_projects,
+            &mut self.collapsed_worktrees,
+            &mut self.collapsed_terminals,
+        ]
+    }
+
+    pub(crate) fn remove_project(&mut self, project_id: &str) -> bool {
+        let mut removed = false;
+        for set in self.project_sets_mut() {
+            removed |= set.remove(project_id);
+        }
+        removed
+    }
+
+    pub fn retain_projects(&mut self, mut keep: impl FnMut(&str) -> bool) -> bool {
+        let mut changed = false;
+        for set in self.project_sets_mut() {
+            let old_len = set.len();
+            set.retain(|id| keep(id));
+            changed |= set.len() != old_len;
+        }
+        changed
+    }
+
+    pub fn remap_project_ids(&mut self, remap: impl Fn(&str) -> String) {
+        for set in self.project_sets_mut() {
+            *set = set.drain().map(|id| remap(&id)).collect();
+        }
+    }
 }
 
 /// Per-window viewport state. One instance per open window (main + extras).
@@ -261,9 +276,24 @@ pub struct WindowState {
     /// tier. Per-window so each window opts in independently.
     #[serde(default)]
     pub show_attention_section: bool,
+    /// Parent projects whose family (main checkout + worktrees) this window
+    /// shows in status lanes (one lane per board column, "No status" where
+    /// the board settings put it)
+    /// while focused. Only honoured while the status board is enabled.
+    #[serde(default, skip_serializing_if = "HashSet::is_empty")]
+    pub status_lanes_projects: HashSet<String>,
+    /// Whether this window's overview (no project focused) stands its
+    /// columns in status lanes, every visible column grouped by its own
+    /// status. Independent of `status_lanes_projects`, which applies only
+    /// while a family is focused. Only honoured while the status board is
+    /// enabled.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub status_lanes_overview: bool,
     /// Per-folder collapsed state in this window's sidebar.
     #[serde(default)]
     pub folder_collapsed: HashMap<String, bool>,
+    #[serde(default, skip_serializing_if = "SidebarTreeState::is_empty")]
+    pub sidebar_tree: SidebarTreeState,
     /// Last-known OS window bounds (used to restore position on next launch).
     #[serde(default)]
     pub os_bounds: Option<WindowBounds>,
@@ -328,7 +358,10 @@ impl Default for WindowState {
             projects_show_info: false,
             projects_show_agents: true,
             show_attention_section: false,
+            status_lanes_projects: HashSet::new(),
+            status_lanes_overview: false,
             folder_collapsed: HashMap::new(),
+            sidebar_tree: SidebarTreeState::default(),
             os_bounds: None,
             sidebar_open: None,
             canvas_positions: HashMap::new(),
@@ -364,6 +397,7 @@ impl WindowState {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use okena_core::types::SplitDirection;
 
     #[test]
     fn the_harness_section_survives_a_round_trip_and_an_unknown_one_is_dropped() {
@@ -476,7 +510,14 @@ mod tests {
             projects_show_info: true,
             projects_show_agents: false,
             show_attention_section: true,
+            status_lanes_projects: HashSet::new(),
+            status_lanes_overview: true,
             folder_collapsed: collapsed,
+            sidebar_tree: SidebarTreeState {
+                expanded_projects: HashSet::from(["checkout".into()]),
+                collapsed_worktrees: HashSet::from(["parent".into()]),
+                collapsed_terminals: HashSet::from(["checkout".into()]),
+            },
             os_bounds: Some(WindowBounds {
                 origin_x: 100.0,
                 origin_y: 50.0,
@@ -506,7 +547,12 @@ mod tests {
             reloaded.show_attention_section,
             original.show_attention_section
         );
+        assert_eq!(
+            reloaded.status_lanes_overview,
+            original.status_lanes_overview
+        );
         assert_eq!(reloaded.folder_collapsed, original.folder_collapsed);
+        assert_eq!(reloaded.sidebar_tree, original.sidebar_tree);
         assert_eq!(reloaded.os_bounds, original.os_bounds);
         assert_eq!(reloaded.sidebar_open, original.sidebar_open);
     }
@@ -515,6 +561,14 @@ mod tests {
     fn missing_sidebar_open_deserializes_as_unset() {
         let s: WindowState = serde_json::from_str("{}").unwrap();
         assert_eq!(s.sidebar_open, None);
+    }
+
+    #[test]
+    fn overview_lanes_default_off_and_omitted_when_off() {
+        let s: WindowState = serde_json::from_str("{}").unwrap();
+        assert!(!s.status_lanes_overview);
+        let json = serde_json::to_value(WindowState::default()).unwrap();
+        assert!(json.get("status_lanes_overview").is_none());
     }
 
     #[test]
@@ -555,6 +609,7 @@ mod tests {
         assert!(s.folder_collapsed.is_empty());
         assert!(s.os_bounds.is_none());
         assert_eq!(s.sidebar_open, None);
+        assert!(s.sidebar_tree.is_empty());
         assert_eq!(s.project_layout, ProjectLayoutMode::Columns);
         assert_eq!(s.project_sort_mode, ProjectSortMode::Manual);
         assert!(!s.show_attention_section);
@@ -609,5 +664,22 @@ mod tests {
             ProjectLayoutMode::Rows.presented_split_direction(SplitDirection::Vertical),
             SplitDirection::Horizontal
         );
+    }
+
+    #[test]
+    fn grid_mode_roundtrips_and_keeps_the_rest_of_the_window() {
+        let mut widths = HashMap::new();
+        widths.insert("p1".to_string(), 0.3);
+        let original = WindowState {
+            project_layout: ProjectLayoutMode::Grid,
+            project_widths: widths,
+            ..WindowState::default()
+        };
+
+        let json = serde_json::to_value(&original).unwrap();
+        assert_eq!(json["project_layout"], "grid");
+        let reloaded: WindowState = serde_json::from_value(json).unwrap();
+        assert_eq!(reloaded.project_layout, ProjectLayoutMode::Grid);
+        assert_eq!(reloaded.project_widths, original.project_widths);
     }
 }

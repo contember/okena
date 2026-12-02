@@ -24,6 +24,38 @@ fn test_osc_title_set() {
 }
 
 #[test]
+fn title_stamp_changes_only_with_the_title_and_is_unique_across_terminals() {
+    let new_terminal = || {
+        Terminal::new(
+            "test-id".to_string(),
+            TerminalSize::default(),
+            Arc::new(NullTransport),
+            "/tmp".to_string(),
+        )
+    };
+    let terminal = new_terminal();
+    assert_eq!(terminal.title_stamp(), 0);
+
+    terminal.process_output(b"\x1b]0;working\x07");
+    let first = terminal.title_stamp();
+    assert_ne!(first, 0);
+
+    // The same title again, or ordinary output, is not a change.
+    terminal.process_output(b"\x1b]2;working\x1b\\plain text");
+    assert_eq!(terminal.title_stamp(), first);
+
+    terminal.process_output(b"\x1b]0;done\x07");
+    let second = terminal.title_stamp();
+    assert_ne!(second, first);
+
+    // A replacement terminal reaching the same title still gets its own stamp.
+    let replacement = new_terminal();
+    replacement.process_output(b"\x1b]0;done\x07");
+    assert_ne!(replacement.title_stamp(), 0);
+    assert_ne!(replacement.title_stamp(), second);
+}
+
+#[test]
 fn test_osc_title_with_surrounding_data() {
     let transport = Arc::new(NullTransport);
     let terminal = Terminal::new(
@@ -1308,6 +1340,12 @@ fn test_osc52_write_is_dropped_without_a_clipboard() {
 
 // ── Agent status (OSC 9001) ──────────────────────────────────────────────
 
+const TRANSCRIPT_PATH: &str = if cfg!(windows) {
+    "C:/tmp/t.jsonl"
+} else {
+    "/tmp/t.jsonl"
+};
+
 fn b64(s: &str) -> String {
     use base64::Engine as _;
     base64::engine::general_purpose::STANDARD.encode(s)
@@ -1585,14 +1623,14 @@ fn test_agent_session_captured_from_label_and_survives_clear() {
 
     let uuid = "3b9c1f2a-4d5e-6f70-8a9b-0c1d2e3f4a5b";
     let lbl = b64(&format!(
-        r#"{{"agent":"claude-code","session_id":"{uuid}","transcript_path":"/tmp/t.jsonl"}}"#
+        r#"{{"agent":"claude-code","session_id":"{uuid}","transcript_path":"{TRANSCRIPT_PATH}"}}"#
     ));
     terminal.process_output(format!("\x1b]9001;st=working;lbl={lbl}\x07").as_bytes());
 
     let session = terminal.agent_session().expect("session captured");
     assert_eq!(session.agent, "claude-code");
     assert_eq!(session.session_id, uuid);
-    assert_eq!(session.transcript_path.as_deref(), Some("/tmp/t.jsonl"));
+    assert_eq!(session.transcript_path.as_deref(), Some(TRANSCRIPT_PATH));
     assert!(terminal.take_agent_session_dirty());
     assert!(!terminal.take_agent_session_dirty());
 
@@ -1743,7 +1781,7 @@ fn test_agent_session_keeps_transcript_path_across_partial_updates() {
 
     let uuid = "3b9c1f2a-4d5e-6f70-8a9b-0c1d2e3f4a5b";
     let with_path = b64(&format!(
-        r#"{{"agent":"claude-code","session_id":"{uuid}","transcript_path":"/tmp/t.jsonl"}}"#
+        r#"{{"agent":"claude-code","session_id":"{uuid}","transcript_path":"{TRANSCRIPT_PATH}"}}"#
     ));
     terminal.process_output(format!("\x1b]9001;st=working;lbl={with_path}\x07").as_bytes());
     assert!(terminal.take_agent_session_dirty());
@@ -1759,7 +1797,7 @@ fn test_agent_session_keeps_transcript_path_across_partial_updates() {
             .agent_session()
             .and_then(|s| s.transcript_path)
             .as_deref(),
-        Some("/tmp/t.jsonl"),
+        Some(TRANSCRIPT_PATH),
     );
     // Unchanged session — nothing to re-persist.
     assert!(!terminal.take_agent_session_dirty());
@@ -1942,7 +1980,7 @@ fn test_agent_session_rejects_unbounded_agent_and_transcript_path() {
 
     let long_path = format!(
         "{}{}",
-        if cfg!(windows) { "C:\\" } else { "/" },
+        if cfg!(windows) { "C:/" } else { "/" },
         "p".repeat(okena_core::agent_session::MAX_TRANSCRIPT_PATH_LEN)
     );
     let lbl = b64(&format!(
@@ -2056,4 +2094,234 @@ fn test_pending_notifications_are_bounded() {
         Some("msg 499"),
         "the most recent notification must survive the flood"
     );
+}
+
+// ── Program status (OSC 7501) ────────────────────────────────────────────
+
+fn null_terminal() -> Terminal {
+    Terminal::new(
+        "t".into(),
+        TerminalSize::default(),
+        Arc::new(NullTransport),
+        "/tmp".into(),
+    )
+}
+
+#[test]
+fn test_program_status_query_is_answered_with_the_bare_probe() {
+    let transport = Arc::new(CapturingTransport::new());
+    let terminal = Terminal::new(
+        "t".into(),
+        TerminalSize::default(),
+        transport.clone(),
+        "/tmp".into(),
+    );
+
+    terminal.process_output(b"\x1b]7501;?\x1b\\");
+
+    assert_eq!(transport.writes(), vec![b"\x1b]7501;?\x1b\\".to_vec()]);
+}
+
+#[test]
+fn test_program_status_sets_the_agent_status_and_notifies_on_error() {
+    use okena_core::agent_status::AgentLifecycle;
+    let terminal = null_terminal();
+
+    terminal.process_output(b"\x1b]7501;state=working:app=claude-code:progress=30\x07");
+    let status = terminal.agent_status().expect("status set");
+    assert_eq!(status.lifecycle, AgentLifecycle::Working);
+    assert_eq!(
+        status.labels.get("progress").map(String::as_str),
+        Some("30")
+    );
+    assert!(terminal.take_pending_notifications().is_empty());
+    assert!(terminal.take_remote_dirty());
+
+    terminal.process_output(
+        format!("\x1b]7501;state=error:msg={}\x07", b64("tests failed")).as_bytes(),
+    );
+    assert_eq!(
+        terminal.agent_status().map(|s| s.lifecycle),
+        Some(AgentLifecycle::Error)
+    );
+    assert_eq!(
+        terminal.take_pending_notifications(),
+        vec![body("tests failed")]
+    );
+
+    terminal.process_output(b"\x1b]7501;state=clear\x07");
+    assert_eq!(terminal.agent_status(), None);
+}
+
+#[test]
+fn test_program_status_wins_over_the_hook_status_until_cleared() {
+    use okena_core::agent_status::AgentLifecycle;
+    let terminal = null_terminal();
+
+    terminal.process_output(b"\x1b]9001;st=working\x07");
+    terminal.process_output(b"\x1b]7501;state=blocked:kind=permission\x07");
+    // A hook report arriving after the native one does not override it.
+    terminal.process_output(b"\x1b]9001;st=done\x07");
+    assert_eq!(
+        terminal.agent_status().map(|s| s.lifecycle),
+        Some(AgentLifecycle::Blocked)
+    );
+    assert_eq!(
+        terminal.take_pending_notifications(),
+        vec![body("Agent needs your input")]
+    );
+
+    // Once the program clears its records, the hook status shows again.
+    terminal.process_output(b"\x1b]7501;state=clear\x07");
+    assert_eq!(
+        terminal.agent_status().map(|s| s.lifecycle),
+        Some(AgentLifecycle::Done)
+    );
+}
+
+#[test]
+fn test_program_status_prompt_ends_working_but_keeps_done() {
+    use okena_core::agent_status::AgentLifecycle;
+    let terminal = null_terminal();
+
+    terminal.process_output(b"\x1b]7501;state=working\x07\x1b]133;A\x07");
+    assert_eq!(terminal.agent_status(), None);
+
+    terminal.process_output(b"\x1b]7501;state=done\x07\x1b]133;A;redraw=0\x07");
+    assert_eq!(
+        terminal.agent_status().map(|s| s.lifecycle),
+        Some(AgentLifecycle::Done)
+    );
+}
+
+#[test]
+fn test_program_status_is_cleared_by_ris() {
+    let terminal = null_terminal();
+
+    terminal.process_output(b"\x1b]7501;state=done:id=build\x07");
+    assert!(terminal.agent_status().is_some());
+    terminal.process_output(b"\x1bc");
+    assert_eq!(terminal.agent_status(), None);
+}
+
+#[test]
+fn test_program_status_clear_uncovering_the_hook_status_does_not_notify() {
+    use okena_core::agent_status::AgentLifecycle;
+    let terminal = null_terminal();
+
+    terminal.process_output(b"\x1b]9001;st=done\x07");
+    terminal.process_output(b"\x1b]7501;state=working\x07");
+    terminal.take_pending_notifications();
+
+    terminal.process_output(b"\x1b]7501;state=clear\x07");
+    assert_eq!(
+        terminal.agent_status().map(|s| s.lifecycle),
+        Some(AgentLifecycle::Done)
+    );
+    assert!(terminal.take_pending_notifications().is_empty());
+}
+
+#[test]
+fn title_only_output_preserves_repaint_generation_at_every_split() {
+    for bytes in [b"\x1b]0;spinner\x07".as_slice(), b"\x1b]2;spinner\x1b\\"] {
+        for split in 0..=bytes.len() {
+            for queued in [false, true] {
+                let terminal = null_terminal();
+                for chunk in [&bytes[..split], &bytes[split..]] {
+                    if queued {
+                        terminal.enqueue_output(chunk);
+                        terminal.process_pending_output();
+                    } else {
+                        terminal.process_output(chunk);
+                    }
+                    assert_eq!(
+                        terminal.content_repaint_generation(),
+                        0,
+                        "split {split}, queued {queued}"
+                    );
+                }
+                assert_eq!(terminal.title().as_deref(), Some("spinner"));
+                assert!(terminal.content_generation() > 0);
+                // A later ordinary output must still invalidate the content.
+                terminal.process_output(b"text");
+                assert!(terminal.content_repaint_generation() > 0);
+                assert!(terminal.visible_text().contains("text"));
+            }
+        }
+    }
+}
+
+#[test]
+fn content_repaint_generation_keeps_non_title_commands_and_local_changes() {
+    for bytes in [
+        b"\x1b]2;title\x07text".as_slice(),
+        b"text\x1b]2;title\x07",
+        b"\x07",
+        b"\x1b[2J",
+        b"\x1b[?25l",
+        b"\x1bc",
+        b"\x1b]10;#ff0000\x07",
+        b"\x1b]8;;https://example.org\x07",
+        b"\x1b]52;c;aGk=\x07",
+        b"\x1b]9;hello\x07",
+        b"\x1bP$qm\x1b\\",
+    ] {
+        let terminal = null_terminal();
+        terminal.enqueue_output(bytes);
+        terminal.process_pending_output();
+        assert!(terminal.content_repaint_generation() > 0, "{bytes:?}");
+    }
+    let terminal = null_terminal();
+    terminal.process_output(b"\x1b]2;title\x07");
+    terminal.scroll(1);
+    assert!(terminal.content_repaint_generation() > 0);
+}
+
+#[test]
+fn title_only_burst_keeps_activity_and_mixed_side_effects() {
+    let terminal = null_terminal();
+    for _ in 0..1000 {
+        terminal.enqueue_output(b"\x1b]2;spinner\x07");
+        terminal.process_pending_output();
+    }
+    assert_eq!(terminal.content_generation(), 1000);
+    assert_eq!(terminal.content_repaint_generation(), 0);
+    terminal.enqueue_output(b"\x1b]2;done\x07\x07\x1b]9;finished\x07");
+    terminal.process_pending_output();
+    assert_eq!(terminal.content_repaint_generation(), 1);
+    assert!(terminal.has_bell());
+    assert_eq!(terminal.take_pending_notifications().len(), 1);
+}
+
+#[test]
+fn title_during_synchronized_output_keeps_content_repaint_eligible() {
+    for queued in [false, true] {
+        let terminal = null_terminal();
+        let feed = |bytes: &[u8]| {
+            if queued {
+                terminal.enqueue_output(bytes);
+                terminal.process_pending_output();
+            } else {
+                terminal.process_output(bytes);
+            }
+        };
+        feed(b"\x1b[?2026hbuffered");
+        let before = terminal.content_repaint_generation();
+        feed(b"\x1b]2;spinner\x07");
+        assert!(terminal.content_repaint_generation() > before);
+        feed(b"\x1b[?2026l");
+        assert!(terminal.visible_text().contains("buffered"));
+        assert_eq!(terminal.title().as_deref(), Some("spinner"));
+    }
+}
+
+#[test]
+fn title_entering_empty_sync_buffer_keeps_content_repaint_eligible() {
+    let terminal = null_terminal();
+    terminal.process_output(b"\x1b[?2026h");
+    let before = terminal.content_repaint_generation();
+    terminal.process_output(b"\x1b]2;spinner\x07");
+    assert!(terminal.content_repaint_generation() > before);
+    terminal.process_output(b"\x1b[?2026l");
+    assert_eq!(terminal.title().as_deref(), Some("spinner"));
 }

@@ -92,18 +92,19 @@ fn install_sibling_if_present(
 /// when the spawn fails.
 #[cfg(feature = "gpui-ui")]
 pub fn restart_app(cx: &mut gpui::App) -> Result<()> {
-    spawn_successor(&remember_launch_path()?)?;
+    let args = okena_core::profiles::relaunch_args(
+        std::env::args().skip(1),
+        &okena_core::profiles::current().id,
+    );
+    spawn_successor(&remember_launch_path()?, &args)?;
     log::info!("Restarting okena...");
     cx.quit();
     Ok(())
 }
 
 #[cfg(feature = "gpui-ui")]
-fn spawn_successor(exe: &Path) -> Result<()> {
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    crate::process::command(&exe.to_string_lossy())
-        .args(&args)
-        .spawn()
+fn spawn_successor(exe: &Path, args: &[String]) -> Result<()> {
+    okena_core::process::spawn_detached(&mut okena_core::process::app_launch_command(exe, args))
         .with_context(|| format!("failed to restart from {}", exe.display()))?;
     Ok(())
 }
@@ -159,14 +160,31 @@ fn validate_binary_with_timeout(binary: &Path, timeout: Duration) -> Result<()> 
     }
 }
 
+/// ETXTBSY: a child forked by another thread can still hold the write fd of the
+/// freshly copied binary until it execs, so the exec is retried briefly.
+fn spawn_version_probe(binary: &Path) -> std::io::Result<std::process::Child> {
+    let mut retries_left = 10;
+    loop {
+        let spawned = crate::process::command(&binary.to_string_lossy())
+            .arg("--version")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn();
+        match spawned {
+            Err(error)
+                if error.kind() == std::io::ErrorKind::ExecutableFileBusy && retries_left > 0 =>
+            {
+                retries_left -= 1;
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            result => return result,
+        }
+    }
+}
+
 fn run_version_probe(binary: &Path, timeout: Duration) -> Result<()> {
-    let mut child = crate::process::command(&binary.to_string_lossy())
-        .arg("--version")
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .spawn()
-        .context("failed to spawn binary for validation")?;
+    let mut child = spawn_version_probe(binary).context("failed to spawn binary for validation")?;
 
     let start = std::time::Instant::now();
     loop {
@@ -397,7 +415,8 @@ mod tests {
     fn nonzero_exit_restores_the_previous_binary() {
         let (dir, binary, old) = staged("exit", &script("exit 3"), 0o755);
         let error = validate_binary(&binary).expect_err("validation must fail");
-        assert!(format!("{error:#}").contains("exit"));
+        let message = format!("{error:#}");
+        assert!(message.contains("failed validation (exit"), "{message}");
         assert_rolled_back(&binary, &old);
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -407,7 +426,8 @@ mod tests {
         let (dir, binary, old) = staged("timeout", &script("exec sleep 30"), 0o755);
         let error = validate_binary_with_timeout(&binary, Duration::from_millis(200))
             .expect_err("validation must time out");
-        assert!(format!("{error:#}").contains("timed out"));
+        let message = format!("{error:#}");
+        assert!(message.contains("timed out"), "{message}");
         assert_rolled_back(&binary, &old);
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -445,7 +465,7 @@ mod tests {
     fn a_failed_restart_spawn_is_reported() {
         let dir = temp_dir("restart");
         let missing = dir.join("okena.old");
-        let error = spawn_successor(&missing).expect_err("spawn must fail");
+        let error = spawn_successor(&missing, &[]).expect_err("spawn must fail");
         assert!(format!("{error:#}").contains("failed to restart from"));
         let _ = std::fs::remove_dir_all(dir);
     }

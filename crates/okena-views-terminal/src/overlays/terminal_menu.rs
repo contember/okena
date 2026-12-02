@@ -43,11 +43,6 @@ pub enum TerminalMenuEvent {
         terminal_id: String,
         current_name: String,
     },
-    SetNameOverlay {
-        project_id: String,
-        terminal_id: String,
-        enabled: bool,
-    },
     ChangeShell {
         project_id: String,
         terminal_id: String,
@@ -107,7 +102,7 @@ pub struct TerminalMenu {
     can_export_buffer: bool,
     /// Set by the host, which owns the terminals and so the bell state.
     has_bell: bool,
-    show_name_when_inactive: bool,
+    is_start_page: bool,
     invocation: TerminalMenuInvocation,
     /// Mirrors the terminal header: the shell chip is opt-in via `show_shell_selector`.
     /// Read once on open — the settings lookup is a serde round-trip, and this view
@@ -129,7 +124,7 @@ impl TerminalMenu {
         current_shell: ShellType,
         can_export_buffer: bool,
         has_bell: bool,
-        show_name_when_inactive: bool,
+        is_start_page: bool,
         invocation: TerminalMenuInvocation,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -144,11 +139,21 @@ impl TerminalMenu {
             current_shell,
             can_export_buffer,
             has_bell,
-            show_name_when_inactive,
+            is_start_page,
             invocation,
             show_shell_selector,
             focus_handle,
             submenus: SubmenuState::default(),
+        }
+    }
+
+    fn split_layout_path(&self) -> &[usize] {
+        match &self.invocation {
+            TerminalMenuInvocation::Header {
+                split_layout_path: Some(path),
+                ..
+            } => path,
+            _ => &self.layout_path,
         }
     }
 
@@ -225,7 +230,8 @@ impl Render for TerminalMenu {
         }
 
         let position = self.position;
-        let include_content_actions = self.invocation.includes_content_actions();
+        let include_content_actions =
+            !self.is_start_page && self.invocation.includes_content_actions();
         let include_primary_actions = self.invocation.includes_primary_actions();
         let has_bell = self.has_bell;
         let (has_selection, link_url) = match &self.invocation {
@@ -236,29 +242,31 @@ impl Render for TerminalMenu {
             TerminalMenuInvocation::Header { .. } => (false, None),
         };
 
-        let buffer_items: Vec<SubmenuItem> =
-            buffer_actions(include_content_actions, self.can_export_buffer)
-                .into_iter()
-                .map(|action| {
-                    SubmenuItem::new(
-                        action.id(),
-                        action.icon(),
-                        action.label(),
-                        cx.listener(move |this: &mut Self, _, _window, cx| match action {
-                            BufferAction::SelectAll => cx.emit(TerminalMenuEvent::SelectAll {
-                                terminal_id: this.terminal_id.clone(),
-                            }),
-                            BufferAction::Clear => cx.emit(TerminalMenuEvent::Clear {
-                                terminal_id: this.terminal_id.clone(),
-                            }),
-                            BufferAction::Export => cx.emit(TerminalMenuEvent::ExportBuffer {
-                                project_id: this.project_id.clone(),
-                                terminal_id: this.terminal_id.clone(),
-                            }),
-                        }),
-                    )
-                })
-                .collect();
+        let buffer_items: Vec<SubmenuItem> = buffer_actions(
+            include_content_actions,
+            self.can_export_buffer && !self.is_start_page,
+        )
+        .into_iter()
+        .map(|action| {
+            SubmenuItem::new(
+                action.id(),
+                action.icon(),
+                action.label(),
+                cx.listener(move |this: &mut Self, _, _window, cx| match action {
+                    BufferAction::SelectAll => cx.emit(TerminalMenuEvent::SelectAll {
+                        terminal_id: this.terminal_id.clone(),
+                    }),
+                    BufferAction::Clear => cx.emit(TerminalMenuEvent::Clear {
+                        terminal_id: this.terminal_id.clone(),
+                    }),
+                    BufferAction::Export => cx.emit(TerminalMenuEvent::ExportBuffer {
+                        project_id: this.project_id.clone(),
+                        terminal_id: this.terminal_id.clone(),
+                    }),
+                }),
+            )
+        })
+        .collect();
         let buffer_group = Submenu::new("terminal-menu-buffer", "icons/file.svg", "Buffer")
             .items(buffer_items)
             .render(&mut self.submenus, &t, window, cx);
@@ -296,23 +304,26 @@ impl Render for TerminalMenu {
                         // renames, the chip switches shell.
                         .child(
                             menu_header("icons/terminal.svg", &t)
-                                .child(
-                                    menu_header_name(
-                                        "terminal-menu-rename",
-                                        self.current_name.clone(),
-                                        &t,
+                                .when(self.is_start_page, |header| header.child("Start Page"))
+                                .when(!self.is_start_page, |header| {
+                                    header.child(
+                                        menu_header_name(
+                                            "terminal-menu-rename",
+                                            self.current_name.clone(),
+                                            &t,
+                                        )
+                                        .on_click(
+                                            cx.listener(|this, _, _window, cx| {
+                                                cx.emit(TerminalMenuEvent::RenameTerminal {
+                                                    project_id: this.project_id.clone(),
+                                                    terminal_id: this.terminal_id.clone(),
+                                                    current_name: this.current_name.clone(),
+                                                });
+                                            }),
+                                        ),
                                     )
-                                    .on_click(cx.listener(
-                                        |this, _, _window, cx| {
-                                            cx.emit(TerminalMenuEvent::RenameTerminal {
-                                                project_id: this.project_id.clone(),
-                                                terminal_id: this.terminal_id.clone(),
-                                                current_name: this.current_name.clone(),
-                                            });
-                                        },
-                                    )),
-                                )
-                                .when(self.show_shell_selector, |header| {
+                                })
+                                .when(self.show_shell_selector && !self.is_start_page, |header| {
                                     header.child(
                                         shell_indicator_chip(
                                             "terminal-menu-change-shell",
@@ -330,28 +341,6 @@ impl Render for TerminalMenu {
                                         ),
                                     )
                                 }),
-                        )
-                        .child(menu_separator(&t))
-                        .child(
-                            menu_item(
-                                "terminal-menu-name-overlay",
-                                if self.show_name_when_inactive {
-                                    "icons/check.svg"
-                                } else {
-                                    "icons/terminal.svg"
-                                },
-                                "Show Name When Inactive",
-                                &t,
-                            )
-                            .on_click(cx.listener(
-                                |this, _, _window, cx| {
-                                    cx.emit(TerminalMenuEvent::SetNameOverlay {
-                                        project_id: this.project_id.clone(),
-                                        terminal_id: this.terminal_id.clone(),
-                                        enabled: !this.show_name_when_inactive,
-                                    });
-                                },
-                            )),
                         )
                         .child(menu_separator(&t))
                         .when(include_content_actions, |menu| {
@@ -467,7 +456,7 @@ impl Render for TerminalMenu {
                                             cx.listener(|this: &mut Self, _, _window, cx| {
                                                 cx.emit(TerminalMenuEvent::Split {
                                                     project_id: this.project_id.clone(),
-                                                    layout_path: this.layout_path.clone(),
+                                                    layout_path: this.split_layout_path().to_vec(),
                                                     direction: SplitDirection::Vertical,
                                                 });
                                             }),
@@ -479,7 +468,7 @@ impl Render for TerminalMenu {
                                             cx.listener(|this: &mut Self, _, _window, cx| {
                                                 cx.emit(TerminalMenuEvent::Split {
                                                     project_id: this.project_id.clone(),
-                                                    layout_path: this.layout_path.clone(),
+                                                    layout_path: this.split_layout_path().to_vec(),
                                                     direction: SplitDirection::Horizontal,
                                                 });
                                             }),
@@ -489,43 +478,49 @@ impl Render for TerminalMenu {
                                 ))
                         })
                         .child(menu_section("Pane", &t))
-                        .child(
-                            menu_item(
-                                "terminal-menu-zoom",
-                                "icons/fullscreen.svg",
-                                "Zoom Terminal",
-                                &t,
+                        .when(!self.is_start_page, |menu| {
+                            menu.child(
+                                menu_item(
+                                    "terminal-menu-zoom",
+                                    "icons/fullscreen.svg",
+                                    "Zoom Terminal",
+                                    &t,
+                                )
+                                .on_click(cx.listener(
+                                    |this, _, _window, cx| {
+                                        cx.emit(TerminalMenuEvent::ZoomTerminal {
+                                            project_id: this.project_id.clone(),
+                                            terminal_id: this.terminal_id.clone(),
+                                        });
+                                    },
+                                )),
                             )
-                            .on_click(cx.listener(
-                                |this, _, _window, cx| {
-                                    cx.emit(TerminalMenuEvent::ZoomTerminal {
-                                        project_id: this.project_id.clone(),
-                                        terminal_id: this.terminal_id.clone(),
-                                    });
-                                },
-                            )),
-                        )
-                        .child(
-                            menu_item(
-                                "terminal-menu-minimize",
-                                "icons/minimize.svg",
-                                "Minimize Terminal",
-                                &t,
+                            .child(
+                                menu_item(
+                                    "terminal-menu-minimize",
+                                    "icons/minimize.svg",
+                                    "Minimize Terminal",
+                                    &t,
+                                )
+                                .on_click(cx.listener(
+                                    |this, _, _window, cx| {
+                                        cx.emit(TerminalMenuEvent::MinimizeTerminal {
+                                            project_id: this.project_id.clone(),
+                                            terminal_id: this.terminal_id.clone(),
+                                        });
+                                    },
+                                )),
                             )
-                            .on_click(cx.listener(
-                                |this, _, _window, cx| {
-                                    cx.emit(TerminalMenuEvent::MinimizeTerminal {
-                                        project_id: this.project_id.clone(),
-                                        terminal_id: this.terminal_id.clone(),
-                                    });
-                                },
-                            )),
-                        )
+                        })
                         .child(
                             menu_item(
                                 "terminal-menu-move",
                                 "icons/unfold-vertical.svg",
-                                "Move Terminal…",
+                                if self.is_start_page {
+                                    "Move Start Page…"
+                                } else {
+                                    "Move Terminal…"
+                                },
                                 &t,
                             )
                             .on_click(cx.listener(
@@ -539,22 +534,24 @@ impl Render for TerminalMenu {
                                 },
                             )),
                         )
-                        .child(
-                            menu_item(
-                                "terminal-menu-detach",
-                                "icons/detach.svg",
-                                "Detach to Window",
-                                &t,
+                        .when(!self.is_start_page, |menu| {
+                            menu.child(
+                                menu_item(
+                                    "terminal-menu-detach",
+                                    "icons/detach.svg",
+                                    "Detach to Window",
+                                    &t,
+                                )
+                                .on_click(cx.listener(
+                                    |this, _, _window, cx| {
+                                        cx.emit(TerminalMenuEvent::Detach {
+                                            project_id: this.project_id.clone(),
+                                            layout_path: this.layout_path.clone(),
+                                        });
+                                    },
+                                )),
                             )
-                            .on_click(cx.listener(
-                                |this, _, _window, cx| {
-                                    cx.emit(TerminalMenuEvent::Detach {
-                                        project_id: this.project_id.clone(),
-                                        layout_path: this.layout_path.clone(),
-                                    });
-                                },
-                            )),
-                        )
+                        })
                         .when(include_content_actions, |menu| {
                             menu.child(
                                 menu_item(
@@ -576,10 +573,10 @@ impl Render for TerminalMenu {
                                 )),
                             )
                         })
-                        .child(menu_separator(&t))
+                        .when(!self.is_start_page, |menu| menu.child(menu_separator(&t)))
                         // Keep the shell picker reachable when its header chip is hidden,
                         // but group the fallback command with the bottom utility actions.
-                        .when(!self.show_shell_selector, |menu| {
+                        .when(!self.is_start_page && !self.show_shell_selector, |menu| {
                             menu.child(
                                 menu_item(
                                     "terminal-menu-change-shell",
@@ -604,7 +601,11 @@ impl Render for TerminalMenu {
                                 menu_item_with_color(
                                     "terminal-menu-close",
                                     "icons/close.svg",
-                                    "Close Terminal",
+                                    if self.is_start_page {
+                                        "Close Start Page"
+                                    } else {
+                                        "Close Terminal"
+                                    },
                                     t.error,
                                     t.error,
                                     &t,
@@ -696,6 +697,7 @@ mod tests {
     fn project_header_includes_primary_but_not_content_actions() {
         let invocation = TerminalMenuInvocation::Header {
             include_primary_actions: true,
+            split_layout_path: None,
         };
 
         assert!(!invocation.includes_content_actions());
@@ -706,9 +708,77 @@ mod tests {
     fn tab_overflow_includes_only_secondary_management_actions() {
         let invocation = TerminalMenuInvocation::Header {
             include_primary_actions: false,
+            split_layout_path: None,
         };
 
         assert!(!invocation.includes_content_actions());
         assert!(!invocation.includes_primary_actions());
+    }
+
+    #[gpui::test]
+    fn header_split_override_preserves_leaf_target_for_other_actions(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use gpui::AppContext as _;
+        cx.update(|cx| {
+            cx.set_global(okena_extensions::ExtensionSettingsStore::new(
+                |_, _| None,
+                |_, _, _| {},
+            ))
+        });
+        let leaf = vec![1, 2, 0];
+        for (invocation, expected) in [
+            (
+                TerminalMenuInvocation::Header {
+                    include_primary_actions: true,
+                    split_layout_path: Some(vec![1, 2]),
+                },
+                vec![1, 2],
+            ),
+            (
+                TerminalMenuInvocation::Header {
+                    include_primary_actions: true,
+                    split_layout_path: Some(vec![]),
+                },
+                vec![],
+            ),
+            (
+                TerminalMenuInvocation::Header {
+                    include_primary_actions: true,
+                    split_layout_path: None,
+                },
+                leaf.clone(),
+            ),
+            (
+                TerminalMenuInvocation::Content {
+                    has_selection: false,
+                    link_url: None,
+                },
+                leaf.clone(),
+            ),
+        ] {
+            let menu = cx.new(|cx| {
+                super::TerminalMenu::new(
+                    "terminal".into(),
+                    "project".into(),
+                    leaf.clone(),
+                    gpui::Point::default(),
+                    "Terminal".into(),
+                    okena_terminal::shell_config::ShellType::Default,
+                    false,
+                    false,
+                    false,
+                    invocation,
+                    cx,
+                )
+            });
+            menu.read_with(cx, |menu, _| {
+                assert_eq!(menu.split_layout_path(), expected.as_slice());
+                assert_eq!(
+                    menu.layout_path, leaf,
+                    "move/detach must still target the leaf"
+                );
+            });
+        }
     }
 }

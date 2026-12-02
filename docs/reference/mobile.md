@@ -81,13 +81,20 @@ mobile/
 Remote PTY → WS binary frame → RemoteClient WS reader (okena-core)
   → MobileConnectionHandler.on_terminal_output()
   → TerminalHolder.process_output(data)          ← alacritty ANSI processing → dirty flag
-  → RN render loop (requestAnimationFrame, gated on isDirty())
+  → RN render loop (requestAnimationFrame, gated on take_dirty(), which consumes the flag)
   → getVisibleCellsPacked() → ArrayBuffer → decodeCells() → Skia 3-pass paint
 ```
 
 The hot path uses `get_visible_cells_packed` (a compact `cols,rows` header + 13-byte cells) instead
 of marshalling thousands of records per frame across JSI — the key perf lever (Decision C in the
 migration plan). The record form `get_visible_cells` is kept for non-hot callers.
+
+Glyphs JetBrains Mono lacks (Claude Code's `⏺ ✻ ✔ ⏵`, braille spinners, emoji, CJK) go through a
+per-codepoint fallback (`components/terminalGlyphs.ts`, Skia glue in `terminalFonts.ts`): a few
+primary-font aliases (`⎿` → `└`), then the bundled `assets/NotoSansSymbols2-Subset.ttf` (OFL,
+loaded by Skia from the JS bundle, not registered for `<Text>`), then the platform fallback
+resolved once through SkParagraph. Fallback glyphs are fitted into their cell, or two cells for
+wide characters, and the lookups are cached.
 
 ### Keyboard input (mobile → server)
 
@@ -96,6 +103,65 @@ Soft keyboard / KeyToolbar tap → sendText() / sendSpecialKey() (JSI)
   → ConnectionManager.send_ws_message() → WsClientMessage::SendText → WS → server PTY stdin
 ```
 
+### What streams
+
+The phone streams PTY output only for the terminal on screen. A connection starts with nothing
+streamed (`ConnectionManager` sets an empty filter before connecting), and the workspace store
+calls `setStreamedTerminals` with the selected terminal, or with `[]` while the dashboard is open,
+the app is in the background or polling stopped. The filter lives in the transport
+(`RemoteClient::set_streamed_terminals`), so it survives reconnects; the session reconciles its
+subscriptions on every filter change and `state_changed`. A terminal that streams again gets a
+fresh snapshot from the server, so switching terminals costs one snapshot.
+
+The snapshot erases the local scrollback, then replays the newest 200 lines of the terminal's
+history (primary screen only) before the visible grid, so switching A → B → A keeps A's recent
+history, including output it printed while off screen. Anything older than those 200 lines is
+not on the phone.
+
+Consequence: the output-based "running" signal comes only from the streamed terminal. Bells and
+OSC 9/777 notifications of the others come with the state: the daemon stamps each terminal's last
+bell and notification (`StateResponse.terminal_attention`, Unix millis), and the phone raises a
+terminal's unseen flag when its stamp moved between two states (never by comparing clocks; the
+first state of a connection is the baseline). Agent status (`terminalAgentStatus`) and Claude
+dialogs also come with the state. A bell the terminal already showed in its own output since the
+last state is not raised again from the stamp. The stamps need a daemon that sends
+`terminal_attention`; against an older one, bells and notifications of terminals off screen are
+not flagged. The connection dot's liveness counts any inbound frame (pong, state events), not
+terminal output; on a quiet connection only the pong to the 15 s ping arrives, so the dot stays
+green up to 20 s and turns red from 45 s.
+
+The daemon's git poller puts projects with a streamed terminal on its responsive tier, and the
+phone declares no visible projects. With only the phone connected, projects other than the one on
+screen get a full git walk only after a change signal (terminal output, index, HEAD) or every
+5 minutes, so their line counts on the dashboard can lag behind edits that print nothing. This is
+deliberate: every git change is pushed to every client as the full `git_status_changed` map, so a
+faster tier for all projects would cost data.
+
+The phone opts out of the 2 s `system_stats_changed` push (`set_system_stats` with
+`enabled: false`); it shows no host metrics. Git status arrives as `git_status_changed` and is
+patched into the cached state; it no longer bumps `state_version`, so a git change does not make
+any client refetch the whole state.
+
+The JSON routes (`/v1/state`, `/v1/actions`, usage, Claude session/transcript) are gzipped for
+clients that send `Accept-Encoding: gzip`; the transport's reqwest client does, except over a
+local daemon endpoint (Unix socket, Windows named pipe).
+
+### State fetches
+
+Every `state_changed` makes the transport refetch the whole `/v1/state`. The phone sets a
+`StateSyncPolicy` on each connection: at most one fetch per second (changes inside the window
+are coalesced into one fetch at its end, the first change after a quiet window fetches at once),
+none in the background (the store calls `setAppInBackground` on every lifecycle change, also while
+the Android connection service keeps the session alive; a state that changed meanwhile is fetched
+once on return), and no settings, which the app does not use. A failed fetch keeps the state
+stale and is retried after 1 s, doubling up to 30 s (never sooner than the policy's interval).
+The desktop keeps the default policy: fetch on every change, settings included.
+
+The transport counts payload bytes per connection (`traffic_stats`: PTY, snapshots, state with
+the number of fetches, settings, other events). The state is fetched with transparent
+decompression off and decoded by hand, so the count is the size on the wire. Settings shows it
+under Data while connected.
+
 ### State sync (project list, layouts)
 
 ```
@@ -103,6 +169,112 @@ WS "state_changed" / initial connect → RemoteClient fetches GET /v1/state
   → diff against cached state → create/remove TerminalHolders → state_cache updated
   → RN stores poll getProjects()/getFolders()/getProjectLayoutJson() (1s)
 ```
+
+### Agent usage (Claude Code / Codex / Grok)
+
+```
+WS "usage_changed" → ConnectionManager stores ApiUsage per connection, bumps a revision
+  → workspace store poll (1s) calls getUsageRevision(); getUsage() only when it moved
+```
+
+The app bar shows one small ring per enabled, signed-in provider (`UsageIndicator`), colored by the
+desktop's `max(abs, pace)` severity. While the host routes shells through the AI proxy, the Claude
+entry carries the daemon's account pool: the app bar then shows its Today value in its severity
+color, and the sheet shows the pool (Today, Nonstop, the daily budget and one row per account with
+5h and 7d bars) instead of the login's windows. The daemon computes the pool; the app only formats
+it (`buildPoolView` in `src/models/usage.ts`). Tapping it, or Usage in the drawer footer, opens `UsageSheet`,
+which calls `requestUsageRefresh` on open (the daemon throttles to once a minute per provider). It
+resolves to whether a fetch is running; when it is not (throttled), the spinner ends at once.
+`src/models/usage.ts` ports the pace math of `okena-agent-usage::pace`, including the working-day
+reshaping of weekly windows, and the desktop popover's display rules, so both clients show the same
+numbers (golden tests in `usage.test.ts` and `pace.rs` pin shared values). Codex rows are
+titled by window length ("5-hour limit", "Weekly limit") on both clients; Grok rows ("Credits",
+"On-demand") keep the desktop's billing-period badge. Times use the phone's clock and zone; clock skew against the daemon is not corrected.
+
+### Presentation: one terminal at a time
+
+The phone does not reproduce the desktop split layout. `WorkspaceScreen` shows only the selected
+terminal, full size; when the project has several, a `TerminalTabs` chip row under the app bar
+switches between them (layout order, custom name or `Terminal N`). This is client-only: the server
+layout, focus and fullscreen state are not changed by switching. Split actions still go to the
+server at the path of the terminal on screen (`findTerminalPath`), and the new terminal is
+auto-selected. Selection helpers live in `src/models/terminalSelection.ts`.
+
+### Dashboard
+
+A connection opens on `DashboardScreen`, not on a terminal. `dashboardOpen` in the workspace store
+switches between it and `WorkspaceScreen`; the workspace app bar's dashboard button and the
+Android back button return to it. While the dashboard is open no terminal is on screen, so nothing
+is marked seen.
+
+- **Needs you** lists the workspace store's `attention`: every terminal with an open Claude
+  dialog, a `blocked` agent, an unseen notification or bell, or a `done` agent not yet seen on the
+  phone (`computeAttentionItems` in `src/models/activityOrder.ts`; the same rule drives the drawer's
+  attention tier). The state snapshot only counts Claude dialogs, so `claudeDialogsStore` fetches
+  the session of each terminal with one while the dashboard is open, to show what it asks. A
+  Claude row opens `ClaudeDialogSheet` (answered through `claudeStore`); any other row opens its
+  terminal.
+- **Pinned projects** lists the projects pinned on the desktop. The phone cannot pin.
+
+### Session restore
+
+`src/state/sessionStore.ts` persists (AsyncStorage key `session_memory`) the server to reconnect to
+and, per server, the last project plus the selected terminal of every visited project. On launch
+`loadAndRestore` (`src/state/sessionRestore.ts`) reconnects to that server if it is still saved and
+paired; the workspace store then reopens the remembered project and terminal, falling back to the
+project's first terminal, or opens the project drawer when the project is gone. An explicit
+disconnect clears the reconnect target; a dropped connection keeps it.
+
+### Connection resilience
+
+The transport (`okena-transport` `RemoteClient`, shared with desktop) bounds every connect phase:
+health check and token check 5 s each, WebSocket dial (TCP + TLS + upgrade) 10 s, auth and state
+fetch 10 s each. Host names are resolved and raced across addresses (Happy Eyeballs, 250 ms
+stagger). An established session sends `{"type":"ping"}` every 15 s; after 45 s without any
+inbound frame it sends a probe and gives up 5 s later, so a socket that died silently reconnects
+instead of hanging. A drop re-dials with backoff 1, 2, 4, 8, then 10 s, up to 8 attempts, then
+settles in `Error` (the pairing screen's "Try Again").
+
+The FFI reports `Reconnecting { attempt }` separately from `Connecting`. Once a connection has
+succeeded (`hasConnected` in `connectionStore`), a drop keeps the workspace on screen with
+`ReconnectBanner` ("Retry now" calls `reconnect_now`, which skips the backoff and resets the
+attempt budget). The pairing screen's connecting state shows elapsed seconds and offers "Retry
+now" after 6 s.
+
+App lifecycle: `App.tsx` forwards `AppState` changes. Android starts a native
+`ConnectionService` while connecting, connected or reconnecting. It runs in the app process,
+keeping the Rust runtime out of Android's cached-app freezer while the UI is hidden. Its ongoing
+notification opens the app and offers Disconnect, which tears down the Rust connection through
+the connection store before stopping the service. Pairing, observed terminal errors and explicit
+disconnect stop it; removing the app task also stops it. The service is not restarted after process
+death.
+
+The service uses `specialUse` with a terminal-session description in the manifest. Google Play
+requires a corresponding foreground-service declaration and review for this type. Notification
+permission is requested on Android 13+; denial does not prevent the service from running, but
+Android then shows it only in the active-apps task manager. No wake lock is held, so Doze and
+network changes can still interrupt a connection.
+
+When the Android service is running, going to the background keeps reconnect attempts enabled.
+Without a running service (including iOS or a rejected service start), `on_app_background` pauses
+reconnect attempts and leaves the established session running. Coming back calls
+`on_app_foreground`: a reconnecting connection retries at once with a fresh budget, a `Connecting`
+or `Error` one restarts its connect, and a connected one is probed (ping with a 5 s deadline when
+nothing arrived for 2 s). Service starts are deferred until the native activity is resumed. React
+Native pauses its JS polling timers while the activity is hidden; the Rust socket and keepalive continue independently.
+An exhausted reconnect budget is reflected in the service lifecycle when polling resumes.
+
+`init_app` installs a log sink: logcat tag `okena` on Android, unified log subsystem
+`com.contember.okena` on iOS. Okena crates log at Info (connect phases with elapsed time, resolved
+address, reconnect attempts, ping timeouts), dependencies at Warn. Tokens are never logged.
+
+### Project menus
+
+Both the drawer and compact switcher read the in-memory workspace store; opening them does not
+fetch remote state. Their `FlatList` views render a window of rows, including folder headers and
+nested worktrees in manual order. Drawer terminal expansion remains part of its project row.
+Icons reuse density-sized raster images of their Skia paths through React Native `Image`, with
+native tinting; each icon instance does not allocate a Skia canvas.
 
 ## Shared Core: okena-core
 
@@ -140,7 +312,8 @@ Desktop uses the same `RemoteClient<H>` with `DesktopConnectionHandler`; mobile 
 - **Terminal ID namespacing.** Remote IDs are prefixed `remote:{connection_id}:{terminal_id}`.
 - **ConnectionManager as `OnceLock` singleton** with a 2-thread tokio runtime — no GPUI entity system
   on mobile. All FFI functions access it via `ConnectionManager::get()`.
-- **FFI `ConnectionStatus`** collapses `Reconnecting { attempt }` into `Connecting`.
+- **FFI `ConnectionStatus`** keeps `Reconnecting { attempt }` distinct from `Connecting`, so a
+  once-connected user stays in the workspace while the transport re-dials.
 - **DARK_THEME** as the default ANSI → ARGB palette; server-driven theme sync is a later addition.
 
 ## FFI Surface (`crates/okena-mobile-ffi/src/lib.rs`)
@@ -155,8 +328,9 @@ emits — is mirrored in [`mobile/rn/src/native/okena.ts`](../../mobile/rn/src/n
 | `init_app()` / `connect()` / `pair()` / `disconnect()` / `connection_status()` | mixed | Connection lifecycle |
 | `get_visible_cells_packed(conn, term) → Vec<u8>` | sync | Packed grid buffer — the render hot path |
 | `get_visible_cells` / `get_cursor` / `get_scroll_info` / selection getters | sync | Render/selection reads |
-| `is_dirty(conn, term) → bool` | sync | Unread output since last fetch |
-| `send_text` / `resize_terminal` / `resize_local` / `scroll` / `send_special_key` | sync | Input / viewport |
+| `is_dirty(conn, term) → bool` / `take_dirty(conn, term) → bool` | sync | Changed since last frame (`take_dirty` clears the flag; the render loop uses it) |
+| `send_text` / `resize_terminal` / `resize_local` / `scroll` / `send_special_key` | sync | Input / viewport (`send_*` snap the view to the bottom) |
+| `scroll_wheel(conn, term, lines, col, row)` | sync | Touch scroll: wheel events in mouse-reporting apps, else local scrollback |
 | `get_projects` / `get_folders` / `get_project_order` / `get_project_layout_json` / `get_fullscreen_terminal` | sync | Cached-state reads |
 | terminal / git / service / project / layout actions (`create_terminal`, `git_diff`, `start_service`, `add_project`, `update_split_sizes`, `move_pane_to`, …) | async | POST `/v1/actions`, return `()`/JSON |
 
@@ -169,9 +343,10 @@ emits — is mirrored in [`mobile/rn/src/native/okena.ts`](../../mobile/rn/src/n
 | **Web client** | Complete (React SPA, xterm.js) |
 | **Mobile FFI crate** (`okena-mobile-ffi`) | Complete — self-contained, ~60 uniffi fns + packed buffer; `cargo test -p okena-mobile-ffi` passing (11 tests) |
 | **RN TS app** (`mobile/rn`) | Scaffold complete — screens, zustand stores (DI-testable), Skia `TerminalView`, packed-cell decoder; type-checks + lints |
-| **ubrn binding generation** | Config present (`mobile/rn/ubrn.config.yaml`); cross-compile not yet run (needs NDK/Xcode) |
-| **Native host projects** (`android/`, `ios/`) | Not generated yet — `react-native init` + merge, see `mobile/rn/README.md` |
-| **Phase-0 spikes** (toolchain S1, Skia throughput S2) | Not yet run on-device |
+| **ubrn binding generation** | npm scripts generate the local `modules/okena-mobile-ffi` package and apply Android fixes automatically |
+| **Native host projects** (`android/`, `ios/`) | Android and iOS sources versioned |
+| **Android delivery** | `android.yml` builds validation artifacts on changes, signed test artifacts on `main`, and signed AABs on manual dispatch; see the mobile README for device verification |
+| **iOS delivery** | `ios.yml` builds an unsigned archive on changes and uploads a cloud-signed build to TestFlight on manual dispatch |
 
 See `mobile/rn/README.md` for the exact device-side steps and `mobile/RN_MIGRATION.md` for the
 phased plan.

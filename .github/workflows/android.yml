@@ -1,0 +1,190 @@
+name: Android beta
+
+on:
+  # PR branches run through pull_request only, so a push starts one run, not two.
+  push:
+    branches: [main]
+    paths:
+      - "mobile/rn/**"
+      - "crates/okena-mobile-ffi/**"
+      - "crates/okena-core/**"
+      - "crates/okena-transport/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "rust-toolchain.toml"
+      - ".github/workflows/android.yml"
+  pull_request:
+    paths:
+      - "mobile/rn/**"
+      - "crates/okena-mobile-ffi/**"
+      - "crates/okena-core/**"
+      - "crates/okena-transport/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "rust-toolchain.toml"
+      - ".github/workflows/android.yml"
+  workflow_dispatch:
+    inputs:
+      signed:
+        description: Produce a signed Google Play upload bundle
+        type: boolean
+        default: false
+      version_code:
+        description: Google Play version code (must exceed every previous upload)
+        type: string
+        default: "1"
+      application_id:
+        description: Android application ID (permanent per Play app after its first upload)
+        type: string
+        default: com.contember.okena
+
+permissions:
+  contents: read
+
+concurrency:
+  group: android-${{ github.ref }}-${{ github.event_name }}
+  cancel-in-progress: ${{ github.event_name != 'workflow_dispatch' }}
+
+jobs:
+  bundle:
+    runs-on: ubuntu-latest
+    # 20, not 10: PR runs read main's caches only, and a cold ccache run takes ~15 min.
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: mobile/rn
+    env:
+      CARGO_BUILD_JOBS: "4"
+      CARGO_INCREMENTAL: "0"
+      OKENA_SIGNED: ${{ inputs.signed || (github.event_name == 'push' && github.ref == 'refs/heads/main') }}
+      OKENA_VERSION_CODE: ${{ inputs.version_code || '1' }}
+      OKENA_APPLICATION_ID: ${{ inputs.application_id || vars.ANDROID_APPLICATION_ID || 'com.contember.okena' }}
+    steps:
+      - uses: actions/checkout@v7
+      - name: Derive version code from the run number
+        if: ${{ env.OKENA_SIGNED == 'true' && github.event_name == 'push' }}
+        # The offset keeps automatic main builds above the manually dispatched version codes.
+        run: echo "OKENA_VERSION_CODE=$((1000 + GITHUB_RUN_NUMBER))" >> "$GITHUB_ENV"
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: mobile/rn/package-lock.json
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: "17"
+      - uses: android-actions/setup-android@v4
+        with:
+          packages: platform-tools
+      - uses: gradle/actions/setup-gradle@v5
+      - name: Prepare upload key
+        if: ${{ env.OKENA_SIGNED == 'true' }}
+        env:
+          KEYSTORE_BASE64: ${{ secrets.ANDROID_UPLOAD_KEYSTORE_BASE64 }}
+          STORE_PASSWORD: ${{ secrets.ANDROID_UPLOAD_STORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.ANDROID_UPLOAD_KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.ANDROID_UPLOAD_KEY_PASSWORD }}
+        run: |
+          test -n "$KEYSTORE_BASE64" && test -n "$STORE_PASSWORD" && test -n "$KEY_ALIAS" && test -n "$KEY_PASSWORD" || {
+            echo 'Configure all four ANDROID_UPLOAD_* repository secrets before requesting a signed build.' >&2
+            exit 1
+          }
+          umask 077
+          printf '%s' "$KEYSTORE_BASE64" | base64 --decode > "$RUNNER_TEMP/okena-upload.p12"
+      - name: Install Rust targets
+        run: rustup target add aarch64-linux-android x86_64-linux-android
+      # Saved from main only: branch copies pushed the repo past the 10 GB cache limit.
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: android-ndk28
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Install Android toolchain
+        run: |
+          sdkmanager 'platforms;android-36' 'build-tools;36.0.0' 'ndk;28.2.13676358' 'cmake;3.22.1'
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/28.2.13676358" >> "$GITHUB_ENV"
+          cargo install cargo-ndk --version 4.1.2 --locked
+      - name: Install JavaScript dependencies
+        run: npm ci
+      # The `ubrn` CLI compiles itself into node_modules on its first call (~2 min).
+      # Keep that target dir; `npm ci` stamps fresh mtimes, so pin the sources to
+      # an old date or cargo would rebuild the whole ubrn workspace anyway.
+      - name: Pin ubrn source mtimes
+        id: ubrn
+        run: |
+          find node_modules/uniffi-bindgen-react-native -path '*/target' -prune -o -exec touch -h -t 200001010000 {} +
+          echo "key=ubrn-${{ runner.os }}-$(node -p "require('./node_modules/uniffi-bindgen-react-native/package.json').version")-$(rustc -V | cut -d' ' -f2)" >> "$GITHUB_OUTPUT"
+      - name: Restore ubrn build
+        id: ubrn-cache
+        uses: actions/cache/restore@v6
+        with:
+          path: mobile/rn/node_modules/uniffi-bindgen-react-native/target
+          key: ${{ steps.ubrn.outputs.key }}
+      # The NDK C++ builds (react-native-skia, the app, the FFI module) were most
+      # of the job. `job` eviction keeps only objects this run used.
+      - uses: hendrikmuhs/ccache-action@v1.2.25
+        with:
+          key: android-ndk28
+          max-size: 1G
+          evict-old-files: job
+          save: ${{ github.ref == 'refs/heads/main' }}
+      - name: Build Rust and generate bindings
+        env:
+          # Smaller `ubrn` CLI build and cache. Step-level, so the rust-cache key stays put.
+          CARGO_PROFILE_DEV_DEBUG: "0"
+        run: npm run ubrn:android
+      - name: Save ubrn build
+        if: ${{ github.ref == 'refs/heads/main' && steps.ubrn-cache.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@v6
+        with:
+          path: mobile/rn/node_modules/uniffi-bindgen-react-native/target
+          key: ${{ steps.ubrn.outputs.key }}
+      - name: Build bundle and APK
+        env:
+          OKENA_UPLOAD_STORE_FILE: ${{ env.OKENA_SIGNED == 'true' && format('{0}/okena-upload.p12', runner.temp) || '' }}
+          OKENA_UPLOAD_STORE_PASSWORD: ${{ env.OKENA_SIGNED == 'true' && secrets.ANDROID_UPLOAD_STORE_PASSWORD || '' }}
+          OKENA_UPLOAD_KEY_ALIAS: ${{ env.OKENA_SIGNED == 'true' && secrets.ANDROID_UPLOAD_KEY_ALIAS || '' }}
+          OKENA_UPLOAD_KEY_PASSWORD: ${{ env.OKENA_SIGNED == 'true' && secrets.ANDROID_UPLOAD_KEY_PASSWORD || '' }}
+          # CMake >= 3.17 reads these for every externalNativeBuild it configures.
+          CMAKE_C_COMPILER_LAUNCHER: ccache
+          CMAKE_CXX_COMPILER_LAUNCHER: ccache
+          # Gradle regenerates codegen headers right before compiling; keep direct mode on.
+          CCACHE_SLOPPINESS: include_file_mtime,include_file_ctime
+          # The NDK compiler's file mtime differs between runs, which made every call
+          # miss; hash its version output instead.
+          CCACHE_COMPILERCHECK: "%compiler% --version"
+        run: |
+          if [ -z "$OKENA_UPLOAD_STORE_FILE" ]; then
+            unset OKENA_UPLOAD_STORE_FILE OKENA_UPLOAD_STORE_PASSWORD OKENA_UPLOAD_KEY_ALIAS OKENA_UPLOAD_KEY_PASSWORD
+          fi
+          cd android
+          ./gradlew --no-daemon --max-workers=4 :app:bundleRelease :app:assembleRelease :app:lintRelease
+      - name: Validate bundle and native alignment
+        run: |
+          curl --fail --location --retry 3 \
+            https://github.com/google/bundletool/releases/download/1.18.3/bundletool-all-1.18.3.jar \
+            --output "$RUNNER_TEMP/bundletool.jar"
+          printf 'a099cfa1543f55593bc2ed16a70a7c67fe54b1747bb7301f37fdfd6d91028e29  %s\n' "$RUNNER_TEMP/bundletool.jar" | sha256sum --check
+          java -jar "$RUNNER_TEMP/bundletool.jar" validate --bundle=android/app/build/outputs/bundle/release/app-release.aab
+          java -jar "$RUNNER_TEMP/bundletool.jar" dump config --bundle=android/app/build/outputs/bundle/release/app-release.aab | grep -q PAGE_ALIGNMENT_16K
+          python3 scripts/check-native-alignment.py android/app/build/outputs/bundle/release/app-release.aab
+          for apk in android/app/build/outputs/apk/release/*.apk; do
+            "$ANDROID_HOME/build-tools/36.0.0/zipalign" -c -P 16 4 "$apk"
+          done
+      - name: Verify upload signature
+        if: ${{ env.OKENA_SIGNED == 'true' }}
+        run: |
+          jarsigner -verify android/app/build/outputs/bundle/release/app-release.aab | tee "$RUNNER_TEMP/signature.txt"
+          grep -q 'jar verified' "$RUNNER_TEMP/signature.txt"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: okena-android-${{ env.OKENA_SIGNED == 'true' && 'signed' || 'unsigned-validation' }}-${{ env.OKENA_APPLICATION_ID }}-${{ env.OKENA_VERSION_CODE }}
+          path: |
+            mobile/rn/android/app/build/outputs/bundle/release/*.aab
+            mobile/rn/android/app/build/outputs/apk/release/*.apk
+            mobile/rn/android/app/build/reports/lint-results-release.html
+          if-no-files-found: error
+          retention-days: 14
+      - name: Remove upload key
+        if: ${{ always() }}
+        run: rm -f "$RUNNER_TEMP/okena-upload.p12"

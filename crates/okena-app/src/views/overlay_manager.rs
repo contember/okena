@@ -9,6 +9,7 @@ use crate::remote_client::manager::RemoteConnectionManager;
 use crate::terminal::shell_config::ShellType;
 use crate::views::overlays::about::{AboutModal, AboutModalEvent};
 use crate::views::overlays::add_project_dialog::{AddProjectDialog, AddProjectDialogEvent};
+use crate::views::overlays::ai_proxy_activity::{AiProxyActivity, AiProxyActivityEvent};
 use crate::views::overlays::change_path_dialog::{ChangePathDialog, ChangePathDialogEvent};
 use crate::views::overlays::close_worktree_dialog::{
     CloseWorktreeDialog, CloseWorktreeDialogEvent,
@@ -48,6 +49,7 @@ use crate::views::overlays::settings_panel::{SettingsPanel, SettingsPanelEvent};
 use crate::views::overlays::tab_context_menu::{TabContextMenu, TabContextMenuEvent};
 use crate::views::overlays::terminal_menu::{TerminalMenu, TerminalMenuEvent};
 use crate::views::overlays::theme_selector::{ThemeSelector, ThemeSelectorEvent};
+use crate::views::overlays::whats_new::{WhatsNewEvent, WhatsNewModal};
 use crate::views::overlays::worktree_dialog::{WorktreeDialog, WorktreeDialogEvent};
 use crate::views::overlays::{
     ProjectSwitcher, ProjectSwitcherEvent, ShellSelectorOverlay, ShellSelectorOverlayEvent,
@@ -92,6 +94,11 @@ impl CloseEvent for KeybindingsHelpEvent {
         matches!(self, Self::Close)
     }
 }
+impl CloseEvent for WhatsNewEvent {
+    fn is_close(&self) -> bool {
+        matches!(self, Self::Close)
+    }
+}
 impl CloseEvent for ThemeSelectorEvent {
     fn is_close(&self) -> bool {
         matches!(self, Self::Close)
@@ -123,6 +130,8 @@ impl CloseEvent for PairingDialogEvent {
 /// actions that need access to WindowView's state (terminals, PTY manager, etc.)
 #[derive(Clone)]
 pub enum OverlayManagerEvent {
+    /// The status picker asked for the columns editor (Settings > General).
+    EditStatusColumns,
     /// Session manager requested a session/workspace action (load/save/import/
     /// export). The host dispatches it to the local daemon, which owns session
     /// files + the authoritative workspace.
@@ -280,6 +289,13 @@ pub enum OverlayManagerEvent {
     /// Project switcher: Toggle project overview visibility
     ToggleProjectVisibility(String),
 
+    /// Context menu: show the project in `target` (a new window when `None`)
+    /// and hide it in this one.
+    MoveProjectToWindow {
+        project_id: String,
+        target: Option<WindowId>,
+    },
+
     /// Remote connect dialog: connection paired and ready
     RemoteConnected {
         config: RemoteConnectionConfig,
@@ -424,12 +440,18 @@ pub struct OverlayManager {
     workspace: Entity<Workspace>,
     pub(crate) focus_manager: Entity<crate::workspace::focus::FocusManager>,
     request_broker: Entity<RequestBroker>,
+    settings_remote_manager: Option<Entity<RemoteConnectionManager>>,
 
     /// The single active modal overlay (only one can be open at a time).
     active_modal: Option<AnyView>,
 
     /// TypeId of the active modal for toggle detection.
     modal_type_id: Option<std::any::TypeId>,
+
+    /// The entity whose events may close the active modal. A modal that was
+    /// replaced can still emit a close (its view outlives the slot until the
+    /// next frame), which must not close its successor.
+    modal_owner: Option<EntityId>,
 
     /// Detach closure for the active modal, if it supports detaching.
     detach_active_modal_fn: Option<DetachFn>,
@@ -448,6 +470,7 @@ pub struct OverlayManager {
     // Positioned popovers (like context menus, rendered at WindowView level)
     worktree_list: OverlaySlot<WorktreeListPopover>,
     color_picker: OverlaySlot<ColorPickerPopover>,
+    status_picker: OverlaySlot<okena_views_sidebar::StatusPickerPopover>,
 
     /// Cached project inspectors preserve file tabs across close/reopen.
     cached_project_inspectors: std::collections::HashMap<String, Entity<ProjectInspector>>,
@@ -466,8 +489,10 @@ impl OverlayManager {
             workspace,
             focus_manager,
             request_broker,
+            settings_remote_manager: None,
             active_modal: None,
             modal_type_id: None,
+            modal_owner: None,
             detach_active_modal_fn: None,
             active_project_inspector: None,
             cached_project_inspectors: std::collections::HashMap::new(),
@@ -479,6 +504,7 @@ impl OverlayManager {
             send_composer: OverlaySlot::new(),
             worktree_list: OverlaySlot::new(),
             color_picker: OverlaySlot::new(),
+            status_picker: OverlaySlot::new(),
         }
     }
 
@@ -506,6 +532,7 @@ impl OverlayManager {
         if self.active_modal.is_some() {
             self.active_modal = None;
             self.modal_type_id = None;
+            self.modal_owner = None;
             self.detach_active_modal_fn = None;
             self.active_project_inspector = None;
             // Clear any project-panel hover highlight published by the Switch
@@ -522,6 +549,14 @@ impl OverlayManager {
         }
     }
 
+    /// Close the active modal on an event from `emitter`, unless another
+    /// modal has replaced it since.
+    fn close_modal_from(&mut self, emitter: EntityId, cx: &mut Context<Self>) {
+        if self.modal_owner == Some(emitter) {
+            self.close_modal(cx);
+        }
+    }
+
     /// Check if the active modal is of a specific type.
     fn is_modal<T: 'static>(&self) -> bool {
         self.modal_type_id == Some(std::any::TypeId::of::<T>())
@@ -533,6 +568,7 @@ impl OverlayManager {
     fn open_modal<T: Render + 'static>(&mut self, entity: Entity<T>, cx: &mut Context<Self>) {
         self.hide_send_composer(cx);
         self.close_modal(cx);
+        self.modal_owner = Some(entity.entity_id());
         self.active_modal = Some(entity.into());
         self.modal_type_id = Some(std::any::TypeId::of::<T>());
         let workspace = self.workspace.clone();
@@ -578,6 +614,7 @@ impl OverlayManager {
         self.close_modal(cx);
         self.active_modal = Some(active_view);
         self.modal_type_id = Some(std::any::TypeId::of::<T>());
+        self.modal_owner = Some(entity.entity_id());
 
         let title = title.into();
         let entity_for_detach = entity.clone();
@@ -587,6 +624,7 @@ impl OverlayManager {
                 // Clear modal slot — entity stays alive via the new window.
                 this.active_modal = None;
                 this.modal_type_id = None;
+                this.modal_owner = None;
                 this.detach_active_modal_fn = None;
                 let workspace = this.workspace.clone();
                 this.focus_manager.update(cx, |fm, cx| {
@@ -675,7 +713,23 @@ impl OverlayManager {
     // ========================================================================
 
     pub fn toggle_about(&mut self, cx: &mut Context<Self>) {
-        toggle_overlay!(self, cx, AboutModal, AboutModalEvent, AboutModal::new);
+        if self.is_modal::<AboutModal>() {
+            self.close_modal(cx);
+            return;
+        }
+        let entity = cx.new(AboutModal::new);
+        cx.subscribe(
+            &entity,
+            |this, emitter, event: &AboutModalEvent, cx| match event {
+                AboutModalEvent::Close => this.close_modal_from(emitter.entity_id(), cx),
+                AboutModalEvent::ShowWhatsNew => {
+                    this.close_modal_from(emitter.entity_id(), cx);
+                    this.open_whats_new(cx);
+                }
+            },
+        )
+        .detach();
+        self.open_modal(entity, cx);
     }
 
     /// Open the settings panel on a named page.
@@ -692,12 +746,14 @@ impl OverlayManager {
         client: Option<okena_transport::remote_action::RemoteActionClient>,
         cx: &mut Context<Self>,
     ) {
+        let remote_manager = self.settings_remote_manager.clone();
         let entity = cx.new(|cx| {
             let mut panel = SettingsPanel::new_at(
                 workspace,
                 page.as_deref(),
                 section.as_deref(),
                 daemon_endpoint,
+                remote_manager,
                 cx,
             );
             if let Some(client) = client {
@@ -735,15 +791,24 @@ impl OverlayManager {
     }
 
     /// Toggle add project dialog overlay.
+    /// `target_connection_id` preselects a remote host in the dialog's target
+    /// selector (`None` = local).
     pub fn toggle_add_project_dialog(
         &mut self,
         remote_manager: Option<Entity<RemoteConnectionManager>>,
+        target_connection_id: Option<String>,
         cx: &mut Context<Self>,
     ) {
         let workspace = self.workspace.clone();
         let window_id = self.window_id;
         toggle_overlay!(self, cx, AddProjectDialog, AddProjectDialogEvent, |cx| {
-            AddProjectDialog::new(workspace, remote_manager, window_id, cx)
+            AddProjectDialog::new(
+                workspace,
+                remote_manager,
+                window_id,
+                target_connection_id,
+                cx,
+            )
         });
     }
 
@@ -755,18 +820,44 @@ impl OverlayManager {
             let entity = cx.new(KeybindingsHelp::new);
             cx.subscribe(
                 &entity,
-                |this, _, event: &KeybindingsHelpEvent, cx| match event {
+                |this, emitter, event: &KeybindingsHelpEvent, cx| match event {
                     KeybindingsHelpEvent::Close => {
-                        this.close_modal(cx);
+                        this.close_modal_from(emitter.entity_id(), cx);
                     }
                     KeybindingsHelpEvent::ReloadBindings => {
-                        crate::keybindings::reload_keybindings(cx);
+                        crate::keybindings::apply_current_keybindings(cx);
                     }
                 },
             )
             .detach();
             self.open_modal(entity, cx);
         }
+    }
+
+    /// Toggle the What's New overlay (release notes from GitHub via the daemon).
+    pub fn toggle_whats_new(&mut self, cx: &mut Context<Self>) {
+        if self.is_modal::<WhatsNewModal>() {
+            self.close_modal(cx);
+        } else {
+            self.open_whats_new(cx);
+        }
+    }
+
+    /// Open What's New, or keep it open: the toast and About entry points must
+    /// never close it. Opening records the running version as seen.
+    pub fn open_whats_new(&mut self, cx: &mut Context<Self>) {
+        if self.is_modal::<WhatsNewModal>() {
+            return;
+        }
+        if let Some(running) = cx
+            .try_global::<okena_ext_updater::GlobalUpdateInfo>()
+            .map(|global| global.0.app_version())
+        {
+            crate::settings::settings_entity(cx).update(cx, |state, cx| {
+                state.set_whats_new_seen_version(Some(running), cx);
+            });
+        }
+        open_overlay!(self, cx, WhatsNewEvent, WhatsNewModal::new);
     }
 
     /// Toggle theme selector overlay.
@@ -790,6 +881,10 @@ impl OverlayManager {
         });
     }
 
+    pub(super) fn set_settings_remote_manager(&mut self, manager: Entity<RemoteConnectionManager>) {
+        self.settings_remote_manager = Some(manager);
+    }
+
     /// Toggle settings panel overlay.
     pub fn toggle_settings_panel(
         &mut self,
@@ -800,10 +895,28 @@ impl OverlayManager {
             self.close_modal(cx);
         } else {
             let workspace = self.workspace.clone();
-            let entity = cx.new(|cx| SettingsPanel::new(workspace, daemon_endpoint, cx));
+            let remote_manager = self.settings_remote_manager.clone();
+            let entity =
+                cx.new(|cx| SettingsPanel::new(workspace, daemon_endpoint, remote_manager, cx));
             self.subscribe_settings_panel(&entity, cx);
             self.open_modal(entity, cx);
         }
+    }
+
+    pub fn show_update_settings(
+        &mut self,
+        daemon_endpoint: Option<DaemonEndpoint>,
+        cx: &mut Context<Self>,
+    ) {
+        let workspace = self.workspace.clone();
+        let remote_manager = self.settings_remote_manager.clone();
+        let entity = cx.new(|cx| {
+            let mut panel = SettingsPanel::new(workspace, daemon_endpoint, remote_manager, cx);
+            panel.show_updater(cx);
+            panel
+        });
+        self.subscribe_settings_panel(&entity, cx);
+        self.open_modal(entity, cx);
     }
 
     /// Subscribe to a settings panel: close on `Close`, forward per-project hook
@@ -811,8 +924,8 @@ impl OverlayManager {
     fn subscribe_settings_panel(&mut self, entity: &Entity<SettingsPanel>, cx: &mut Context<Self>) {
         cx.subscribe(
             entity,
-            |this, _, event: &SettingsPanelEvent, cx| match event {
-                SettingsPanelEvent::Close => this.close_modal(cx),
+            |this, emitter, event: &SettingsPanelEvent, cx| match event {
+                SettingsPanelEvent::Close => this.close_modal_from(emitter.entity_id(), cx),
                 SettingsPanelEvent::ProjectHooksChanged { project_id, hooks } => {
                     cx.emit(OverlayManagerEvent::ProjectHooksChanged {
                         project_id: project_id.clone(),
@@ -834,6 +947,17 @@ impl OverlayManager {
         toggle_overlay!(self, cx, LogConsole, LogConsoleEvent, LogConsole::new);
     }
 
+    pub fn toggle_ai_proxy_activity(
+        &mut self,
+        daemon_endpoint: Option<DaemonEndpoint>,
+        cx: &mut Context<Self>,
+    ) {
+        let workspace = self.workspace.clone();
+        toggle_overlay!(self, cx, AiProxyActivity, AiProxyActivityEvent, |cx| {
+            AiProxyActivity::new(workspace, daemon_endpoint, cx)
+        });
+    }
+
     /// Toggle pairing dialog overlay.
     pub fn toggle_pairing_dialog(
         &mut self,
@@ -844,9 +968,9 @@ impl OverlayManager {
             self.close_modal(cx);
         } else {
             let entity = cx.new(|cx| PairingDialog::new(endpoint, cx));
-            cx.subscribe(&entity, |this, _, event: &PairingDialogEvent, cx| {
+            cx.subscribe(&entity, |this, emitter, event: &PairingDialogEvent, cx| {
                 if event.is_close() {
-                    this.close_modal(cx);
+                    this.close_modal_from(emitter.entity_id(), cx);
                 }
             })
             .detach();
@@ -862,8 +986,16 @@ impl OverlayManager {
         cx: &mut Context<Self>,
     ) {
         let workspace = self.workspace.clone();
-        let entity =
-            cx.new(|cx| SettingsPanel::new_for_project(workspace, project_id, daemon_endpoint, cx));
+        let remote_manager = self.settings_remote_manager.clone();
+        let entity = cx.new(|cx| {
+            SettingsPanel::new_for_project(
+                workspace,
+                project_id,
+                daemon_endpoint,
+                remote_manager,
+                cx,
+            )
+        });
         self.subscribe_settings_panel(&entity, cx);
         self.open_modal(entity, cx);
     }
@@ -898,17 +1030,17 @@ impl OverlayManager {
             let entity = cx.new(|cx| ProjectSwitcher::new(window_id, workspace, cx));
             cx.subscribe(
                 &entity,
-                |this, _, event: &ProjectSwitcherEvent, cx| match event {
+                |this, emitter, event: &ProjectSwitcherEvent, cx| match event {
                     ProjectSwitcherEvent::Close => {
-                        this.close_modal(cx);
+                        this.close_modal_from(emitter.entity_id(), cx);
                     }
                     ProjectSwitcherEvent::FocusProject(project_id) => {
                         cx.emit(OverlayManagerEvent::FocusProject(project_id.clone()));
-                        this.close_modal(cx);
+                        this.close_modal_from(emitter.entity_id(), cx);
                     }
                     ProjectSwitcherEvent::JumpToProject(project_id) => {
                         cx.emit(OverlayManagerEvent::JumpToProject(project_id.clone()));
-                        this.close_modal(cx);
+                        this.close_modal_from(emitter.entity_id(), cx);
                     }
                     ProjectSwitcherEvent::ToggleVisibility(project_id) => {
                         cx.emit(OverlayManagerEvent::ToggleProjectVisibility(
@@ -937,19 +1069,22 @@ impl OverlayManager {
             self.close_modal(cx);
         } else {
             let manager = cx.new(|cx| SessionManager::new(client, cx));
-            cx.subscribe(&manager, |this, _, event: &SessionManagerEvent, cx| {
-                match event {
-                    SessionManagerEvent::Close => {
-                        this.close_modal(cx);
+            cx.subscribe(
+                &manager,
+                |this, emitter, event: &SessionManagerEvent, cx| {
+                    match event {
+                        SessionManagerEvent::Close => {
+                            this.close_modal_from(emitter.entity_id(), cx);
+                        }
+                        SessionManagerEvent::Action(action) => {
+                            cx.emit(OverlayManagerEvent::SessionAction((**action).clone()));
+                            // Load/import close the manager (state swaps); save/export
+                            // are quick fire-and-forget — close in all cases.
+                            this.close_modal_from(emitter.entity_id(), cx);
+                        }
                     }
-                    SessionManagerEvent::Action(action) => {
-                        cx.emit(OverlayManagerEvent::SessionAction((**action).clone()));
-                        // Load/import close the manager (state swaps); save/export
-                        // are quick fire-and-forget — close in all cases.
-                        this.close_modal(cx);
-                    }
-                }
-            })
+                },
+            )
             .detach();
             self.open_modal(manager, cx);
         }
@@ -967,13 +1102,13 @@ impl OverlayManager {
             let manager = cx.new(ProfileManager::new);
             cx.subscribe(
                 &manager,
-                |this, _, event: &ProfileManagerEvent, cx| match event {
+                |this, emitter, event: &ProfileManagerEvent, cx| match event {
                     ProfileManagerEvent::Close => {
-                        this.close_modal(cx);
+                        this.close_modal_from(emitter.entity_id(), cx);
                     }
                     ProfileManagerEvent::SwitchProfile(id) => {
                         cx.emit(OverlayManagerEvent::SwitchProfile(id.clone()));
-                        this.close_modal(cx);
+                        this.close_modal_from(emitter.entity_id(), cx);
                     }
                 },
             )
@@ -998,9 +1133,9 @@ impl OverlayManager {
         let entity = cx.new(|cx| ShellSelectorOverlay::new(current_shell, context, cx));
         cx.subscribe(
             &entity,
-            move |this, _, event: &ShellSelectorOverlayEvent, cx| match event {
+            move |this, emitter, event: &ShellSelectorOverlayEvent, cx| match event {
                 ShellSelectorOverlayEvent::Close => {
-                    this.close_modal(cx);
+                    this.close_modal_from(emitter.entity_id(), cx);
                 }
                 ShellSelectorOverlayEvent::ShellSelected {
                     shell_type,
@@ -1013,7 +1148,7 @@ impl OverlayManager {
                             terminal_id: terminal_id.clone(),
                         });
                     }
-                    this.close_modal(cx);
+                    this.close_modal_from(emitter.entity_id(), cx);
                 }
             },
         )
@@ -1036,9 +1171,9 @@ impl OverlayManager {
         let dialog = cx.new(|cx| WorktreeDialog::new(client, daemon_project_id, project_id, cx));
         cx.subscribe(
             &dialog,
-            |this, _, event: &WorktreeDialogEvent, cx| match event {
+            |this, emitter, event: &WorktreeDialogEvent, cx| match event {
                 WorktreeDialogEvent::Close => {
-                    this.close_modal(cx);
+                    this.close_modal_from(emitter.entity_id(), cx);
                 }
                 WorktreeDialogEvent::RequestCreate {
                     project_id,
@@ -1050,7 +1185,7 @@ impl OverlayManager {
                         branch: branch.clone(),
                         create_branch: *create_branch,
                     });
-                    this.close_modal(cx);
+                    this.close_modal_from(emitter.entity_id(), cx);
                 }
             },
         )
@@ -1087,9 +1222,9 @@ impl OverlayManager {
         });
         cx.subscribe(
             &entity,
-            |this, _, event: &CloseWorktreeDialogEvent, cx| match event {
+            |this, emitter, event: &CloseWorktreeDialogEvent, cx| match event {
                 CloseWorktreeDialogEvent::Closed => {
-                    this.close_modal(cx);
+                    this.close_modal_from(emitter.entity_id(), cx);
                 }
             },
         )
@@ -1111,7 +1246,7 @@ impl OverlayManager {
         let entity = cx.new(|cx| RenameDirectoryDialog::new(project_id, project_path, cx));
         cx.subscribe(
             &entity,
-            |this, _, event: &RenameDirectoryDialogEvent, cx| {
+            |this, emitter, event: &RenameDirectoryDialogEvent, cx| {
                 if let RenameDirectoryDialogEvent::Confirmed {
                     project_id,
                     new_name,
@@ -1123,7 +1258,7 @@ impl OverlayManager {
                     });
                 }
                 if event.is_close() {
-                    this.close_modal(cx);
+                    this.close_modal_from(emitter.entity_id(), cx);
                 }
             },
         )
@@ -1145,21 +1280,24 @@ impl OverlayManager {
     ) {
         let entity = cx
             .new(|cx| ChangePathDialog::new(project_id, project_path, shares_local_filesystem, cx));
-        cx.subscribe(&entity, |this, _, event: &ChangePathDialogEvent, cx| {
-            if let ChangePathDialogEvent::Confirmed {
-                project_id,
-                new_path,
-            } = event
-            {
-                cx.emit(OverlayManagerEvent::ChangeProjectPathConfirmed {
-                    project_id: project_id.clone(),
-                    new_path: new_path.clone(),
-                });
-            }
-            if event.is_close() {
-                this.close_modal(cx);
-            }
-        })
+        cx.subscribe(
+            &entity,
+            |this, emitter, event: &ChangePathDialogEvent, cx| {
+                if let ChangePathDialogEvent::Confirmed {
+                    project_id,
+                    new_path,
+                } = event
+                {
+                    cx.emit(OverlayManagerEvent::ChangeProjectPathConfirmed {
+                        project_id: project_id.clone(),
+                        new_path: new_path.clone(),
+                    });
+                }
+                if event.is_close() {
+                    this.close_modal_from(emitter.entity_id(), cx);
+                }
+            },
+        )
         .detach();
         self.open_modal(entity, cx);
     }
@@ -1193,6 +1331,25 @@ impl OverlayManager {
                     cx.emit(OverlayManagerEvent::CreateWorktree {
                         project_id: project_id.clone(),
                     });
+                }
+                ContextMenuEvent::ToggleStatusLanes { project_id } => {
+                    this.hide_context_menu(cx);
+                    let window_id = this.window_id;
+                    let project_id = project_id.clone();
+                    this.workspace.update(cx, |ws, cx| {
+                        ws.toggle_status_lanes(window_id, &project_id, cx)
+                    });
+                }
+                ContextMenuEvent::SetStatus { project_id, status } => {
+                    this.hide_context_menu(cx);
+                    this.emit_project_action(
+                        project_id,
+                        ActionRequest::SetProjectStatus {
+                            project_id: project_id.clone(),
+                            status: status.clone(),
+                        },
+                        cx,
+                    );
                 }
                 ContextMenuEvent::RenameProject {
                     project_id,
@@ -1321,6 +1478,13 @@ impl OverlayManager {
                     cx.emit(OverlayManagerEvent::ToggleProjectVisibility(
                         project_id.clone(),
                     ));
+                }
+                ContextMenuEvent::MoveToWindow { project_id, target } => {
+                    this.hide_context_menu(cx);
+                    cx.emit(OverlayManagerEvent::MoveProjectToWindow {
+                        project_id: project_id.clone(),
+                        target: *target,
+                    });
                 }
             }
         })
@@ -1509,10 +1673,18 @@ impl OverlayManager {
         self.close_modal(cx);
         self.close_all_context_menus(cx);
 
-        let show_name_when_inactive = self
-            .workspace
-            .read(cx)
-            .terminal_name_overlay_enabled(&project_id, &terminal_id);
+        let is_start_page = self.workspace.read(cx).project(&project_id)
+            .and_then(|project| project.layout.as_ref())
+            .and_then(|layout| layout.get_at_path(&layout_path))
+            .is_some_and(|node| matches!(node,
+                okena_workspace::state::LayoutNode::Terminal { start_page: Some(page), .. } if page.id == terminal_id
+            ));
+
+        let current_name = if is_start_page {
+            "Start Page".to_owned()
+        } else {
+            current_name
+        };
         let menu = cx.new(|cx| {
             TerminalMenu::new(
                 terminal_id,
@@ -1523,7 +1695,7 @@ impl OverlayManager {
                 current_shell,
                 can_export_buffer,
                 has_bell,
-                show_name_when_inactive,
+                is_start_page,
                 invocation,
                 cx,
             )
@@ -1601,21 +1773,6 @@ impl OverlayManager {
                     cx,
                 );
             }
-            TerminalMenuEvent::SetNameOverlay {
-                project_id,
-                terminal_id,
-                enabled,
-            } => {
-                self.emit_project_action(
-                    project_id,
-                    ActionRequest::SetTerminalNameOverlay {
-                        project_id: project_id.clone(),
-                        terminal_id: terminal_id.clone(),
-                        enabled: *enabled,
-                    },
-                    cx,
-                );
-            }
             TerminalMenuEvent::AddTab {
                 project_id,
                 layout_path,
@@ -1633,6 +1790,7 @@ impl OverlayManager {
                 self.emit_project_action(
                     project_id,
                     ActionRequest::SplitTerminal {
+                        start_page: false,
                         project_id: project_id.clone(),
                         path: layout_path.clone(),
                         direction: *direction,
@@ -1754,26 +1912,29 @@ impl OverlayManager {
     ) {
         let entity =
             cx.new(|cx| RenameTerminalDialog::new(project_id, terminal_id, current_name, cx));
-        cx.subscribe(&entity, |this, _, event: &RenameTerminalDialogEvent, cx| {
-            if let RenameTerminalDialogEvent::Confirmed {
-                project_id,
-                terminal_id,
-                new_name,
-            } = event
-            {
-                cx.emit(OverlayManagerEvent::ProjectAction {
-                    project_id: project_id.clone(),
-                    request: ActionRequest::RenameTerminal {
+        cx.subscribe(
+            &entity,
+            |this, emitter, event: &RenameTerminalDialogEvent, cx| {
+                if let RenameTerminalDialogEvent::Confirmed {
+                    project_id,
+                    terminal_id,
+                    new_name,
+                } = event
+                {
+                    cx.emit(OverlayManagerEvent::ProjectAction {
                         project_id: project_id.clone(),
-                        terminal_id: terminal_id.clone(),
-                        name: new_name.clone(),
-                    },
-                });
-            }
-            if event.is_close() {
-                this.close_modal(cx);
-            }
-        })
+                        request: ActionRequest::RenameTerminal {
+                            project_id: project_id.clone(),
+                            terminal_id: terminal_id.clone(),
+                            name: new_name.clone(),
+                        },
+                    });
+                }
+                if event.is_close() {
+                    this.close_modal_from(emitter.entity_id(), cx);
+                }
+            },
+        )
         .detach();
         self.open_modal(entity, cx);
     }
@@ -2057,6 +2218,55 @@ impl OverlayManager {
         cx.notify();
     }
 
+    // ========================================================================
+    // Status picker popover (positioned popup)
+    // ========================================================================
+
+    pub fn has_status_picker(&self) -> bool {
+        self.status_picker.is_open()
+    }
+
+    /// Show the status picker for a project under its column header pill.
+    pub fn show_status_picker(
+        &mut self,
+        project_id: String,
+        position: Point<Pixels>,
+        cx: &mut Context<Self>,
+    ) {
+        use okena_views_sidebar::{StatusPickerEvent, StatusPickerPopover};
+        self.close_all_context_menus(cx);
+        let workspace = self.workspace.clone();
+        let popover = cx.new(|cx| StatusPickerPopover::new(workspace, project_id, position, cx));
+        cx.subscribe(
+            &popover,
+            |this, _, event: &StatusPickerEvent, cx| match event {
+                StatusPickerEvent::Close => this.hide_status_picker(cx),
+                StatusPickerEvent::StatusChanged { project_id, status } => this
+                    .emit_project_action(
+                        project_id,
+                        ActionRequest::SetProjectStatus {
+                            project_id: project_id.clone(),
+                            status: status.clone(),
+                        },
+                        cx,
+                    ),
+                StatusPickerEvent::EditColumns => cx.emit(OverlayManagerEvent::EditStatusColumns),
+            },
+        )
+        .detach();
+        self.status_picker.set(popover);
+        cx.notify();
+    }
+
+    pub fn hide_status_picker(&mut self, cx: &mut Context<Self>) {
+        self.status_picker.close();
+        cx.notify();
+    }
+
+    pub fn render_status_picker(&self) -> Option<Entity<okena_views_sidebar::StatusPickerPopover>> {
+        self.status_picker.render()
+    }
+
     /// Hide color picker popover.
     pub fn hide_color_picker(&mut self, cx: &mut Context<Self>) {
         self.color_picker.close();
@@ -2091,13 +2301,13 @@ impl OverlayManager {
 
         cx.subscribe(
             &dialog,
-            move |this, _, event: &FileSearchDialogEvent, cx| match event {
+            move |this, emitter, event: &FileSearchDialogEvent, cx| match event {
                 FileSearchDialogEvent::Close => {
-                    this.close_modal(cx);
+                    this.close_modal_from(emitter.entity_id(), cx);
                 }
                 FileSearchDialogEvent::FileSelected(relative_path) => {
                     let relative_path = relative_path.clone();
-                    this.close_modal(cx);
+                    this.close_modal_from(emitter.entity_id(), cx);
                     this.show_file_viewer(context_for_viewer.clone(), relative_path, cx);
                 }
                 FileSearchDialogEvent::FiltersChanged { show_ignored } => {
@@ -2144,16 +2354,16 @@ impl OverlayManager {
 
         cx.subscribe(
             &dialog,
-            move |this, _, event: &ContentSearchDialogEvent, cx| match event {
+            move |this, emitter, event: &ContentSearchDialogEvent, cx| match event {
                 ContentSearchDialogEvent::Close => {
-                    this.close_modal(cx);
+                    this.close_modal_from(emitter.entity_id(), cx);
                 }
                 ContentSearchDialogEvent::FileSelected {
                     relative_path,
                     line: _,
                 } => {
                     let relative_path = relative_path.clone();
-                    this.close_modal(cx);
+                    this.close_modal_from(emitter.entity_id(), cx);
                     this.show_file_viewer(context_for_viewer.clone(), relative_path, cx);
                 }
             },
@@ -2282,8 +2492,10 @@ impl OverlayManager {
     fn subscribe_file_viewer(&mut self, viewer: &Entity<FileViewer>, cx: &mut Context<Self>) {
         cx.subscribe(
             viewer,
-            move |this, _, event: &FileViewerEvent, cx| match event {
-                FileViewerEvent::Close | FileViewerEvent::Back => this.close_modal(cx),
+            move |this, emitter, event: &FileViewerEvent, cx| match event {
+                FileViewerEvent::Close | FileViewerEvent::Back => {
+                    this.close_modal_from(emitter.entity_id(), cx)
+                }
                 FileViewerEvent::Detach => {
                     this.detach_active_modal(cx);
                 }
@@ -2304,6 +2516,11 @@ impl OverlayManager {
                         line: *line,
                         column: *column,
                     });
+                    // Close through the viewer's own `Close` event so a
+                    // detached window closes as well as the modal.
+                    if crate::settings::settings(cx).close_file_viewer_on_open_externally {
+                        emitter.update(cx, |_, cx| cx.emit(FileViewerEvent::Close));
+                    }
                 }
             },
         )
@@ -2361,7 +2578,7 @@ impl OverlayManager {
                 ProjectInspectorEvent::Close
                     if this.active_project_inspector.as_ref() == Some(&inspector) =>
                 {
-                    this.close_modal(cx)
+                    this.close_modal_from(inspector.entity_id(), cx)
                 }
                 ProjectInspectorEvent::Detach
                     if this.active_project_inspector.as_ref() == Some(&inspector) =>
@@ -2435,15 +2652,15 @@ impl OverlayManager {
             let entity = cx.new(|cx| RemoteConnectDialog::new(remote_manager, cx));
             cx.subscribe(
                 &entity,
-                |this, _, event: &RemoteConnectDialogEvent, cx| match event {
+                |this, emitter, event: &RemoteConnectDialogEvent, cx| match event {
                     RemoteConnectDialogEvent::Close => {
-                        this.close_modal(cx);
+                        this.close_modal_from(emitter.entity_id(), cx);
                     }
                     RemoteConnectDialogEvent::Connected { config } => {
                         cx.emit(OverlayManagerEvent::RemoteConnected {
                             config: config.clone(),
                         });
-                        this.close_modal(cx);
+                        this.close_modal_from(emitter.entity_id(), cx);
                     }
                 },
             )
@@ -2466,9 +2683,9 @@ impl OverlayManager {
         let entity = cx.new(|cx| RemotePairDialog::new(connection_id, connection_name, cx));
         cx.subscribe(
             &entity,
-            |this, _, event: &RemotePairDialogEvent, cx| match event {
+            |this, emitter, event: &RemotePairDialogEvent, cx| match event {
                 RemotePairDialogEvent::Close => {
-                    this.close_modal(cx);
+                    this.close_modal_from(emitter.entity_id(), cx);
                 }
                 RemotePairDialogEvent::Pair {
                     connection_id,
@@ -2478,7 +2695,7 @@ impl OverlayManager {
                         connection_id: connection_id.clone(),
                         code: code.clone(),
                     });
-                    this.close_modal(cx);
+                    this.close_modal_from(emitter.entity_id(), cx);
                 }
             },
         )
@@ -2647,5 +2864,161 @@ mod send_composer_tests {
             .broker
             .update(cx, |broker, _| broker.drain_send_to_terminal());
         assert_eq!(queued[0].0.format(None), "```\nerror: boom\n```");
+    }
+}
+
+#[cfg(test)]
+mod whats_new_tests {
+    use super::OverlayManager;
+    use crate::views::overlays::whats_new::WhatsNewModal;
+    use crate::workspace::focus::FocusManager;
+    use crate::workspace::request_broker::RequestBroker;
+    use crate::workspace::state::{WindowId, Workspace, WorkspaceData};
+    use gpui::AppContext as _;
+    use gpui::{Entity, TestAppContext};
+
+    fn overlay_manager(cx: &mut TestAppContext) -> Entity<OverlayManager> {
+        cx.update(|cx| {
+            let workspace = cx.new(|_| Workspace::new(WorkspaceData::empty()));
+            let focus = cx.new(|_| FocusManager::new());
+            let broker = cx.new(|_| RequestBroker::new());
+            cx.new(|_| OverlayManager::new(WindowId::Main, workspace, focus, broker))
+        })
+    }
+
+    #[gpui::test]
+    fn opening_an_open_whats_new_keeps_it_open(cx: &mut TestAppContext) {
+        let overlay = overlay_manager(cx);
+        overlay.update(cx, |om, cx| om.open_whats_new(cx));
+        overlay.update(cx, |om, cx| om.open_whats_new(cx));
+        assert!(overlay.read_with(cx, |om, _| om.is_modal::<WhatsNewModal>()));
+
+        overlay.update(cx, |om, cx| om.toggle_whats_new(cx));
+        assert!(!overlay.read_with(cx, |om, _| om.is_modal::<WhatsNewModal>()));
+    }
+}
+
+#[cfg(test)]
+mod stale_close_tests {
+    use super::OverlayManager;
+    use crate::keybindings::ShowAiProxyActivity;
+    use crate::views::chrome::repaint::test_support::init_appearance_globals;
+    use crate::views::overlays::ai_proxy_activity::AiProxyActivity;
+    use crate::workspace::focus::FocusManager;
+    use crate::workspace::request_broker::RequestBroker;
+    use crate::workspace::state::{WindowId, Workspace, WorkspaceData};
+    use gpui::{
+        AppContext as _, Context, Entity, EventEmitter, FocusHandle, InteractiveElement,
+        IntoElement, ParentElement, Render, Styled, TestAppContext, Window, div,
+    };
+    use okena_ui::overlay::CloseEvent as _;
+
+    /// Stands in for the command palette: a modal that dispatches an action
+    /// and then asks to be closed.
+    struct Palette;
+
+    enum PaletteEvent {
+        Close,
+    }
+
+    impl okena_ui::overlay::CloseEvent for PaletteEvent {
+        fn is_close(&self) -> bool {
+            matches!(self, Self::Close)
+        }
+    }
+
+    impl EventEmitter<PaletteEvent> for Palette {}
+
+    impl Render for Palette {
+        fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+            div().size_full()
+        }
+    }
+
+    /// Renders the modal slot and opens the AI proxy overlay on its action,
+    /// like the window view.
+    struct Root {
+        overlays: Entity<OverlayManager>,
+        focus: FocusHandle,
+    }
+
+    impl Render for Root {
+        fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            div()
+                .size_full()
+                .track_focus(&self.focus)
+                .on_action(cx.listener(|this, _: &ShowAiProxyActivity, _, cx| {
+                    this.overlays
+                        .update(cx, |om, cx| om.toggle_ai_proxy_activity(None, cx));
+                }))
+                .children(self.overlays.read(cx).render_modal())
+        }
+    }
+
+    #[gpui::test]
+    fn a_modal_opened_from_the_palette_survives_the_palettes_close(cx: &mut TestAppContext) {
+        init_appearance_globals(cx);
+        let overlays = cx.update(|cx| {
+            let workspace = cx.new(|_| Workspace::new(WorkspaceData::empty()));
+            let focus = cx.new(|_| FocusManager::new());
+            let broker = cx.new(|_| RequestBroker::new());
+            cx.new(|_| OverlayManager::new(WindowId::Main, workspace, focus, broker))
+        });
+        let window = {
+            let overlays = overlays.clone();
+            cx.add_window(move |window, cx| {
+                let focus = cx.focus_handle();
+                window.focus(&focus, cx);
+                Root { overlays, focus }
+            })
+        };
+
+        overlays.update(cx, |om, cx| {
+            super::open_overlay!(om, cx, PaletteEvent, |_| Palette);
+        });
+        cx.run_until_parked();
+        let palette = overlays
+            .read_with(cx, |om, _| om.render_modal())
+            .and_then(|view| view.downcast::<Palette>().ok())
+            .expect("palette is open");
+
+        // What `CommandPalette::execute_command` does.
+        window
+            .update(cx, move |_, window, cx| {
+                palette.update(cx, |_, cx| {
+                    window.dispatch_action(Box::new(ShowAiProxyActivity), cx);
+                    cx.emit(PaletteEvent::Close);
+                });
+            })
+            .expect("window is open");
+        cx.run_until_parked();
+
+        assert!(
+            overlays.read_with(cx, |om, _| om.is_modal::<AiProxyActivity>()),
+            "the palette's close must not close the modal its action opened"
+        );
+    }
+
+    #[gpui::test]
+    fn the_active_modals_own_close_still_closes_it(cx: &mut TestAppContext) {
+        init_appearance_globals(cx);
+        let overlays = cx.update(|cx| {
+            let workspace = cx.new(|_| Workspace::new(WorkspaceData::empty()));
+            let focus = cx.new(|_| FocusManager::new());
+            let broker = cx.new(|_| RequestBroker::new());
+            cx.new(|_| OverlayManager::new(WindowId::Main, workspace, focus, broker))
+        });
+        overlays.update(cx, |om, cx| {
+            super::open_overlay!(om, cx, PaletteEvent, |_| Palette);
+        });
+        let palette = overlays
+            .read_with(cx, |om, _| om.render_modal())
+            .and_then(|view| view.downcast::<Palette>().ok())
+            .expect("palette is open");
+
+        palette.update(cx, |_, cx| cx.emit(PaletteEvent::Close));
+        cx.run_until_parked();
+
+        assert!(overlays.read_with(cx, |om, _| om.render_modal().is_none()));
     }
 }

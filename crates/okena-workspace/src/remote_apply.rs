@@ -20,7 +20,7 @@ use okena_state::{
 };
 use okena_transport::client::RemoteConnectionConfig;
 
-use crate::remote_sync::RemoteSyncState;
+use crate::remote_sync::{RemoteSyncState, remote_connection_id};
 
 /// Owned snapshot of a single remote connection, built by the view from the
 /// `RemoteConnectionManager` so the pure core never touches a GPUI entity.
@@ -64,6 +64,8 @@ pub struct RemoteSyncOutcome {
     /// The space the local daemon says is showing, when its snapshot was in
     /// this batch. The daemon owns it; the client follows.
     pub local_active_space: Option<String>,
+    /// Sidebar preferences were removed for a deleted project or removed connection.
+    pub sidebar_tree_changed: bool,
 }
 
 /// The agent status each snapshot reports, keyed by the **client-side**
@@ -119,6 +121,9 @@ pub fn apply_remote_snapshot(
     let mut expected_remote_ids: HashSet<String> = HashSet::new();
     let mut synced_conn_ids: HashSet<String> = HashSet::new();
     let active_conn_ids: HashSet<String> = snapshots.iter().map(|s| s.config.id.clone()).collect();
+    // A project absent from this set is materializing in this pass — on a
+    // (re)connect, every project of the connection is.
+    let previously_synced: HashSet<String> = data.projects.iter().map(|p| p.id.clone()).collect();
 
     for snap in snapshots {
         let conn_id = &snap.config.id;
@@ -237,6 +242,7 @@ pub fn apply_remote_snapshot(
                         _ => layout,
                     };
                     existing.terminal_names = terminal_names;
+                    existing.status = api_project.status.clone();
                     existing.folder_color = project_color;
                     existing.worktree_info =
                         api_project
@@ -248,6 +254,7 @@ pub fn apply_remote_snapshot(
                                     conn_id, wt.parent_project_id
                                 ),
                                 color_override: wt.color_override,
+                                custom_name: wt.custom_name,
                                 // The paths stay the daemon's: a client has no
                                 // filesystem of its own to resolve them
                                 // against. The branch is meaningful anywhere.
@@ -316,6 +323,7 @@ pub fn apply_remote_snapshot(
                                     conn_id, wt.parent_project_id
                                 ),
                                 color_override: wt.color_override,
+                                custom_name: wt.custom_name,
                                 main_repo_path: String::new(),
                                 worktree_path: String::new(),
                                 branch_name: wt.branch_name.clone(),
@@ -325,6 +333,10 @@ pub fn apply_remote_snapshot(
                         .iter()
                         .map(|id| format!("remote:{}:{}", conn_id, id))
                         .collect();
+                    let synced_parent = worktree_info
+                        .as_ref()
+                        .map(|wt| wt.parent_project_id.as_str())
+                        .filter(|parent| previously_synced.contains(*parent));
                     apply_initial_remote_project_visibility(
                         data,
                         remote_sync,
@@ -332,6 +344,7 @@ pub fn apply_remote_snapshot(
                         &prefixed_id,
                         &api_project.name,
                         &api_project.path,
+                        synced_parent,
                     );
                     data.projects.push(ProjectData {
                         id: prefixed_id.clone(),
@@ -349,6 +362,7 @@ pub fn apply_remote_snapshot(
                         },
                         layout,
                         terminal_names,
+                        status: api_project.status.clone(),
                         hidden_terminals: HashMap::new(),
                         worktree_info,
                         worktree_ids,
@@ -450,10 +464,24 @@ pub fn apply_remote_snapshot(
         }
     }
 
+    // The restored sidebar can reference projects that were never materialized in
+    // this process. Only a successful snapshot for their connection proves absence.
+    let mut outcome = RemoteSyncOutcome {
+        local_active_space,
+        ..Default::default()
+    };
+    for window in std::iter::once(&mut data.main_window).chain(&mut data.extra_windows) {
+        outcome.sidebar_tree_changed |= window.sidebar_tree.retain_projects(|id| {
+            remote_connection_id(id).is_none_or(|connection_id| {
+                !synced_conn_ids.contains(connection_id) || expected_remote_ids.contains(id)
+            })
+        });
+    }
+
     for project_id in
         remote_sync.prune_project_state(&active_conn_ids, &synced_conn_ids, &expected_remote_ids)
     {
-        data.delete_project_scrub_all_windows(&project_id);
+        outcome.sidebar_tree_changed |= data.delete_project_scrub_all_windows(&project_id);
     }
 
     // Remove stale remote projects/folders from connections that no longer exist
@@ -480,7 +508,7 @@ pub fn apply_remote_snapshot(
         .map(|f| f.id.clone())
         .collect();
     for project_id in removed_project_ids {
-        data.delete_project_scrub_all_windows(&project_id);
+        outcome.sidebar_tree_changed |= data.delete_project_scrub_all_windows(&project_id);
         remote_sync.remove_project(&project_id);
     }
     for folder_id in removed_folder_ids {
@@ -508,11 +536,6 @@ pub fn apply_remote_snapshot(
     data.project_order
         .retain(|id| valid_ids.contains(id.as_str()));
 
-    let mut outcome = RemoteSyncOutcome {
-        local_active_space,
-        ..Default::default()
-    };
-
     // Land the window's focus after a close the daemon has now applied. Resolved
     // by terminal id rather than path: the removal reshapes the tree (tab groups
     // dissolve, splits collapse) so every surviving path may have moved.
@@ -523,11 +546,10 @@ pub fn apply_remote_snapshot(
             Some(project) => {
                 let layout = project.layout.as_ref();
                 let closed = layout.is_none_or(|layout| {
-                    let remaining = layout.collect_terminal_ids();
-                    !pending
+                    pending
                         .closing_terminal_ids
                         .iter()
-                        .any(|id| remaining.contains(id))
+                        .all(|id| layout.find_terminal_path(id).is_none())
                 });
                 if closed {
                     // An empty project keeps focus on the project itself (empty
@@ -564,7 +586,7 @@ pub fn apply_remote_snapshot(
             Some(layout) => layout,
             None => continue,
         };
-        let new_ids = layout.collect_terminal_ids();
+        let new_ids = layout.collect_pane_ids();
         // Find the first terminal ID that wasn't present when the
         // CreateTerminal action originated in this window.
         let old_set: HashSet<&str> = pending_focus
@@ -606,8 +628,18 @@ pub fn apply_remote_snapshot(
 
 /// Apply one-shot per-window visibility for a freshly materialized remote
 /// project. When a local window issued the create, the spawn intent ("visible
-/// in this window, hidden everywhere else") is applied. Otherwise the project is
-/// left visible in every window.
+/// in this window, hidden everywhere else") is applied. A worktree another
+/// client created (`okena worktree add`, web, mobile) under an already-synced
+/// `parent_project_id` gets the same rule for the first window showing that
+/// parent, else main — unless it asked for a window of this desktop
+/// (`okena worktree add --window`). Otherwise the project is left visible in
+/// every window.
+/// External show/hide requests that arrived before the project did
+/// (`okena project add --hidden`) are applied last.
+///
+/// `parent_project_id` must be `None` on a (re)connect sync: every project
+/// materializes then, and re-deriving visibility would clobber the hidden sets
+/// restored from window-layout.json.
 ///
 /// Per-window project visibility is CLIENT-owned: each window's
 /// `hidden_project_ids` is toggled locally (`toggle_project_overview_visibility`)
@@ -623,9 +655,23 @@ fn apply_initial_remote_project_visibility(
     prefixed_id: &str,
     name: &str,
     path: &str,
+    parent_project_id: Option<&str>,
 ) {
-    if let Some(spawning_window) = remote_sync.take_project_visibility(connection_id, name, path) {
+    let requested_placement = remote_sync
+        .take_requested_project_placement(prefixed_id)
+        .filter(|window| data.window(*window).is_some());
+    let spawning_window = remote_sync
+        .take_project_visibility(connection_id, name, path)
+        .or(requested_placement)
+        .or_else(|| {
+            parent_project_id
+                .map(|parent| data.first_window_showing(parent).unwrap_or(WindowId::Main))
+        });
+    if let Some(spawning_window) = spawning_window {
         data.add_project_hide_in_other_windows(prefixed_id, spawning_window);
+    }
+    for (window_id, show) in remote_sync.take_requested_project_visibility(prefixed_id) {
+        data.set_hidden(window_id, prefixed_id, !show);
     }
 }
 
@@ -658,6 +704,7 @@ mod tests {
         WorkspaceData {
             version: 1,
             agent_session_history: Default::default(),
+            dismissed_worktree_paths: Vec::new(),
             projects: Vec::new(),
             project_order: Vec::new(),
             folders: Vec::new(),
@@ -691,6 +738,7 @@ mod tests {
             show_in_overview: true,
             layout,
             terminal_names: HashMap::new(),
+            status: None,
             terminal_agent_status: HashMap::new(),
             git_status: None,
             folder_color: FolderColor::Default,
@@ -727,6 +775,7 @@ mod tests {
 
     fn terminal(id: &str) -> ApiLayoutNode {
         ApiLayoutNode::Terminal {
+            start_page: None,
             terminal_id: Some(id.to_string()),
             minimized: false,
             detached: false,
@@ -734,7 +783,6 @@ mod tests {
             cols: None,
             rows: None,
             agent: false,
-            show_name_when_inactive: false,
         }
     }
 
@@ -747,6 +795,8 @@ mod tests {
             spaces: Vec::new(),
             active_space: okena_core::spaces::default_space_id(),
             state_version: 1,
+            supports_start_page: false,
+            supports_command_tabs: false,
             projects,
             focused_project_id: None,
             fullscreen_terminal: None,
@@ -755,6 +805,11 @@ mod tests {
             windows: vec![],
             hooks: Vec::new(),
             extensions: Vec::new(),
+            claude_dialogs: Default::default(),
+            claude_sessions: Vec::new(),
+            claude_pr_links: Default::default(),
+            live_terminal_ids: Vec::new(),
+            terminal_attention: Default::default(),
         }
     }
 
@@ -816,6 +871,33 @@ mod tests {
         assert!(data.folders.iter().all(|f| f.space_id == "client-a"));
         // And it does not drag the local selector along with it.
         assert!(outcome.local_active_space.is_none());
+    }
+
+    #[test]
+    fn project_status_is_mirrored_and_cleared() {
+        let mut data = empty_data();
+        let mut rs = RemoteSyncState::new();
+        let mut project = api_project("a", Some(terminal("ta")));
+        project.status = Some("review".to_string());
+        let snap = RemoteSnapshot {
+            config: config("c1"),
+            state: Some(state_with(vec![project], vec!["a".into()], vec![])),
+        };
+
+        apply_remote_snapshot(&mut data, &mut rs, &[snap], WindowId::Main, DEFAULT_SPACE_ID);
+        assert_eq!(data.projects[0].status.as_deref(), Some("review"));
+
+        // A later snapshot that cleared the status clears the mirror too.
+        let snap = RemoteSnapshot {
+            config: config("c1"),
+            state: Some(state_with(
+                vec![api_project("a", Some(terminal("ta")))],
+                vec!["a".into()],
+                vec![],
+            )),
+        };
+        apply_remote_snapshot(&mut data, &mut rs, &[snap], WindowId::Main, DEFAULT_SPACE_ID);
+        assert!(data.projects[0].status.is_none());
     }
 
     #[test]
@@ -1380,6 +1462,62 @@ mod tests {
     }
 
     #[test]
+    fn saved_sidebar_tree_is_pruned_only_after_a_successful_snapshot() {
+        let mut data = empty_data();
+        data.extra_windows.push(okena_state::WindowState::default());
+        let mut rs = RemoteSyncState::new();
+        let gone = "remote:c1:gone";
+        let bookmark = "remote:c1:bookmark";
+        data.main_window
+            .sidebar_tree
+            .set_project_expanded(gone, true);
+        data.main_window
+            .sidebar_tree
+            .set_project_expanded(bookmark, true);
+        let extra_tree = &mut data.extra_windows[0].sidebar_tree;
+        extra_tree.collapsed_worktrees.insert(gone.into());
+        extra_tree.collapsed_terminals.insert(gone.into());
+
+        let mut snapshot = RemoteSnapshot {
+            config: config("c1"),
+            state: None,
+        };
+        let outcome = apply_remote_snapshot(
+            &mut data,
+            &mut rs,
+            std::slice::from_ref(&snapshot),
+            WindowId::Main,
+            DEFAULT_SPACE_ID,
+        );
+        assert!(!outcome.sidebar_tree_changed);
+        assert!(
+            data.main_window
+                .sidebar_tree
+                .expanded_projects
+                .contains(gone)
+        );
+        assert!(
+            data.extra_windows[0]
+                .sidebar_tree
+                .collapsed_worktrees
+                .contains(gone)
+        );
+
+        snapshot.state = Some(state_with(
+            vec![api_project("bookmark", None)],
+            vec!["bookmark".into()],
+            vec![],
+        ));
+        let outcome = apply_remote_snapshot(&mut data, &mut rs, &[snapshot], WindowId::Main, DEFAULT_SPACE_ID);
+        assert!(outcome.sidebar_tree_changed);
+        assert_eq!(
+            data.main_window.sidebar_tree.expanded_projects,
+            HashSet::from([bookmark.into()])
+        );
+        assert_eq!(data.extra_windows[0].sidebar_tree, Default::default());
+    }
+
+    #[test]
     fn permanent_disconnect_prunes_presentation_and_panel_state() {
         let mut data = empty_data();
         let mut rs = RemoteSyncState::new();
@@ -1401,8 +1539,15 @@ mod tests {
             .insert("remote:c1:a".to_string(), 180.0);
         data.hook_panel_heights
             .insert("remote:c1:a".to_string(), 220.0);
+        data.main_window
+            .sidebar_tree
+            .set_project_expanded("remote:c1:a", true);
+        data.main_window
+            .sidebar_tree
+            .collapsed_terminals
+            .insert("remote:c1:a".into());
 
-        apply_remote_snapshot(
+        let dropped = apply_remote_snapshot(
             &mut data,
             &mut rs,
             &[RemoteSnapshot {
@@ -1410,10 +1555,21 @@ mod tests {
                 state: None,
             }],
             WindowId::Main,
-        DEFAULT_SPACE_ID,
-    );
-        apply_remote_snapshot(&mut data, &mut rs, &[], WindowId::Main, DEFAULT_SPACE_ID);
+            DEFAULT_SPACE_ID,
+        );
+        // A dropped connection keeps the preference for its return.
+        assert!(!dropped.sidebar_tree_changed);
+        assert!(
+            data.main_window
+                .sidebar_tree
+                .expanded_projects
+                .contains("remote:c1:a")
+        );
 
+        let removed = apply_remote_snapshot(&mut data, &mut rs, &[], WindowId::Main, DEFAULT_SPACE_ID);
+
+        assert!(removed.sidebar_tree_changed);
+        assert_eq!(data.main_window.sidebar_tree, Default::default());
         assert!(rs.preserved_project_layouts().is_empty());
         assert!(!data.service_panel_heights.contains_key("remote:c1:a"));
         assert!(!data.hook_panel_heights.contains_key("remote:c1:a"));
@@ -1812,6 +1968,7 @@ mod tests {
             "remote:conn:p1",
             "Project",
             "/repo/project",
+            None,
         );
 
         assert!(
@@ -1858,6 +2015,7 @@ mod tests {
             "remote:conn:p1",
             "Project",
             "/repo/project",
+            None,
         );
 
         assert!(
@@ -1873,6 +2031,228 @@ mod tests {
                 .hidden_project_ids
                 .contains("remote:conn:p1")
         );
+    }
+
+    #[test]
+    fn visibility_request_waiting_for_its_project_applies_once_on_materialization() {
+        // `okena project add --hidden`: the hide push can reach the client
+        // before the snapshot carrying the new project.
+        let mut data = empty_data();
+        let extra = okena_state::WindowState::default();
+        let extra_id = extra.id;
+        data.extra_windows = vec![extra];
+        let mut rs = RemoteSyncState::new();
+        rs.queue_requested_project_visibility("remote:c1:a", WindowId::Main, true);
+        rs.queue_requested_project_visibility("remote:c1:a", WindowId::Main, false);
+        let snapshot = || RemoteSnapshot {
+            config: config("c1"),
+            state: Some(state_with(
+                vec![api_project("a", None)],
+                vec!["a".into()],
+                vec![],
+            )),
+        };
+
+        apply_remote_snapshot(&mut data, &mut rs, &[snapshot()], WindowId::Main, DEFAULT_SPACE_ID);
+
+        // The latest request for the window wins; other windows are untouched.
+        assert!(data.main_window.hidden_project_ids.contains("remote:c1:a"));
+        assert!(
+            !data
+                .window(WindowId::Extra(extra_id))
+                .unwrap()
+                .hidden_project_ids
+                .contains("remote:c1:a")
+        );
+
+        // Consumed: a later sync never replays it over the user's own toggle.
+        data.toggle_hidden(WindowId::Main, "remote:c1:a");
+        apply_remote_snapshot(&mut data, &mut rs, &[snapshot()], WindowId::Main, DEFAULT_SPACE_ID);
+        assert!(!data.main_window.hidden_project_ids.contains("remote:c1:a"));
+        assert!(
+            rs.take_requested_project_visibility("remote:c1:a")
+                .is_empty()
+        );
+    }
+
+    fn worktree_of(id: &str, parent: &str) -> ApiProject {
+        let mut project = api_project(id, None);
+        project.worktree_info = Some(okena_core::api::ApiWorktreeMetadata {
+            branch_name: String::new(),
+            parent_project_id: parent.to_string(),
+            color_override: None,
+            custom_name: false,
+        });
+        project
+    }
+
+    fn hidden_in(data: &WorkspaceData, window: WindowId, project_id: &str) -> bool {
+        data.window(window)
+            .unwrap()
+            .hidden_project_ids
+            .contains(project_id)
+    }
+
+    #[test]
+    fn mirrors_worktree_custom_name_on_insert_and_update() {
+        let mut data = empty_data();
+        let mut rs = RemoteSyncState::new();
+        let parent = api_project("main", None);
+        let snap = |custom_name: bool| {
+            let mut wt = worktree_of("wt", "main");
+            wt.worktree_info.as_mut().unwrap().custom_name = custom_name;
+            RemoteSnapshot {
+                config: config("c1"),
+                state: Some(state_with(
+                    vec![parent.clone(), wt],
+                    vec!["main".into()],
+                    vec![],
+                )),
+            }
+        };
+        let custom_name = |data: &WorkspaceData| {
+            data.projects
+                .iter()
+                .find(|p| p.id == "remote:c1:wt")
+                .and_then(|p| p.worktree_info.as_ref())
+                .map(|wt| wt.custom_name)
+        };
+
+        apply_remote_snapshot(&mut data, &mut rs, &[snap(true)], WindowId::Main, DEFAULT_SPACE_ID);
+        assert_eq!(custom_name(&data), Some(true));
+
+        apply_remote_snapshot(&mut data, &mut rs, &[snap(false)], WindowId::Main, DEFAULT_SPACE_ID);
+        assert_eq!(custom_name(&data), Some(false));
+    }
+
+    #[test]
+    fn externally_created_worktree_lands_in_first_window_showing_its_parent() {
+        // `okena worktree add` (or a web/mobile client) creates the worktree:
+        // no local window queued a spawn intent for it.
+        let mut data = empty_data();
+        let extra_a = okena_state::WindowState::default();
+        let extra_a_id = WindowId::Extra(extra_a.id);
+        let extra_b = okena_state::WindowState::default();
+        let extra_b_id = WindowId::Extra(extra_b.id);
+        data.extra_windows = vec![extra_a, extra_b];
+        let mut rs = RemoteSyncState::new();
+        let parent_only = RemoteSnapshot {
+            config: config("c1"),
+            state: Some(state_with(
+                vec![api_project("p", None)],
+                vec!["p".into()],
+                vec![],
+            )),
+        };
+        apply_remote_snapshot(&mut data, &mut rs, &[parent_only], WindowId::Main, DEFAULT_SPACE_ID);
+        data.toggle_hidden(WindowId::Main, "remote:c1:p");
+
+        let mut parent = api_project("p", None);
+        parent.worktree_ids = vec!["w".into()];
+        let with_worktree = RemoteSnapshot {
+            config: config("c1"),
+            state: Some(state_with(
+                vec![parent, worktree_of("w", "p")],
+                vec!["p".into()],
+                vec![],
+            )),
+        };
+        apply_remote_snapshot(&mut data, &mut rs, &[with_worktree], WindowId::Main, DEFAULT_SPACE_ID);
+
+        assert!(hidden_in(&data, WindowId::Main, "remote:c1:w"));
+        assert!(!hidden_in(&data, extra_a_id, "remote:c1:w"));
+        assert!(hidden_in(&data, extra_b_id, "remote:c1:w"));
+    }
+
+    #[test]
+    fn worktree_whose_parent_is_hidden_everywhere_lands_in_main() {
+        let mut data = empty_data();
+        let extra = okena_state::WindowState::default();
+        let extra_id = WindowId::Extra(extra.id);
+        data.extra_windows = vec![extra];
+        data.toggle_hidden(WindowId::Main, "remote:c1:p");
+        data.toggle_hidden(extra_id, "remote:c1:p");
+        let mut rs = RemoteSyncState::new();
+        let parent_only = RemoteSnapshot {
+            config: config("c1"),
+            state: Some(state_with(
+                vec![api_project("p", None)],
+                vec!["p".into()],
+                vec![],
+            )),
+        };
+        apply_remote_snapshot(&mut data, &mut rs, &[parent_only], WindowId::Main, DEFAULT_SPACE_ID);
+
+        let with_worktree = RemoteSnapshot {
+            config: config("c1"),
+            state: Some(state_with(
+                vec![api_project("p", None), worktree_of("w", "p")],
+                vec!["p".into()],
+                vec![],
+            )),
+        };
+        apply_remote_snapshot(&mut data, &mut rs, &[with_worktree], WindowId::Main, DEFAULT_SPACE_ID);
+
+        assert!(!hidden_in(&data, WindowId::Main, "remote:c1:w"));
+        assert!(hidden_in(&data, extra_id, "remote:c1:w"));
+    }
+
+    #[test]
+    fn requested_placement_overrides_the_parent_window() {
+        // `okena worktree add --window <extra>`: the push can outrun the sync.
+        let mut data = empty_data();
+        let extra = okena_state::WindowState::default();
+        let extra_id = WindowId::Extra(extra.id);
+        data.extra_windows = vec![extra];
+        let mut rs = RemoteSyncState::new();
+        let parent_only = RemoteSnapshot {
+            config: config("c1"),
+            state: Some(state_with(
+                vec![api_project("p", None)],
+                vec!["p".into()],
+                vec![],
+            )),
+        };
+        apply_remote_snapshot(&mut data, &mut rs, &[parent_only], WindowId::Main, DEFAULT_SPACE_ID);
+        rs.queue_requested_project_placement("remote:c1:w", extra_id);
+
+        let with_worktree = RemoteSnapshot {
+            config: config("c1"),
+            state: Some(state_with(
+                vec![api_project("p", None), worktree_of("w", "p")],
+                vec!["p".into()],
+                vec![],
+            )),
+        };
+        apply_remote_snapshot(&mut data, &mut rs, &[with_worktree], WindowId::Main, DEFAULT_SPACE_ID);
+
+        assert!(hidden_in(&data, WindowId::Main, "remote:c1:w"));
+        assert!(!hidden_in(&data, extra_id, "remote:c1:w"));
+        assert_eq!(rs.take_requested_project_placement("remote:c1:w"), None);
+    }
+
+    #[test]
+    fn connect_sync_keeps_restored_worktree_visibility() {
+        // On (re)connect the parent and its worktree materialize together; the
+        // hidden sets restored from window-layout.json must stay as they are.
+        let mut data = empty_data();
+        let extra = okena_state::WindowState::default();
+        let extra_id = WindowId::Extra(extra.id);
+        data.extra_windows = vec![extra];
+        let mut rs = RemoteSyncState::new();
+        let snapshot = RemoteSnapshot {
+            config: config("c1"),
+            state: Some(state_with(
+                vec![api_project("p", None), worktree_of("w", "p")],
+                vec!["p".into()],
+                vec![],
+            )),
+        };
+
+        apply_remote_snapshot(&mut data, &mut rs, &[snapshot], WindowId::Main, DEFAULT_SPACE_ID);
+
+        assert!(!hidden_in(&data, WindowId::Main, "remote:c1:w"));
+        assert!(!hidden_in(&data, extra_id, "remote:c1:w"));
     }
 
     // === snapshot_agent_statuses ===

@@ -2,21 +2,23 @@ use std::collections::HashMap;
 
 use super::types::ActionDescription;
 use super::{
-    AddTab, Cancel, CheckForUpdates, ClearFocus, CloseSearch, CloseTerminal, Copy, CreateWorktree,
-    DetachTerminal, EqualizeLayout, ExportTerminalBuffer, FocusActiveProject, FocusDown, FocusLeft,
-    FocusNextTerminal, FocusPrevTerminal, FocusRight, FocusIslandSearch, FocusSidebar, FocusUp,
+    AddTab, Cancel, CheckForUpdates, ClearFocus, CloseSearch, CloseTerminal,
+    CollapseActiveProjects, Copy, CreateWorktree, DetachTerminal, EqualizeLayout,
+    ExpandActiveProjects, ExportTerminalBuffer, FocusActiveProject, FocusDown, FocusIslandSearch,
+    FocusLeft, FocusNextTerminal, FocusPrevTerminal, FocusRight, FocusSidebar, FocusUp,
     FullscreenNextTerminal, FullscreenPrevTerminal, InstallUpdate, JumpToNextFailedCommand,
     JumpToNextPrompt, JumpToPreviousFailedCommand, JumpToPreviousPrompt, MinimizeTerminal,
     NewProject, NewWindow, NextSpace, OpenSettingsFile, Paste, PreviousSpace, Quit, ResetZoom,
-    RestartDaemon, ReviewChanges,
-    SaveDocument, ScrollDown, ScrollUp, Search, SearchNext, SearchPrev, SendEscape,
-    ShowBranchSwitcher, ShowCommandPalette, ShowContentSearch, ShowDiffViewer, ShowFileSearch,
-    ShowHarness, ShowHookLog, ShowKeybindings, ShowLogConsole, ShowProfileManager,
-    ShowProjectSwitcher, ShowSessionManager, ShowSettings, ShowThemeSelector, SplitHorizontal,
-    SplitVertical, StartAllServices, StopAllServices, ToggleFullscreen, TogglePaneSwitcher,
-    ToggleOverviewSearch, ToggleProjectLayout, ToggleProjectVisibility, ToggleSidebar, ToggleSidebarAutoHide,
-    SwitchToSpace1, SwitchToSpace2, SwitchToSpace3, SwitchToSpace4, SwitchToSpace5,
-    SwitchToSpace6, SwitchToSpace7, SwitchToSpace8, SwitchToSpace9, ToggleUnread, ZoomIn, ZoomOut,
+    RestartDaemon, ReviewChanges, SaveDocument, ScrollDown, ScrollUp, Search, SearchNext,
+    SearchPrev, SendEscape, ShowAiProxyActivity, ShowBranchSwitcher, ShowCommandPalette,
+    ShowContentSearch, ShowDiffViewer, ShowFileSearch, ShowHarness, ShowHookLog, ShowKeybindings,
+    ShowLogConsole, ShowPairingDialog, ShowProfileManager, ShowProjectSwitcher, ShowSessionManager,
+    ShowSettings, ShowThemeSelector, ShowWhatsNew, SplitHorizontal, SplitVertical,
+    StartAllServices, StopAllServices, SwitchToSpace1, SwitchToSpace2, SwitchToSpace3,
+    SwitchToSpace4, SwitchToSpace5, SwitchToSpace6, SwitchToSpace7, SwitchToSpace8, SwitchToSpace9,
+    ToggleFullscreen, ToggleOverviewSearch, TogglePaneSwitcher, ToggleProjectLayout,
+    ToggleProjectVisibility, ToggleSidebar, ToggleSidebarAutoHide, ToggleStatusLanes, ToggleUnread,
+    ZoomIn, ZoomOut,
 };
 
 /// Names for the nine numbered space actions, in position order.
@@ -65,6 +67,60 @@ const SPACE_SWITCH_FACTORIES: [ActionFactory; 9] = [
 pub fn get_action_descriptions() -> HashMap<&'static str, ActionDescription> {
     let mut map = HashMap::new();
 
+    map.insert(
+        "ExpandActiveProjects",
+        ActionDescription {
+            name: "Expand Active Projects (Terminals)",
+            description: "Expand sidebar details for pinned, running and attention projects",
+            category: "Global",
+            factory: || Box::new(ExpandActiveProjects),
+        },
+    );
+    map.insert(
+        "CollapseActiveProjects",
+        ActionDescription {
+            name: "Collapse Active Projects (Terminals)",
+            description: "Collapse sidebar details for pinned, running and attention projects",
+            category: "Global",
+            factory: || Box::new(CollapseActiveProjects),
+        },
+    );
+    map.insert(
+        "ShowPairingDialog",
+        ActionDescription {
+            name: "Pair a Device",
+            description: "Open the device pairing dialog",
+            category: "Global",
+            factory: || Box::new(ShowPairingDialog),
+        },
+    );
+    map.insert(
+        "ToggleDiffLineWrap",
+        ActionDescription {
+            name: "Toggle Line Wrap",
+            description: "Wrap long lines in Git Diff",
+            category: "Git",
+            factory: || Box::new(super::ToggleDiffLineWrap),
+        },
+    );
+    map.insert(
+        "ToggleDiffIgnoreWhitespace",
+        ActionDescription {
+            name: "Toggle Ignore Whitespace",
+            description: "Ignore whitespace changes in Git Diff",
+            category: "Git",
+            factory: || Box::new(super::ToggleDiffIgnoreWhitespace),
+        },
+    );
+    map.insert(
+        "ToggleDiffViewMode",
+        ActionDescription {
+            name: "Toggle Diff Layout",
+            description: "Switch between Unified and Split in Git Diff",
+            category: "Git",
+            factory: || Box::new(super::ToggleDiffViewMode),
+        },
+    );
     // Global actions
     map.insert(
         "Quit",
@@ -467,6 +523,15 @@ pub fn get_action_descriptions() -> HashMap<&'static str, ActionDescription> {
         },
     );
     map.insert(
+        "ShowWhatsNew",
+        ActionDescription {
+            name: "What's New",
+            description: "Show release notes for recent Okena versions",
+            category: "Global",
+            factory: || Box::new(ShowWhatsNew),
+        },
+    );
+    map.insert(
         "ShowSessionManager",
         ActionDescription {
             name: "Session Manager",
@@ -654,6 +719,16 @@ pub fn get_action_descriptions() -> HashMap<&'static str, ActionDescription> {
     );
 
     map.insert(
+        "ToggleStatusLanes",
+        ActionDescription {
+            name: "Toggle Status Lanes",
+            description: "Group this window's project columns by status: the focused project's family, or the whole overview when no project is focused (needs the status board enabled in settings)",
+            category: "Global",
+            factory: || Box::new(ToggleStatusLanes),
+        },
+    );
+
+    map.insert(
         "ShowHookLog",
         ActionDescription {
             name: "Hook Log",
@@ -670,6 +745,16 @@ pub fn get_action_descriptions() -> HashMap<&'static str, ActionDescription> {
             description: "Live log viewer with runtime filter",
             category: "Global",
             factory: || Box::new(ShowLogConsole),
+        },
+    );
+
+    map.insert(
+        "ShowAiProxyActivity",
+        ActionDescription {
+            name: "AI Proxy Activity",
+            description: "Requests per account, failovers and errors of the AI proxy",
+            category: "Global",
+            factory: || Box::new(ShowAiProxyActivity),
         },
     );
 
@@ -722,7 +807,7 @@ pub fn get_action_descriptions() -> HashMap<&'static str, ActionDescription> {
         "ToggleProjectLayout",
         ActionDescription {
             name: "Toggle Project Layout",
-            description: "Switch the project grid between columns and rows",
+            description: "Cycle the window's project layout: columns, rows, grid",
             category: "Layout",
             factory: || Box::new(ToggleProjectLayout),
         },

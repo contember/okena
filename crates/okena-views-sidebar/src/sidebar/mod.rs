@@ -8,15 +8,21 @@
 //! - Organizing projects into collapsible folders
 
 mod agents_section;
+mod bulk;
 mod cursor;
 mod harness_nav;
 mod list_header;
 mod project_agents;
 mod renames;
 mod render;
+pub(crate) mod section_header;
+pub(crate) mod sections;
+pub(crate) mod status_groups;
 mod space_selector;
 mod worktree;
 
+#[cfg(test)]
+mod cursor_order_test;
 #[cfg(test)]
 mod from_project_test;
 #[cfg(test)]
@@ -77,16 +83,45 @@ pub type DispatchActionFn = Box<dyn Fn(&str, ActionRequest, &mut App)>;
 pub type GetSettingsFn = Box<dyn Fn(&App) -> SidebarSettings>;
 
 /// Settings needed by the sidebar.
-#[derive(Default, Clone)]
+#[derive(Clone)]
 pub struct SidebarSettings {
     pub worktree_path_template: String,
     pub hooks: okena_workspace::settings::HooksConfig,
+    /// Mixed list or one section per host.
+    pub remote_layout: okena_workspace::settings::RemoteSidebarLayout,
+    /// How CPU / memory per host is drawn, if at all.
+    pub host_stats: okena_workspace::settings::HostStatsStyle,
+    /// What the ring before a worktree row shows.
+    pub worktree_marker: okena_workspace::settings::WorktreeMarker,
+    /// Thin guide in the parent's colour down an expanded family.
+    pub worktree_guide: bool,
+    /// Bell on a worktree row while one of its terminals needs attention.
+    pub worktree_attention: bool,
+    /// Render the cross-project AGENTS section.
+    pub show_agents: bool,
+}
+
+impl Default for SidebarSettings {
+    fn default() -> Self {
+        Self {
+            worktree_path_template: String::new(),
+            hooks: Default::default(),
+            remote_layout: Default::default(),
+            host_stats: Default::default(),
+            worktree_marker: Default::default(),
+            worktree_guide: false,
+            worktree_attention: false,
+            show_agents: true,
+        }
+    }
 }
 
 /// Snapshot of a remote connection for rendering.
 pub struct RemoteConnectionSnapshot {
     pub config: RemoteConnectionConfig,
     pub status: ConnectionStatus,
+    /// Latest `system_stats_changed` push from that daemon, if any.
+    pub system_stats: Option<okena_core::api::ApiSystemStats>,
 }
 
 /// Callback to get remote connection snapshots for rendering.
@@ -132,7 +167,7 @@ impl GroupKind {
 }
 
 /// Identifies each visible row in the sidebar for keyboard cursor navigation.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SidebarCursorItem {
     Folder {
         folder_id: String,
@@ -206,12 +241,7 @@ pub struct Sidebar {
     pub(crate) workspace: Entity<Workspace>,
     pub(crate) focus_manager: Entity<okena_workspace::focus::FocusManager>,
     pub request_broker: Entity<RequestBroker>,
-    pub(crate) expanded_projects: HashSet<String>,
-    /// Projects whose worktree children list is collapsed.
-    /// Uses negative-sense (collapsed) because worktrees should be visible by default.
-    /// This is the inverse of `expanded_projects` which uses positive-sense because
-    /// terminal details should be hidden by default.
-    pub(crate) collapsed_worktrees: HashSet<String>,
+    pub(crate) pending_bulk_cursor: Option<SidebarCursorItem>,
     pub terminals: TerminalsRegistry,
     /// Terminal rename state: (project_id, terminal_id)
     pub terminal_rename: Option<RenameState<(String, String)>>,
@@ -247,6 +277,8 @@ pub struct Sidebar {
     pub(crate) creating_worktree: HashSet<String>,
     /// Callback to get remote connections
     pub(crate) get_remote_connections: Option<GetRemoteConnectionsFn>,
+    /// Callback to read the app settings the sidebar depends on
+    pub(crate) get_settings: Option<GetSettingsFn>,
     /// Callback to send remote actions
     pub(crate) send_remote_action: Option<SendRemoteActionFn>,
     /// Callback to dispatch a folder-scoped / workspace-global action to a
@@ -351,6 +383,25 @@ impl Sidebar {
         cx.observe(&workspace, |_this, _ws, cx| cx.notify())
             .detach();
 
+        // Host CPU / memory arrives as a WS push that stores the value without
+        // notifying anyone (the status bar repaints on its own timer). While
+        // the sidebar shows those stats, poll at the same cadence so headers
+        // and connection rows stay fresh; otherwise this loop is a no-op.
+        cx.spawn(async move |this: WeakEntity<Sidebar>, cx| {
+            loop {
+                smol::Timer::after(std::time::Duration::from_secs(2)).await;
+                let result = this.update(cx, |this, cx| {
+                    if this.sidebar_settings(cx).host_stats.is_on() {
+                        cx.notify();
+                    }
+                });
+                if result.is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+
         // Hook terminals are displayed in the dedicated HookPanel, so we no
         // longer auto-expand the sidebar project when hooks appear.
 
@@ -361,8 +412,7 @@ impl Sidebar {
             workspace,
             focus_manager,
             request_broker,
-            expanded_projects: HashSet::new(),
-            collapsed_worktrees: HashSet::new(),
+            pending_bulk_cursor: None,
             terminals,
             terminal_rename: None,
             terminal_click_detector: ClickDetector::new(),
@@ -381,6 +431,7 @@ impl Sidebar {
             collapsed_groups: HashSet::new(),
             creating_worktree: HashSet::new(),
             get_remote_connections: None,
+            get_settings: None,
             send_remote_action: None,
             dispatch_for_connection: None,
             get_remote_folder: None,
@@ -423,6 +474,28 @@ impl Sidebar {
     /// Set the remote connections callback.
     pub fn set_remote_connections(&mut self, f: GetRemoteConnectionsFn) {
         self.get_remote_connections = Some(f);
+    }
+
+    /// Set the settings callback.
+    pub fn set_get_settings(&mut self, f: GetSettingsFn) {
+        self.get_settings = Some(f);
+    }
+
+    /// Current sidebar-relevant settings (defaults when no callback is wired,
+    /// e.g. in tests).
+    pub(crate) fn sidebar_settings(&self, cx: &App) -> SidebarSettings {
+        self.get_settings
+            .as_ref()
+            .map(|f| (f)(cx))
+            .unwrap_or_default()
+    }
+
+    /// Owned snapshots of every connection, loopback included.
+    pub(crate) fn remote_connection_snapshots(&self, cx: &App) -> Vec<RemoteConnectionSnapshot> {
+        self.get_remote_connections
+            .as_ref()
+            .map(|f| (f)(cx))
+            .unwrap_or_default()
     }
 
     /// Set the send remote action callback.
@@ -489,44 +562,88 @@ impl Sidebar {
         self.terminal_click_detector.check(terminal_id.to_string())
     }
 
-    /// Whether a project row should show its children (layout or worktrees).
-    /// Worktree parents use negative-sense (collapsed set), others use positive-sense (expanded set).
-    pub fn is_project_expanded(&self, project_id: &str, has_worktrees: bool) -> bool {
-        if has_worktrees {
-            !self.collapsed_worktrees.contains(project_id)
+    fn sidebar_tree<'a>(
+        &self,
+        cx: &'a App,
+    ) -> Option<&'a okena_workspace::state::SidebarTreeState> {
+        self.workspace
+            .read(cx)
+            .data()
+            .window(self.window_id)
+            .map(|window| &window.sidebar_tree)
+    }
+
+    pub(crate) fn is_project_expanded(&self, project_id: &str, cx: &App) -> bool {
+        self.sidebar_tree(cx)
+            .is_some_and(|tree| tree.expanded_projects.contains(project_id))
+    }
+
+    pub(crate) fn are_worktrees_expanded(&self, project_id: &str, cx: &App) -> bool {
+        self.sidebar_tree(cx)
+            .is_none_or(|tree| !tree.collapsed_worktrees.contains(project_id))
+    }
+
+    pub(crate) fn toggle_expanded(&mut self, project_id: &str, cx: &mut Context<Self>) {
+        let expanded = !self.is_project_expanded(project_id, cx);
+        self.workspace.update(cx, |ws, cx| {
+            ws.update_sidebar_tree(
+                self.window_id,
+                |tree| {
+                    tree.set_project_expanded(project_id, expanded);
+                },
+                cx,
+            );
+        });
+    }
+
+    pub(crate) fn toggle_worktrees_collapsed(&mut self, project_id: &str, cx: &mut Context<Self>) {
+        self.workspace.update(cx, |ws, cx| {
+            ws.update_sidebar_tree(
+                self.window_id,
+                |tree| {
+                    if !tree.collapsed_worktrees.remove(project_id) {
+                        tree.collapsed_worktrees.insert(project_id.to_owned());
+                    }
+                },
+                cx,
+            );
+        });
+    }
+
+    pub(crate) fn toggle_group(
+        &mut self,
+        project_id: &str,
+        group: GroupKind,
+        cx: &mut Context<Self>,
+    ) {
+        if group == GroupKind::Terminals {
+            self.workspace.update(cx, |ws, cx| {
+                ws.update_sidebar_tree(
+                    self.window_id,
+                    |tree| {
+                        if !tree.collapsed_terminals.remove(project_id) {
+                            tree.collapsed_terminals.insert(project_id.to_owned());
+                        }
+                    },
+                    cx,
+                );
+            });
         } else {
-            self.expanded_projects.contains(project_id)
+            let key = (project_id.to_owned(), group);
+            if !self.collapsed_groups.remove(&key) {
+                self.collapsed_groups.insert(key);
+            }
         }
     }
 
-    pub(crate) fn toggle_expanded(&mut self, project_id: &str) {
-        if self.expanded_projects.contains(project_id) {
-            self.expanded_projects.remove(project_id);
+    pub(crate) fn is_group_collapsed(&self, project_id: &str, group: &GroupKind, cx: &App) -> bool {
+        if *group == GroupKind::Terminals {
+            self.sidebar_tree(cx)
+                .is_some_and(|tree| tree.collapsed_terminals.contains(project_id))
         } else {
-            self.expanded_projects.insert(project_id.to_string());
+            self.collapsed_groups
+                .contains(&(project_id.to_owned(), group.clone()))
         }
-    }
-
-    pub fn toggle_worktrees_collapsed(&mut self, project_id: &str) {
-        if self.collapsed_worktrees.contains(project_id) {
-            self.collapsed_worktrees.remove(project_id);
-        } else {
-            self.collapsed_worktrees.insert(project_id.to_string());
-        }
-    }
-
-    pub(crate) fn toggle_group(&mut self, project_id: &str, group: GroupKind) {
-        let key = (project_id.to_string(), group);
-        if self.collapsed_groups.contains(&key) {
-            self.collapsed_groups.remove(&key);
-        } else {
-            self.collapsed_groups.insert(key);
-        }
-    }
-
-    pub(crate) fn is_group_collapsed(&self, project_id: &str, group: &GroupKind) -> bool {
-        self.collapsed_groups
-            .contains(&(project_id.to_string(), group.clone()))
     }
 
     pub(crate) fn request_context_menu(
@@ -574,6 +691,21 @@ impl Sidebar {
         cx.notify();
     }
 
+    /// Whether any of `terminal_ids` has an unseen bell or notification,
+    /// ignoring the terminal the user is looking at.
+    pub(crate) fn terminals_need_attention(
+        &self,
+        terminal_ids: &[String],
+        focused_terminal_id: Option<&str>,
+    ) -> bool {
+        let terminals = self.terminals.lock();
+        any_needs_attention(terminal_ids, focused_terminal_id, |id| {
+            terminals
+                .get(id)
+                .is_some_and(|t| t.has_bell() || t.has_notification())
+        })
+    }
+
     /// Count how many terminals from the given IDs are currently waiting for input
     pub fn count_waiting_terminals(&self, terminal_ids: &[String]) -> usize {
         let terminals = self.terminals.lock();
@@ -619,8 +751,11 @@ pub struct SidebarProjectInfo {
     pub show_in_overview: bool,
     pub folder_color: FolderColor,
     pub has_layout: bool,
+    /// Panes listed in the tree, including Start Pages and excluding hook overlays.
     pub terminal_ids: Vec<String>,
     pub terminal_names: HashMap<String, String>,
+    /// User-set board status of this project (a column id).
+    pub status: Option<String>,
     /// Terminal IDs that are behind a non-active tab (not currently visible)
     pub inactive_tab_terminals: HashSet<String>,
     /// Terminal IDs that belong to a tab group (Tabs node with 2+ children)
@@ -651,6 +786,30 @@ pub struct SidebarProjectInfo {
 }
 
 impl SidebarProjectInfo {
+    fn listed_pane_ids(project: &ProjectData) -> Vec<String> {
+        project
+            .layout
+            .as_ref()
+            .map(|layout| {
+                layout
+                    .collect_pane_ids()
+                    .into_iter()
+                    .filter(|id| !project.hook_terminals.contains_key(id))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// The label a project is listed under. A worktree follows its live git
+    /// branch (falling back to the stored name until the first git poll lands)
+    /// unless the user renamed it; every other project shows its stored name.
+    pub(crate) fn display_name(project: &ProjectData, branch: Option<&str>) -> String {
+        match (&project.worktree_info, branch) {
+            (Some(wt), Some(branch)) if !wt.custom_name => branch.to_string(),
+            _ => project.name.clone(),
+        }
+    }
+
     /// Build a sidebar projection of a project.
     ///
     /// `show_in_overview` on the projection is derived from
@@ -664,40 +823,31 @@ impl SidebarProjectInfo {
         window_id: WindowId,
     ) -> Self {
         let layout = project.layout.as_ref();
-        // For worktree projects, show the git branch instead of the stored name.
         // The branch comes from the daemon's git poll over the wire
         // (`remote_snapshot().git_status.branch`) — a local `get_git_status` would
         // return None in client mode since the daemon owns the working tree.
-        let name = if project.worktree_info.is_some() {
-            workspace
-                .remote_snapshot(&project.id)
-                .and_then(|s| s.git_status.as_ref())
-                .and_then(|g| g.branch.clone())
-                .unwrap_or_else(|| project.name.clone())
-        } else {
-            project.name.clone()
-        };
+        let branch = workspace
+            .remote_snapshot(&project.id)
+            .and_then(|s| s.git_status.as_ref())
+            .and_then(|g| g.branch.as_deref());
+        let name = Self::display_name(project, branch);
         Self {
             id: project.id.clone(),
             name,
             show_in_overview: !workspace.is_project_hidden(window_id, &project.id),
-            folder_color: project.folder_color,
+            // A worktree's own override, else its parent's colour — the same
+            // rule the terminal area and project column use.
+            folder_color: workspace.effective_folder_color(project),
             has_layout: layout.is_some(),
-            terminal_ids: layout
-                .map(|l| {
-                    l.collect_terminal_ids()
-                        .into_iter()
-                        .filter(|tid| !project.hook_terminals.contains_key(tid))
-                        .collect()
-                })
-                .unwrap_or_default(),
+            terminal_ids: Self::listed_pane_ids(project),
             inactive_tab_terminals: layout
-                .map(|l| l.collect_inactive_tab_terminal_ids())
+                .map(|l| l.collect_inactive_tab_pane_ids())
                 .unwrap_or_default(),
             tab_group_terminals: layout
-                .map(|l| l.collect_tab_group_terminal_ids())
+                .map(|l| l.collect_tab_group_pane_ids())
                 .unwrap_or_default(),
             terminal_names: project.terminal_names.clone(),
+            status: project.status.clone(),
             is_orphan: false,
             worktree_count: 0,
             parent_project_id: project
@@ -730,10 +880,15 @@ impl SidebarProjectInfo {
     }
 }
 
-/// An item in the sidebar's top-level ordering: either a project or a folder
+/// An item in the sidebar's top-level ordering: a project, a folder, or (in
+/// the Separate remote layout) a host section header. Headers are not cursor
+/// targets.
 pub(crate) enum SidebarItem {
+    SectionHeader {
+        section: sections::SidebarSectionInfo,
+    },
     Project {
-        project: SidebarProjectInfo,
+        project: Box<SidebarProjectInfo>,
         index: usize,
         worktree_children: Vec<SidebarProjectInfo>,
     },
@@ -743,4 +898,78 @@ pub(crate) enum SidebarItem {
         projects: Vec<SidebarProjectInfo>,
         worktree_children: HashMap<String, Vec<SidebarProjectInfo>>,
     },
+}
+
+/// True when a terminal other than the focused one is ringing. The focused
+/// terminal is skipped because its bell clears on the next pane render, so
+/// counting it would flash the marker for a single frame.
+fn any_needs_attention(
+    terminal_ids: &[String],
+    focused_terminal_id: Option<&str>,
+    is_ringing: impl Fn(&str) -> bool,
+) -> bool {
+    terminal_ids
+        .iter()
+        .any(|id| Some(id.as_str()) != focused_terminal_id && is_ringing(id))
+}
+
+#[cfg(test)]
+mod attention_tests {
+    use super::{SidebarProjectInfo, any_needs_attention};
+    use okena_workspace::state::{LayoutNode, ProjectData, WindowId, Workspace, WorkspaceData};
+
+    #[test]
+    fn sidebar_lists_start_pages_as_tab_peers() {
+        let mut terminal = LayoutNode::new_terminal();
+        if let LayoutNode::Terminal { terminal_id, .. } = &mut terminal {
+            *terminal_id = Some("t1".into());
+        }
+        let page = LayoutNode::new_start_page(okena_core::api::StartPage {
+            id: "page".into(),
+            cwd: ".".into(),
+        });
+        let layout = LayoutNode::Tabs {
+            children: vec![terminal, page],
+            active_tab: 0,
+        };
+        let project: ProjectData = serde_json::from_value(serde_json::json!({
+            "id": "p", "name": "Project", "path": ".", "layout": layout,
+        }))
+        .unwrap();
+        let workspace = Workspace::new(WorkspaceData::empty());
+
+        let info = SidebarProjectInfo::from_project(&project, &workspace, WindowId::Main);
+        assert_eq!(info.terminal_ids, ["t1", "page"]);
+        assert!(info.inactive_tab_terminals.contains("page"));
+        assert!(info.tab_group_terminals.contains("page"));
+        assert_eq!(project.layout.unwrap().collect_terminal_ids(), ["t1"]);
+    }
+
+    fn ids(list: &[&str]) -> Vec<String> {
+        list.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn a_ringing_terminal_marks_the_worktree() {
+        let terminals = ids(&["a", "b"]);
+        assert!(any_needs_attention(&terminals, None, |id| id == "b"));
+    }
+
+    #[test]
+    fn quiet_terminals_leave_the_worktree_unmarked() {
+        let terminals = ids(&["a", "b"]);
+        assert!(!any_needs_attention(&terminals, None, |_| false));
+    }
+
+    #[test]
+    fn the_focused_terminal_never_marks_the_worktree() {
+        let terminals = ids(&["a", "b"]);
+        assert!(!any_needs_attention(&terminals, Some("b"), |id| id == "b"));
+        assert!(any_needs_attention(&terminals, Some("a"), |id| id == "b"));
+    }
+
+    #[test]
+    fn a_worktree_without_terminals_is_unmarked() {
+        assert!(!any_needs_attention(&[], None, |_| true));
+    }
 }

@@ -139,6 +139,7 @@ fn project(session: bool, default_shell: Option<ShellType>, layout: LayoutNode) 
         path: "/work/tree".into(),
         layout: Some(layout),
         terminal_names: HashMap::new(),
+        status: None,
         hidden_terminals: HashMap::new(),
         worktree_info: None,
         worktree_ids: Vec::new(),
@@ -174,6 +175,7 @@ fn project(session: bool, default_shell: Option<ShellType>, layout: LayoutNode) 
 
 fn workspace(project: ProjectData) -> Workspace {
     Workspace::new(WorkspaceData {
+        dismissed_worktree_paths: Vec::new(),
         version: 1,
         projects: vec![project],
         project_order: vec!["session".into()],
@@ -195,7 +197,7 @@ fn pane(terminal_id: Option<&str>, agent: bool) -> LayoutNode {
         zoom_level: 1.0,
         agent,
         pending_agent_resume: None,
-        show_name_when_inactive: false,
+        start_page: None,
     }
 }
 
@@ -223,6 +225,7 @@ fn a_split_in_a_session_opens_the_global_shell_not_the_agent() {
         "session".into(),
         Vec::new(),
         SplitDirection::Horizontal,
+        false,
         None,
         &backend,
         &terminals,
@@ -255,6 +258,7 @@ fn a_new_tab_in_a_session_opens_the_global_shell_not_the_agent() {
         &mut focus,
         "session".into(),
         Vec::new(),
+        false,
         false,
         None,
         &backend,
@@ -291,6 +295,7 @@ fn an_ordinary_project_still_opens_its_own_shell() {
         "session".into(),
         Vec::new(),
         SplitDirection::Vertical,
+        false,
         None,
         &backend,
         &terminals,
@@ -312,6 +317,7 @@ fn a_stopped_agent_is_not_started_by_opening_another_pane() {
         &mut ws,
         &mut focus,
         "session".into(),
+        false,
         &backend,
         &terminals,
         &settings(),

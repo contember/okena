@@ -11,6 +11,8 @@ A git worktree is a linked checkout of a branch in a separate directory, sharing
 3. Inherits the parent project's folder color and settings
 4. Automatically cleans up when the worktree directory is removed
 
+Worktrees created outside Okena can show up on their own too, once you opt in; see [below](#worktrees-created-outside-okena).
+
 ## Creating Worktrees
 
 Right-click a project in the sidebar and select **Create Worktree**, or use the command palette. The worktree dialog has two modes:
@@ -27,18 +29,74 @@ Right-click a project in the sidebar and select **Create Worktree**, or use the 
 - Switch to the **From PR** tab to list open pull requests from GitHub (requires the `gh` CLI)
 - Select a PR to check out its branch as a worktree
 
+### New Branch Names
+
+A typed new branch name (in the dialog, or with `--new-branch` from the CLI) is
+created from the default branch only when the branch does not exist. An existing
+local branch is checked out as it is; a branch that exists only as
+`origin/<branch>` becomes a local branch tracking it. Okena does not fetch for
+this check, so it goes by the `origin/*` refs of the last fetch. A suggested
+branch name never matches an existing local or `origin/*` branch.
+
 ### Custom Path
 
 Check **Use custom path** to override where the worktree is created on disk. The field is pre-filled with the auto-generated path based on your path template.
 
-## Worktree Sync Watcher
+### From the CLI
 
-Okena runs a background watcher that polls every **30 seconds** to:
+`okena worktree add <project> <branch> [--new-branch]` returns as soon as the
+row exists (`pending: true`) and checks out in the background; a failed checkout
+removes the row again and shows a toast.
 
-- **Discover new worktrees** -- If you create a worktree from the command line (outside Okena), the watcher detects it via `git worktree list` and adds it to the sidebar automatically.
-- **Remove stale worktrees** -- If a worktree directory no longer exists on disk (deleted externally), the watcher removes the corresponding project from the sidebar.
+- `--wait` returns once the checkout exists and its terminals run, and prints
+  the project id, path and first terminal id. A failed checkout exits 1 with
+  Git's reason. The `create_worktree` action takes it as `wait: true` and then
+  replies with `pending: false`, `terminal_id` and `terminal_ids` (the layout's
+  terminals). An `on_worktree_create` hook may still be running in its own
+  terminal, which `terminal_ids` leaves out. With `--window`, the worktree moves
+  to that window only after the reply, and stays in the parent's window if the
+  caller disconnects first.
+- `--layout single` starts the worktree with one terminal; the default
+  (`parent`) clones the parent project's layout with fresh terminals.
+- `--name <label>` names the worktree's first terminal (`terminal_name`).
 
-The watcher only scans non-remote, non-worktree projects (i.e., your "parent" repositories). Discovery uses canonical path comparison to avoid duplicates.
+## Worktrees Created Outside Okena
+
+The daemon keeps the sidebar in step with what Git knows about. Two background
+scans do this:
+
+- **Discovery** (every **10 seconds**, opt-in) adds linked worktrees that were created
+  outside Okena (from a terminal, by a script, by Claude Code's `claude -w`)
+  under their parent project. It opens every parent repository with gix and
+  reads its worktree list, so a pass spawns no processes. A discovered
+  worktree gets no terminal: its row shows **Start Terminal** until you open
+  one, so turning discovery on in a repository with many worktrees doesn't
+  start a shell in each.
+- **Stale sweep** (every **30 seconds**) removes worktree projects whose
+  checkout directory no longer exists (`git worktree remove` from a terminal,
+  `rm -rf`, a cleanup script).
+
+Discovery skips:
+
+- worktrees matching `worktree.auto_track_ignore`. The default ignores
+  `.claude/worktrees/agent-*`, the short-lived worktrees Claude Code gives each
+  isolated subagent: a single session can create dozens, and Claude removes
+  them itself when the subagent leaves no changes. Session worktrees
+  (`.claude/worktrees/<name>`) are tracked.
+- worktrees you untracked. Removing a worktree row from the sidebar (or
+  unticking it in **Manage Worktrees**) while its checkout stays on disk is
+  remembered in `workspace.json` (`dismissed_worktree_paths`), so the next
+  scan doesn't add it back. Ticking it again forgets the dismissal, and so does
+  deleting the checkout.
+- worktrees in a detached HEAD state, and repositories reached only through a
+  project that is itself a linked worktree (it would file the main checkout
+  and its siblings under the wrong parent).
+
+In a monorepo with several projects in one repository, a discovered worktree
+goes under the first of them in sidebar order.
+
+Discovery is **off by default**. Turn it on with **Settings > Worktree >
+Discovery** (`auto_track`). The stale sweep always runs.
 
 ## Path Templates
 
@@ -75,6 +133,7 @@ Worktree projects appear nested under their parent project in the sidebar:
 - **Worktree children** are rendered indented below the parent, visually grouped together
 - Worktrees **inherit the folder color** of their parent project
 - Focusing any worktree child also keeps its sibling worktrees and the parent visible in the sidebar
+- Clicking a parent project zooms to the project and the worktrees whose eye is on in this window; worktrees hidden with the eye stay out of the zoom. If every member is hidden, the project alone is shown. **Settings → Worktree → Project Focus → Show hidden worktrees** (`worktree.show_hidden_when_focused`) brings the hidden ones back into the zoom
 - Worktrees inside folders appear alongside their parent within that folder
 
 Each worktree project is fully independent: it has its own terminal sessions, layout, and hooks configuration. You can expand/collapse, rename, and interact with worktree projects the same way as regular projects.
@@ -107,6 +166,12 @@ If any step fails, the operation stops and displays an error. Failed rebases are
 
 Worktree removal uses a fast path: it deletes the directory directly and runs `git worktree prune`, which is significantly faster than `git worktree remove` (which performs expensive status checks).
 
+Before deleting the checkout, Okena kills the worktree's terminals and waits up
+to 5 s for their processes to exit. If it cannot confirm that, the worktree is
+kept and the error says its processes "could not be verified as stopped": the
+close dialog shows it as a toast, and `okena worktree rm` exits 75. Retry after
+a few seconds.
+
 ## Monorepo Support
 
 Okena handles monorepos where the project directory is a subdirectory of the git repository root. When creating a worktree from a monorepo project:
@@ -135,7 +200,9 @@ Worktree settings live in `settings.json` in your platform's config dir (macOS: 
     "default_stash": false,
     "default_fetch": true,
     "default_push": false,
-    "default_delete_branch": false
+    "default_delete_branch": false,
+    "auto_track": false,
+    "auto_track_ignore": [".claude/worktrees/agent-*"]
   }
 }
 ```
@@ -148,5 +215,22 @@ Worktree settings live in `settings.json` in your platform's config dir (macOS: 
 | `default_fetch` | bool | `true` | Fetch remotes before rebase by default |
 | `default_push` | bool | `false` | Push after merge by default |
 | `default_delete_branch` | bool | `false` | Delete branch after merge by default |
+| `auto_track` | bool | `false` | Opt-in. Add worktrees created outside Okena to the sidebar |
+| `auto_track_ignore` | string[] | `[".claude/worktrees/agent-*"]` | Globs discovery leaves alone, over the checkout path relative to the repository root (or the absolute path for a checkout outside it). `*` stays within one path segment, `**` spans several. |
 
 You can also configure these defaults from **Settings > Worktree > Close Defaults** in the UI.
+
+## Expand and collapse active project details
+
+The sidebar Overview row provides expand and collapse buttons, also available
+in the command palette as **Expand Active Projects (Terminals)** and
+**Collapse Active Projects (Terminals)**. Active means pinned, needing attention,
+or running, using the same classification as Activity ordering; Recent projects
+are unchanged. The commands also work in Manual ordering.
+
+Both commands apply to the current window and folder filter, independently of
+project zoom, eye toggles, and scroll position. Expansion opens project details,
+the Terminals group, and any enclosing folder or worktree family. Collapse closes
+project details without closing their shared parents. Services and Hooks retain
+their internal expansion state. These commands do not start or stop anything and
+have no default keyboard shortcuts.

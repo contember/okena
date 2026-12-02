@@ -1,4 +1,5 @@
 mod extension_views;
+mod grid_layout;
 mod handlers;
 mod overview_bar;
 mod overview_filter;
@@ -7,6 +8,7 @@ mod pane_switcher;
 mod render;
 mod sidebar;
 mod terminal_actions;
+mod tile_grid;
 
 use crate::remote_client::manager::RemoteConnectionManager;
 use crate::services::manager::ServiceManager;
@@ -92,16 +94,26 @@ pub struct ContentPaneRepaintStats {
 
 /// Request activity repaints from concrete terminal-content panes. Calls are
 /// already limited by the app-wide presentation cadence, so every visible copy
-/// remains live without each stream driving an independent clock.
+/// remains live without each stream driving an independent clock. `admit`
+/// sees each pane's terminal and window; a pane it refuses is left as is and
+/// is not counted.
 pub fn request_registered_content_pane_repaints(
     registry: &mut HashMap<String, Vec<WeakEntity<super::layout::terminal_pane::TerminalContent>>>,
     terminal_ids: &[String],
     cx: &mut App,
+    mut admit: impl FnMut(&String, Option<WindowId>) -> bool,
 ) -> ContentPaneRepaintStats {
-    update_registered_panes_with_stats(registry, terminal_ids, cx, |weaks, cx| {
+    update_registered_panes_with_stats(registry, terminal_ids, cx, |terminal_id, weaks, cx| {
+        let mut repainted = 0;
         update_pane_weaks(weaks, cx, |pane, cx| {
-            pane.request_activity_repaint(cx);
-        })
+            if pane.needs_activity_repaint()
+                && admit(terminal_id, pane.window_id())
+                && pane.request_activity_repaint(cx)
+            {
+                repainted += 1;
+            }
+        });
+        repainted
     })
 }
 
@@ -109,24 +121,29 @@ fn update_registered_panes<T: 'static>(
     registry: &mut HashMap<String, Vec<WeakEntity<T>>>,
     terminal_ids: &[String],
     cx: &mut App,
-    update: impl FnMut(&mut Vec<WeakEntity<T>>, &mut App) -> bool,
+    mut update: impl FnMut(&mut Vec<WeakEntity<T>>, &mut App) -> bool,
 ) -> usize {
-    update_registered_panes_with_stats(registry, terminal_ids, cx, update).terminals
+    update_registered_panes_with_stats(registry, terminal_ids, cx, |_, weaks, cx| {
+        if update(weaks, cx) { weaks.len() } else { 0 }
+    })
+    .terminals
 }
 
 fn update_registered_panes_with_stats<T: 'static>(
     registry: &mut HashMap<String, Vec<WeakEntity<T>>>,
     terminal_ids: &[String],
     cx: &mut App,
-    mut update: impl FnMut(&mut Vec<WeakEntity<T>>, &mut App) -> bool,
+    // Returns the number of panes it updated.
+    mut update: impl FnMut(&String, &mut Vec<WeakEntity<T>>, &mut App) -> usize,
 ) -> ContentPaneRepaintStats {
     let mut stats = ContentPaneRepaintStats::default();
     let mut empty = Vec::new();
     for terminal_id in terminal_ids {
         if let Some(weaks) = registry.get_mut(terminal_id) {
-            if update(weaks, cx) {
+            let updated = update(terminal_id, weaks, cx);
+            if updated > 0 {
                 stats.terminals = stats.terminals.saturating_add(1);
-                stats.panes = stats.panes.saturating_add(weaks.len());
+                stats.panes = stats.panes.saturating_add(updated);
             }
             if weaks.is_empty() {
                 empty.push(terminal_id.clone());
@@ -161,6 +178,8 @@ pub enum WindowViewEvent {
     RebuildLocal,
     /// Restart the UI-owned daemon and app with the rebuilt release binary.
     RestartLocalBuild,
+    /// The OS window gained (`active`) or lost focus.
+    ActivationChanged { active: bool },
 }
 
 /// Key context of the window's root element.
@@ -195,6 +214,7 @@ pub struct WindowView {
     project_columns: HashMap<String, Entity<ProjectColumn>>,
     /// Title bar entity
     title_bar: Entity<TitleBar>,
+    last_native_title: String,
     /// Status bar entity
     status_bar: Entity<StatusBar>,
     /// Centralized overlay manager
@@ -224,6 +244,9 @@ pub struct WindowView {
     service_manager: Option<Entity<ServiceManager>>,
     /// Last focused project ID (for scroll-to-focused detection)
     last_scroll_project: Option<String>,
+    /// Project of the focused terminal when the daemon was last asked to
+    /// refresh its git status; switching projects asks again.
+    last_git_refresh_project: Option<String>,
     /// Whether a project was zoomed/focused in the last observation (for detecting unfocus)
     was_project_focused: bool,
     /// Project ID whose grid scroll position should be restored after the next
@@ -254,6 +277,10 @@ pub struct WindowView {
     /// The projects overview as a canvas, created the first time this window
     /// shows it and kept so its view survives switching layouts.
     project_canvas: Option<Entity<crate::views::project_canvas::ProjectCanvas>>,
+    /// Last-seen overview status-lanes flag. A flip regroups the overview
+    /// columns, so the observer re-reveals the focused column (or, while
+    /// zoomed, drops `saved_grid_offset`, which was taken on the old order).
+    last_overview_lanes: bool,
     /// Set by an explicit "jump to project" (project switcher Tab) so the next
     /// focus-change observation centers the target. Other project switches
     /// (cmd+alt+arrow, mouse click) leave it unset and only ensure visibility.
@@ -329,12 +356,17 @@ impl WindowView {
         // Create title bar entity (sync initial sidebar state)
         let sidebar_initially_open = sidebar_ctrl.is_open();
         let window_view = cx.entity().downgrade();
-        let title_bar = cx.new(move |cx| {
-            let mut tb = TitleBar::new("Okena", move |action, window, cx| {
-                let _ = window_view.update(cx, |view, cx| {
-                    view.handle_app_menu_action(action, window, cx);
-                });
-            });
+        let title_bar = cx.new(|cx| {
+            let mut tb = TitleBar::new(
+                "Okena",
+                move |action, window, cx| {
+                    let _ = window_view.update(cx, |view, cx| {
+                        view.handle_app_menu_action(action, window, cx);
+                    });
+                },
+                window,
+                cx,
+            );
             tb.set_sidebar_open(sidebar_initially_open, cx);
             tb
         });
@@ -475,6 +507,7 @@ impl WindowView {
             sidebar_ctrl,
             project_columns: HashMap::new(),
             title_bar,
+            last_native_title: String::new(),
             status_bar,
             overlay_manager,
             toast_overlay,
@@ -500,10 +533,12 @@ impl WindowView {
             pane_switch_active: false,
             pane_switcher_entity: None,
             last_scroll_project: None,
+            last_git_refresh_project: None,
             was_project_focused: false,
             pending_center_scroll: None,
             saved_grid_offset: None,
             project_canvas: None,
+            last_overview_lanes: false,
             center_next_navigation: false,
             last_project_paths: HashMap::new(),
             last_data_replacement_epoch,
@@ -524,10 +559,13 @@ impl WindowView {
         // path coalesce. Conversion mirrors the inverse path in
         // `src/app/extras.rs::open_extra_window` (gpui `Bounds<Pixels>` ->
         // `PersistedWindowBounds` via four `f32::from(...)` calls).
-        cx.observe_window_activation(window, |_this, _window, cx| {
+        cx.observe_window_activation(window, |_this, window, cx| {
             // Refresh key-window chrome while activity-driven presentation stays
             // live in every visible window.
             cx.notify();
+            cx.emit(WindowViewEvent::ActivationChanged {
+                active: window.is_window_active(),
+            });
         })
         .detach();
 
@@ -557,6 +595,15 @@ impl WindowView {
             // Consumed once per observation: an explicit jump (switcher Tab)
             // centers the target; other switches just ensure it's visible.
             let center_navigation = std::mem::take(&mut this.center_next_navigation);
+
+            // The daemon walks an idle project's worktree only every 30 s, so a
+            // switch to it asks for a fresh status at once.
+            if let Some(project_id) = &focused_terminal_project
+                && this.last_git_refresh_project.as_ref() != Some(project_id)
+            {
+                this.request_git_poll_for_visible_project(project_id, cx);
+                this.last_git_refresh_project = Some(project_id.clone());
+            }
 
             // Entering project zoom: capture the grid scroll position now (before
             // the zoomed single-project layout clamps it to 0) so it can be
@@ -604,6 +651,45 @@ impl WindowView {
             }
             this.refresh_for_project_path_changes(cx);
             this.prune_project_inspector_cache(cx);
+
+            let overview_lanes = this
+                .workspace
+                .read(cx)
+                .status_lanes_overview(this.window_id);
+            if overview_lanes != this.last_overview_lanes {
+                this.last_overview_lanes = overview_lanes;
+                let fm = this.focus_manager.read(cx);
+                if fm.focused_project_id().is_some() {
+                    // The offset saved on zoom-in belongs to the old order;
+                    // unzoom falls back to revealing the focused column.
+                    this.saved_grid_offset = None;
+                } else {
+                    let focused = fm.focused_terminal_state().map(|f| f.project_id.clone());
+                    this.scroll_to_focused_project(focused.as_deref(), false, cx);
+                }
+            }
+        })
+        .detach();
+
+        view.last_overview_lanes = view
+            .workspace
+            .read(cx)
+            .status_lanes_overview(view.window_id);
+
+        cx.observe_in(
+            &crate::settings::settings_entity(cx),
+            window,
+            |this, _, window, cx| {
+                this.sync_native_window_title(window, cx);
+            },
+        )
+        .detach();
+        cx.observe_in(&view.focus_manager, window, |this, _, window, cx| {
+            this.sync_native_window_title(window, cx);
+        })
+        .detach();
+        cx.observe_in(&view.workspace, window, |this, _, window, cx| {
+            this.sync_native_window_title(window, cx);
         })
         .detach();
 
@@ -624,14 +710,7 @@ impl WindowView {
         &self.terminals
     }
 
-    /// Identifies which window-scoped slot on the shared `Workspace` this
-    /// view addresses. Always `WindowId::Main` today (single-window runtime);
-    /// slice 05 spawns extras that mint distinct `WindowId::Extra(uuid)`s.
-    /// Field is read directly within the impl via `self.window_id`; this
-    /// public getter exists for external callers (e.g. the slice 05 spawn
-    /// flow on `Okena`) that need to address window-scoped state on
-    /// `Workspace` in the same window this view inhabits.
-    #[allow(dead_code)]
+    /// The window-scoped slot on the shared `Workspace` this view addresses.
     pub fn window_id(&self) -> WindowId {
         self.window_id
     }
@@ -653,12 +732,40 @@ impl WindowView {
         self.center_next_navigation = true;
     }
 
+    /// Whether a project column of this window holds `terminal_id`.
+    pub fn shows_terminal(&self, terminal_id: &str, cx: &App) -> bool {
+        self.project_columns
+            .values()
+            .any(|column| column.read(cx).shows_terminal(terminal_id, cx))
+    }
+
+    /// Invalidate cached title-bearing views after the app admits this frame.
+    pub fn refresh_terminal_titles(&mut self, ids: &[String], cx: &mut Context<Self>) {
+        for column in self.project_columns.values() {
+            column.update(cx, |column, cx| column.refresh_terminal_titles(ids, cx));
+        }
+    }
+
     /// Set the remote connection manager (called after creation by Okena).
     pub fn set_remote_manager(
         &mut self,
         manager: Entity<RemoteConnectionManager>,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // Terminal output can change OSC titles without a workspace snapshot.
+        cx.subscribe_in(&manager, window, |this, _, event, window, cx| {
+            if let okena_remote_client::manager::RemoteManagerEvent::TerminalTitlesChanged(ids) =
+                event
+                && settings(cx).show_active_terminal_title
+                && this
+                    .focused_terminal_id(cx)
+                    .is_some_and(|(_, id)| ids.contains(&id))
+            {
+                this.sync_native_window_title(window, cx);
+            }
+        })
+        .detach();
         // Observe remote manager and sync remote projects into workspace
         let workspace = self.workspace.clone();
         let focus_manager = self.focus_manager.clone();
@@ -688,15 +795,31 @@ impl WindowView {
                 sidebar.set_remote_connections(Box::new(move |cx| {
                     rm_for_connections
                         .read(cx)
-                        .connections()
-                        .iter()
-                        .map(|(config, status, _state)| {
+                        .connections_with_system_stats()
+                        .into_iter()
+                        .map(|(config, status, _state, system_stats)| {
                             okena_views_sidebar::RemoteConnectionSnapshot {
-                                config: (*config).clone(),
-                                status: (*status).clone(),
+                                config: config.clone(),
+                                status: status.clone(),
+                                system_stats: system_stats.cloned(),
                             }
                         })
                         .collect()
+                }));
+
+                // Settings the sidebar renders from (remote layout, host stats).
+                sidebar.set_get_settings(Box::new(|cx| {
+                    let s = settings(cx);
+                    okena_views_sidebar::SidebarSettings {
+                        worktree_path_template: String::new(),
+                        hooks: s.hooks.clone(),
+                        remote_layout: s.sidebar.remote_layout,
+                        host_stats: s.sidebar.host_stats,
+                        worktree_marker: s.sidebar.worktree_marker,
+                        worktree_guide: s.sidebar.worktree_guide,
+                        worktree_attention: s.sidebar.worktree_attention,
+                        show_agents: s.sidebar.show_agents,
+                    }
                 }));
 
                 // Send remote action callback
@@ -738,8 +861,38 @@ impl WindowView {
                 status_bar_for_observe.update(cx, |_, cx| cx.notify());
             })
             .detach();
+
+            // The sidebar is a `.cached()` view that reads its settings through
+            // the callback above, so it never hears about a settings change on
+            // its own. Repaint it when one of the values it renders from flips.
+            let sidebar_for_settings = self.sidebar.clone();
+            let sidebar_view_of = |s: &crate::workspace::persistence::AppSettings| {
+                (
+                    s.sidebar.show_agents,
+                    s.sidebar.remote_layout,
+                    s.sidebar.host_stats,
+                    s.sidebar.worktree_marker,
+                    s.sidebar.worktree_guide,
+                    s.sidebar.worktree_attention,
+                )
+            };
+            let mut last_sidebar_view = sidebar_view_of(&settings(cx));
+            cx.observe(
+                &crate::settings::settings_entity(cx),
+                move |_this, settings_state, cx| {
+                    let next = sidebar_view_of(&settings_state.read(cx).settings);
+                    if next != last_sidebar_view {
+                        last_sidebar_view = next;
+                        sidebar_for_settings.update(cx, |_, cx| cx.notify());
+                    }
+                },
+            )
+            .detach();
         }
 
+        self.overlay_manager.update(cx, |overlays, _| {
+            overlays.set_settings_remote_manager(manager.clone());
+        });
         self.remote_manager = Some(manager);
         self.restore_harness_view(cx);
 
@@ -1143,7 +1296,13 @@ mod tests {
                 &mut registry,
                 &["target".to_string()],
                 cx,
-                notify_pane_weaks,
+                |_, weaks, cx| {
+                    if notify_pane_weaks(weaks, cx) {
+                        weaks.len()
+                    } else {
+                        0
+                    }
+                },
             );
             assert_eq!(stats.terminals, 1);
             assert_eq!(stats.panes, 2);
@@ -1177,6 +1336,116 @@ mod tests {
         cx.update(|cx| {
             assert!(!notify_pane_weaks(&mut weaks, cx));
             assert!(weaks.is_empty(), "all dead entries pruned");
+        });
+    }
+}
+
+#[cfg(test)]
+mod title_only_content_tests {
+    use super::request_registered_content_pane_repaints;
+    use gpui::AppContext as _;
+    use okena_terminal::terminal::{Terminal, TerminalSize, TerminalTransport};
+    use okena_views_terminal::layout::terminal_pane::TerminalContent;
+    use okena_workspace::request_broker::RequestBroker;
+    use okena_workspace::state::{Workspace, WorkspaceData};
+    use std::collections::HashMap;
+    use std::sync::Arc;
+
+    struct NoTransport;
+    impl TerminalTransport for NoTransport {
+        fn send_input(&self, _: &str, _: &[u8]) {}
+        fn resize(&self, _: &str, _: u16, _: u16) {}
+        fn uses_mouse_backend(&self) -> bool {
+            false
+        }
+    }
+
+    fn terminal() -> Arc<Terminal> {
+        Arc::new(Terminal::new(
+            "test".into(),
+            TerminalSize::default(),
+            Arc::new(NoTransport),
+            "/tmp".into(),
+        ))
+    }
+
+    #[gpui::test]
+    fn title_only_activity_skips_content_but_preserves_deferred_and_replaced_panes(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.update(|cx| {
+            let workspace = cx.new(|_| Workspace::new(WorkspaceData::empty()));
+            let broker = cx.new(|_| RequestBroker::new());
+            let panes: Vec<_> = (0..2)
+                .map(|_| {
+                    cx.new(|cx| {
+                        TerminalContent::new(
+                            cx.focus_handle(),
+                            None,
+                            "project".into(),
+                            vec![],
+                            workspace.clone(),
+                            broker.clone(),
+                            cx,
+                        )
+                    })
+                })
+                .collect();
+            let terminal = terminal();
+            for pane in &panes {
+                pane.update(cx, |pane, cx| pane.set_terminal(Some(terminal.clone()), cx));
+            }
+            let mut registry = HashMap::from([(
+                "test".into(),
+                panes.iter().map(|pane| pane.downgrade()).collect(),
+            )]);
+            let ids = vec!["test".to_owned()];
+            let first =
+                request_registered_content_pane_repaints(&mut registry, &ids, cx, |_, _| true);
+            assert_eq!(first.panes, 2);
+            for _ in 0..1000 {
+                terminal.enqueue_output(b"\x1b]2;spinner\x07");
+                terminal.process_pending_output();
+                let stats =
+                    request_registered_content_pane_repaints(&mut registry, &ids, cx, |_, _| {
+                        panic!("unchanged content must not consume a pacing slot")
+                    });
+                assert_eq!(stats.panes, 0);
+            }
+            panes[0].update(cx, |pane, cx| pane.set_terminal(Some(terminal.clone()), cx));
+            assert!(!panes[0].read(cx).needs_activity_repaint());
+            // A title event must not erase content still waiting on the pacer.
+            terminal.process_output(b"new content");
+            let blocked =
+                request_registered_content_pane_repaints(&mut registry, &ids, cx, |_, _| false);
+            assert_eq!(blocked.panes, 0);
+            terminal.process_output(b"\x1b]2;done\x07");
+            let trailing =
+                request_registered_content_pane_repaints(&mut registry, &ids, cx, |_, _| true);
+            assert_eq!(trailing.panes, 2);
+            assert_eq!(
+                request_registered_content_pane_repaints(&mut registry, &ids, cx, |_, _| true)
+                    .panes,
+                0
+            );
+            // Same ID and same counter must not hide a replacement terminal.
+            let replacement = Arc::new(Terminal::new(
+                "test".into(),
+                TerminalSize::default(),
+                Arc::new(NoTransport),
+                "/tmp".into(),
+            ));
+            replacement.process_output(b"replacement");
+            assert_eq!(
+                replacement.content_repaint_generation(),
+                terminal.content_repaint_generation()
+            );
+            panes[0].update(cx, |pane, cx| pane.set_terminal(Some(replacement), cx));
+            assert_eq!(
+                request_registered_content_pane_repaints(&mut registry, &ids, cx, |_, _| true)
+                    .panes,
+                1
+            );
         });
     }
 }

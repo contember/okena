@@ -118,7 +118,9 @@ pub fn first_terminal_id(project: &ApiProject) -> Option<String> {
 /// Accepted forms:
 /// - a bare terminal UUID — searched across every project's layout;
 /// - `"<project>/<name>"` — resolve the project, then the terminal whose
-///   `terminal_names` value equals `<name>` (case-insensitive);
+///   `terminal_names` value equals `<name>` (case-insensitive). `<project>`
+///   may itself contain '/' (a branch-named worktree, an absolute path);
+///   every split point is tried and more than one match is an error;
 /// - `"<project>:<index>"` — the Nth terminal (0-based) in that project's
 ///   layout, in DFS order.
 pub fn resolve_terminal(state: &StateResponse, filter: &str) -> Result<(String, String), String> {
@@ -138,27 +140,11 @@ pub fn resolve_terminal(state: &StateResponse, filter: &str) -> Result<(String, 
         };
     }
 
-    // Form: <project>/<name>
-    if let Some((proj_part, name_part)) = filter.split_once('/') {
-        let project = resolve_project(state, proj_part)?;
-        for (tid, tname) in &project.terminal_names {
-            if tname.eq_ignore_ascii_case(name_part) {
-                return Ok((project.id.clone(), tid.clone()));
-            }
-        }
-        // Unnamed terminals aren't in `terminal_names`, but `term ls` shows
-        // their id in the name column — so accept a bare terminal id scoped to
-        // this project too (matches what the listing displays).
-        if let Some(layout) = &project.layout
-            && layout_contains_terminal(layout, name_part)
-        {
-            return Ok((project.id.clone(), name_part.to_string()));
-        }
-        return Err(format!(
-            "No terminal named '{name_part}' in project '{}'.\nTerminals: {}",
-            project.name,
-            terminal_names_list(project)
-        ));
+    // Form: <project>/<name>. Project names (worktrees named after their
+    // branch) and absolute paths contain '/' too, so try every split point,
+    // longest project prefix first.
+    if filter.contains('/') {
+        return resolve_project_slash_name(state, filter);
     }
 
     // Form: bare terminal id — search every project's layout.
@@ -170,7 +156,99 @@ pub fn resolve_terminal(state: &StateResponse, filter: &str) -> Result<(String, 
         }
     }
 
+    if is_live_terminal(state, filter) {
+        return Err(format!(
+            "Terminal {filter} exists, but no project layout lists it, so this command \
+             cannot address it. Commands that take only the terminal (read, send, run, key, \
+             claude show/subagents/log/prompt/answer/interrupt) still reach it."
+        ));
+    }
     Err(format!("Terminal not found: {filter}"))
+}
+
+/// Resolve a terminal address into a terminal id, for commands that address
+/// the terminal alone (no project or layout path).
+///
+/// Accepts every form [`resolve_terminal`] does, plus a bare id of a pane the
+/// daemon still runs although no project layout lists it (its project was
+/// removed, for example).
+pub fn resolve_terminal_id(state: &StateResponse, filter: &str) -> Result<String, String> {
+    match resolve_terminal(state, filter) {
+        Ok((_project_id, terminal_id)) => Ok(terminal_id),
+        Err(_) if is_live_terminal(state, filter) => Ok(filter.to_string()),
+        Err(e) => Err(e),
+    }
+}
+
+fn is_live_terminal(state: &StateResponse, terminal_id: &str) -> bool {
+    state.live_terminal_ids.iter().any(|id| id == terminal_id)
+}
+
+fn resolve_project_slash_name(
+    state: &StateResponse,
+    filter: &str,
+) -> Result<(String, String), String> {
+    let mut matches: Vec<(&ApiProject, String)> = Vec::new();
+    // The longest prefix that names a project, for the "no such terminal" error.
+    let mut longest_project: Option<(&ApiProject, &str)> = None;
+    for (split, _) in filter.rmatch_indices('/') {
+        let (proj_part, name_part) = (&filter[..split], &filter[split + 1..]);
+        if proj_part.is_empty() || name_part.is_empty() {
+            continue;
+        }
+        let Ok(project) = resolve_project(state, proj_part) else {
+            continue;
+        };
+        if longest_project.is_none() {
+            longest_project = Some((project, name_part));
+        }
+        if let Some(tid) = find_terminal_in_project(project, name_part)
+            && !matches.iter().any(|(p, t)| p.id == project.id && *t == tid)
+        {
+            matches.push((project, tid));
+        }
+    }
+
+    match matches.as_slice() {
+        [(project, tid)] => Ok((project.id.clone(), tid.clone())),
+        [] => match longest_project {
+            Some((project, name_part)) => Err(format!(
+                "No terminal named '{name_part}' in project '{}'.\nTerminals: {}",
+                project.name,
+                terminal_names_list(project)
+            )),
+            None => Err(format!(
+                "No project matches a prefix of '{filter}'.\nAvailable: {}",
+                available_project_names(state)
+            )),
+        },
+        many => Err(format!(
+            "Ambiguous terminal address '{filter}' — matches terminals in projects: {}",
+            many.iter()
+                .map(|(p, _)| p.name.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+        )),
+    }
+}
+
+/// Find a terminal in a project by its `terminal_names` value
+/// (case-insensitive), falling back to a terminal id in its layout.
+fn find_terminal_in_project(project: &ApiProject, name: &str) -> Option<String> {
+    for (tid, tname) in &project.terminal_names {
+        if tname.eq_ignore_ascii_case(name) {
+            return Some(tid.clone());
+        }
+    }
+    // Unnamed terminals aren't in `terminal_names`, but `term ls` shows
+    // their id in the name column — so accept a bare terminal id scoped to
+    // this project too (matches what the listing displays).
+    if let Some(layout) = &project.layout
+        && layout_contains_terminal(layout, name)
+    {
+        return Some(name.to_string());
+    }
+    None
 }
 
 fn terminal_names_list(project: &ApiProject) -> String {
@@ -185,6 +263,53 @@ fn terminal_names_list(project: &ApiProject) -> String {
     } else {
         names.join(", ")
     }
+}
+
+/// The project a terminal belongs to: in its layout, among its named
+/// terminals, or running one of its services. `None` when no project has it.
+pub fn project_of_terminal<'a>(
+    state: &'a StateResponse,
+    terminal_id: &str,
+) -> Option<&'a ApiProject> {
+    state.projects.iter().find(|project| {
+        project
+            .layout
+            .as_ref()
+            .is_some_and(|layout| layout_contains_terminal(layout, terminal_id))
+            || project.terminal_names.contains_key(terminal_id)
+            || project
+                .services
+                .iter()
+                .any(|service| service.terminal_id.as_deref() == Some(terminal_id))
+    })
+}
+
+/// The family `project` belongs to: its parent project (itself, unless it is
+/// a worktree of a project still in the state) first, then the parent's
+/// worktrees in state order.
+pub fn project_family<'a>(state: &'a StateResponse, project: &ApiProject) -> Vec<&'a ApiProject> {
+    let root = project
+        .worktree_info
+        .as_ref()
+        .map(|wt| wt.parent_project_id.as_str())
+        .filter(|parent| state.projects.iter().any(|p| p.id == *parent))
+        .unwrap_or(project.id.as_str());
+    let is_child = |p: &ApiProject| {
+        p.worktree_info
+            .as_ref()
+            .is_some_and(|wt| wt.parent_project_id == root)
+    };
+    state
+        .projects
+        .iter()
+        .filter(|p| p.id == root)
+        .chain(
+            state
+                .projects
+                .iter()
+                .filter(|p| p.id != root && is_child(p)),
+        )
+        .collect()
 }
 
 fn layout_contains_terminal(node: &ApiLayoutNode, target: &str) -> bool {
@@ -285,6 +410,7 @@ mod tests {
 
     fn term(id: &str) -> ApiLayoutNode {
         ApiLayoutNode::Terminal {
+            start_page: None,
             terminal_id: Some(id.into()),
             minimized: false,
             detached: false,
@@ -292,7 +418,6 @@ mod tests {
             cols: None,
             rows: None,
             agent: false,
-            show_name_when_inactive: false,
         }
     }
 
@@ -309,6 +434,7 @@ mod tests {
             show_in_overview: true,
             layout,
             terminal_names,
+            status: None,
             terminal_agent_status: std::collections::HashMap::new(),
             git_status: None,
             folder_color: FolderColor::Default,
@@ -377,6 +503,8 @@ mod tests {
             spaces: Vec::new(),
             active_space: okena_core::spaces::default_space_id(),
             state_version: 1,
+            supports_start_page: false,
+            supports_command_tabs: false,
             projects,
             focused_project_id: None,
             fullscreen_terminal: None,
@@ -385,6 +513,11 @@ mod tests {
             windows,
             hooks: Vec::new(),
             extensions: Vec::new(),
+            claude_dialogs: Default::default(),
+            claude_sessions: Vec::new(),
+            claude_pr_links: Default::default(),
+            live_terminal_ids: Vec::new(),
+            terminal_attention: Default::default(),
         }
     }
 
@@ -405,6 +538,68 @@ mod tests {
             bounds: None,
             sidebar_open: None,
         }
+    }
+
+    fn worktree_of(id: &str, name: &str, parent: &str) -> ApiProject {
+        let mut p = project(id, name, &format!("/tmp/{id}"), None);
+        p.terminal_names.clear();
+        p.worktree_info = Some(okena_core::api::ApiWorktreeMetadata {
+            branch_name: String::new(),
+            parent_project_id: parent.into(),
+            color_override: None,
+            custom_name: false,
+        });
+        p
+    }
+
+    #[test]
+    fn project_of_terminal_finds_layout_named_and_service_terminals() {
+        let mut a = project("a", "A", "/tmp/a", Some(term("t9")));
+        a.terminal_names.clear();
+        let mut b = project("b", "B", "/tmp/b", None);
+        b.terminal_names.clear();
+        b.terminal_names.insert("named".into(), "shell".into());
+        b.services.push(okena_core::api::ApiServiceInfo {
+            name: "web".into(),
+            status: "running".into(),
+            terminal_id: Some("svc".into()),
+            ports: vec![],
+            exit_code: None,
+            kind: "okena".into(),
+            is_extra: false,
+        });
+        let state = state_with(vec![a, b], vec![]);
+        let id_of = |t: &str| project_of_terminal(&state, t).map(|p| p.id.clone());
+        assert_eq!(id_of("t9").as_deref(), Some("a"));
+        assert_eq!(id_of("named").as_deref(), Some("b"));
+        assert_eq!(id_of("svc").as_deref(), Some("b"));
+        assert_eq!(id_of("nope"), None);
+    }
+
+    #[test]
+    fn project_family_is_the_parent_then_its_worktrees() {
+        let state = state_with(
+            vec![
+                worktree_of("w1", "feat-a", "p"),
+                project("other", "Other", "/tmp/other", None),
+                project("p", "Parent", "/tmp/p", None),
+                worktree_of("w2", "feat-b", "p"),
+                worktree_of("orphan", "lost", "gone"),
+            ],
+            vec![],
+        );
+        let ids = |filter: &str| {
+            let p = resolve_project(&state, filter).unwrap();
+            project_family(&state, p)
+                .iter()
+                .map(|p| p.id.as_str())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(ids("p"), ["p", "w1", "w2"]);
+        assert_eq!(ids("feat-b"), ["p", "w1", "w2"]);
+        assert_eq!(ids("other"), ["other"]);
+        // A worktree whose parent is gone stands for itself.
+        assert_eq!(ids("orphan"), ["orphan"]);
     }
 
     #[test]
@@ -436,6 +631,27 @@ mod tests {
     }
 
     #[test]
+    fn a_live_terminal_outside_every_layout_resolves_by_id_alone() {
+        let p = project("p1", "Proj", "/tmp/p1", Some(nested_layout()));
+        let mut state = state_with(vec![p], vec![]);
+        state.live_terminal_ids = vec!["orphan".into(), "t1".into()];
+
+        assert_eq!(resolve_terminal_id(&state, "orphan").unwrap(), "orphan");
+        // Layout terminals and the other address forms still resolve.
+        assert_eq!(resolve_terminal_id(&state, "t3").unwrap(), "t3");
+        assert_eq!(resolve_terminal_id(&state, "Proj/logs").unwrap(), "t2");
+        assert_eq!(
+            resolve_terminal_id(&state, "nope").unwrap_err(),
+            "Terminal not found: nope"
+        );
+
+        // Project-scoped commands (rename, close, split) need a project and
+        // say why they cannot use the orphan.
+        let err = resolve_terminal(&state, "orphan").unwrap_err();
+        assert!(err.contains("no project layout lists it"), "{err}");
+    }
+
+    #[test]
     fn resolve_terminal_by_project_slash_name() {
         let p = project("p1", "Proj", "/tmp/p1", Some(nested_layout()));
         let state = state_with(vec![p], vec![]);
@@ -461,6 +677,61 @@ mod tests {
         let (pid, tid) = resolve_terminal(&state, "Proj/t4").unwrap();
         assert_eq!(pid, "p1");
         assert_eq!(tid, "t4");
+    }
+
+    #[test]
+    fn resolve_terminal_project_name_with_slash() {
+        let main = project("p1", "feat", "/tmp/feat", Some(term("t9")));
+        let wt = project("p2", "feat/cli-claude", "/tmp/wt", Some(nested_layout()));
+        let state = state_with(vec![main, wt], vec![]);
+        assert_eq!(
+            resolve_terminal(&state, "feat/cli-claude/logs").unwrap(),
+            ("p2".to_string(), "t2".to_string())
+        );
+        // Unnamed terminal by id behind a slashed project name.
+        assert_eq!(
+            resolve_terminal(&state, "feat/cli-claude/t4").unwrap().1,
+            "t4"
+        );
+        // A shorter project prefix still works when it is the only match.
+        assert_eq!(
+            resolve_terminal(&state, "feat/t9").unwrap(),
+            ("p1".to_string(), "t9".to_string())
+        );
+
+        let err = resolve_terminal(&state, "feat/cli-claude/missing").unwrap_err();
+        assert!(err.contains("project 'feat/cli-claude'"), "{err}");
+        let err = resolve_terminal(&state, "nope/cli-claude/logs").unwrap_err();
+        assert!(err.contains("No project matches"), "{err}");
+    }
+
+    #[test]
+    fn resolve_terminal_absolute_project_path() {
+        let p = project(
+            "p1",
+            "Proj",
+            "/tmp/okena-no-such-dir/p1",
+            Some(nested_layout()),
+        );
+        let state = state_with(vec![p], vec![]);
+        assert_eq!(
+            resolve_terminal(&state, "/tmp/okena-no-such-dir/p1/editor").unwrap(),
+            ("p1".to_string(), "t3".to_string())
+        );
+    }
+
+    #[test]
+    fn resolve_terminal_ambiguous_split_is_an_error() {
+        // "a/b/shell" is both project "a/b" + "shell" and project "a" + a
+        // terminal literally named "b/shell".
+        let mut short = project("p1", "a", "/tmp/a", Some(term("t1")));
+        short
+            .terminal_names
+            .insert("t1".to_string(), "b/shell".to_string());
+        let long = project("p2", "a/b", "/tmp/ab", Some(nested_layout()));
+        let state = state_with(vec![short, long], vec![]);
+        let err = resolve_terminal(&state, "a/b/shell").unwrap_err();
+        assert!(err.contains("Ambiguous"), "{err}");
     }
 
     #[test]

@@ -117,7 +117,7 @@ impl Render for ProjectCanvas {
                 MouseButton::Left,
                 cx.listener(|this, _: &MouseUpEvent, _window, cx| this.end_drag(cx)),
             )
-            .on_scroll_wheel(cx.listener(|this, event: &ScrollWheelEvent, _window, cx| {
+            .on_scroll(cx.listener(|this, event: &ScrollEvent, _window, cx| {
                 this.scroll(event, cx);
             }))
             .child(edge_layer);

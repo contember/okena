@@ -1,4 +1,6 @@
-use crate::client::config::{LOCAL_DAEMON_CONNECTION_ID, LocalEndpoint, RemoteConnectionConfig};
+#[cfg(any(unix, test))]
+use crate::client::config::LocalEndpoint;
+use crate::client::config::{LOCAL_DAEMON_CONNECTION_ID, RemoteConnectionConfig};
 use crate::client::id::make_prefixed_id;
 use crate::client::state::{
     collect_all_terminal_ids, collect_state_terminal_ids, collect_terminal_sizes, diff_states,
@@ -6,13 +8,15 @@ use crate::client::state::{
 use crate::client::types::{
     ConnectionEvent, ConnectionStatus, SessionError, TOKEN_REFRESH_AGE_SECS, WsClientMessage,
 };
-use okena_core::api::{ActionRequest, ApiSystemStats, StateResponse};
+use okena_core::api::{ActionRequest, ApiSystemStats, ApiUsage, ApiWindow, StateResponse};
+use okena_core::ws::ClientPresentationRequest;
 
 use futures::{Sink, Stream};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
+use std::time::{Duration, Instant};
 use tokio_tungstenite::tungstenite;
 
 type TcpWsStream =
@@ -78,6 +82,8 @@ impl Sink<tungstenite::Message> for AnyWsStream {
 fn unix_http_client(path: &str) -> Result<reqwest::Client, String> {
     reqwest::Client::builder()
         .unix_socket(path)
+        // Same-host socket: compressing would only spend CPU on both ends.
+        .no_gzip()
         .build()
         .map_err(|error| format!("Cannot initialise Unix socket HTTP client: {error}"))
 }
@@ -173,6 +179,21 @@ impl SessionConfig {
     }
 }
 
+/// Parse the payload of a one-shot presentation push. The `WsOutbound`
+/// variants are internally tagged, so the payload fields sit next to `type`.
+fn parse_presentation_request<T: serde::de::DeserializeOwned>(
+    value: &serde_json::Value,
+    wrap: fn(T) -> ClientPresentationRequest,
+) -> Option<ClientPresentationRequest> {
+    match serde_json::from_value::<T>(value.clone()) {
+        Ok(payload) => Some(wrap(payload)),
+        Err(e) => {
+            log::warn!("Failed to parse presentation request: {}", e);
+            None
+        }
+    }
+}
+
 fn ws_message_channel() -> (
     async_channel::Sender<WsClientMessage>,
     async_channel::Receiver<WsClientMessage>,
@@ -204,18 +225,677 @@ fn ws_reconnect_max_attempts(config: &RemoteConnectionConfig) -> u32 {
     if config.id == LOCAL_DAEMON_CONNECTION_ID {
         3
     } else {
-        10
+        8
     }
 }
 
+/// Longest sleep between two reconnect attempts to a remote. Short enough that
+/// a server coming back is picked up within seconds, so a user staring at a
+/// "Reconnecting" banner never waits on a long backoff.
+const WS_RECONNECT_BACKOFF_CAP_SECS: u64 = 10;
+
 /// Sleep before reconnect `attempt` (1-based). Local daemon: flat 1s (see
-/// [`ws_reconnect_max_attempts`]); remotes: exponential 1,2,4,… capped at 30s.
+/// [`ws_reconnect_max_attempts`]); remotes: exponential 1,2,4,8 then capped at
+/// [`WS_RECONNECT_BACKOFF_CAP_SECS`] — about a minute of backoff in total
+/// before the connection settles in Error.
 fn ws_reconnect_backoff_secs(config: &RemoteConnectionConfig, attempt: u32) -> u64 {
     if config.id == LOCAL_DAEMON_CONNECTION_ID {
         1
     } else {
-        std::cmp::min(2u64.saturating_pow(attempt.saturating_sub(1)), 30)
+        std::cmp::min(
+            2u64.saturating_pow(attempt.saturating_sub(1)),
+            WS_RECONNECT_BACKOFF_CAP_SECS,
+        )
     }
+}
+
+/// Bound on dialing the WebSocket: TCP connect (all resolved addresses), TLS
+/// handshake and HTTP upgrade together. Without it a SYN that is silently
+/// dropped (Android Doze, a dead Wi-Fi after wake) hangs for the kernel's full
+/// SYN-retry schedule, about two minutes.
+const WS_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+/// How often an established session sends `{"type":"ping"}`. The server answers
+/// with `pong` (supported since 2026-02; older daemons answer `error`, which is
+/// inbound traffic too), so a live connection never goes quiet.
+const WS_PING_INTERVAL: Duration = Duration::from_secs(15);
+/// No inbound message for this long → probe the connection.
+const WS_IDLE_TIMEOUT: Duration = Duration::from_secs(45);
+/// How long a probe ping may stay unanswered before the session is declared
+/// dead and reconnected.
+const WS_PROBE_GRACE: Duration = Duration::from_secs(5);
+/// A foreground probe only pings when nothing arrived for this long; a session
+/// that just delivered output is evidently alive.
+const WS_PROBE_MIN_QUIET: Duration = Duration::from_secs(2);
+/// Happy Eyeballs (RFC 8305) delay before racing the next resolved address.
+const HAPPY_EYEBALLS_STAGGER: Duration = Duration::from_millis(250);
+
+/// Reconnect attempt counter for one [`RemoteClient::run_ws_loop`].
+#[derive(Debug)]
+struct ReconnectBudget {
+    attempt: u32,
+    max: u32,
+}
+
+impl ReconnectBudget {
+    fn new(max: u32) -> Self {
+        Self { attempt: 0, max }
+    }
+
+    /// Count a failed attempt. `None` once the budget is spent.
+    fn next_attempt(&mut self) -> Option<u32> {
+        self.attempt += 1;
+        (self.attempt <= self.max).then_some(self.attempt)
+    }
+
+    /// Start over: the app came to the foreground or the user asked to retry.
+    fn reset(&mut self) {
+        self.attempt = 0;
+    }
+}
+
+/// What the reader must do when its liveness deadline passes.
+#[derive(Debug, PartialEq, Eq)]
+enum LivenessAction {
+    /// Nothing heard for the idle timeout: send a ping and wait the grace.
+    SendProbe,
+    /// The probe went unanswered: the connection is dead.
+    Dead,
+}
+
+/// Dead-connection detection for an established session. Pure (time is passed
+/// in) so the deadline logic is unit-testable.
+#[derive(Debug)]
+struct Liveness {
+    idle: Duration,
+    grace: Duration,
+    last_inbound: Instant,
+    deadline: Instant,
+    probe_pending: bool,
+}
+
+impl Liveness {
+    fn new(now: Instant, idle: Duration, grace: Duration) -> Self {
+        Self {
+            idle,
+            grace,
+            last_inbound: now,
+            deadline: now + idle,
+            probe_pending: false,
+        }
+    }
+
+    fn deadline(&self) -> Instant {
+        self.deadline
+    }
+
+    /// Any inbound frame proves the connection alive.
+    fn on_inbound(&mut self, now: Instant) {
+        self.last_inbound = now;
+        self.deadline = now + self.idle;
+        self.probe_pending = false;
+    }
+
+    fn on_deadline(&mut self, now: Instant) -> LivenessAction {
+        if self.probe_pending {
+            LivenessAction::Dead
+        } else {
+            self.probe_pending = true;
+            self.deadline = now + self.grace;
+            LivenessAction::SendProbe
+        }
+    }
+
+    /// The app asked to verify the connection (e.g. back from background).
+    /// Returns whether a probe ping must be sent.
+    fn on_probe_request(&mut self, now: Instant, min_quiet: Duration) -> bool {
+        if now.duration_since(self.last_inbound) < min_quiet {
+            return false;
+        }
+        if !self.probe_pending {
+            self.probe_pending = true;
+        }
+        self.deadline = std::cmp::min(self.deadline, now + self.grace);
+        true
+    }
+}
+
+/// Out-of-band control of a client's background connection task, shared by
+/// every task the client spawns. Mobile drives it from app lifecycle events;
+/// desktop never touches it and keeps the default (not paused) behaviour.
+///
+/// `watch` channels carry generation counters, so a signal sent while the task
+/// is busy elsewhere is still seen at its next `changed()`.
+#[derive(Clone)]
+struct SessionControl {
+    /// Abort the in-flight reconnect attempt or backoff sleep and retry now,
+    /// with a fresh attempt budget.
+    kick: Arc<tokio::sync::watch::Sender<u64>>,
+    /// Verify an established session quickly (short deadline ping).
+    probe: Arc<tokio::sync::watch::Sender<u64>>,
+    /// While true, the reconnect loop dials nothing (the app is in the
+    /// background, where Android drops packets and attempts only burn budget).
+    paused: Arc<tokio::sync::watch::Sender<bool>>,
+    /// Which terminals' PTY output to stream (unprefixed ids). `None` streams
+    /// every terminal in the state (desktop); `Some` streams only the listed
+    /// ones that exist, so a client showing one terminal does not download the
+    /// output of all of them.
+    streams: Arc<tokio::sync::watch::Sender<Option<HashSet<String>>>>,
+    /// How eagerly the session refetches state after `state_changed`.
+    state_sync: Arc<tokio::sync::watch::Sender<StateSyncPolicy>>,
+    /// Bytes received, by kind. Lives as long as the client, across sessions.
+    traffic: Arc<TrafficCounters>,
+    /// Whether the server should push host metrics (`system_stats_changed`).
+    /// Only a `false` is ever sent; servers default to on.
+    system_stats: Arc<tokio::sync::watch::Sender<bool>>,
+}
+
+/// How a session follows `state_changed`, which makes it refetch the whole
+/// `/v1/state` snapshot (and, by default, the settings).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StateSyncPolicy {
+    /// Least time between two state fetches. Changes inside the window are
+    /// coalesced into one fetch at its end; the first change after a quiet
+    /// window fetches at once. Zero fetches on every change.
+    pub min_interval: Duration,
+    /// Only note that the state is stale and fetch once this turns false
+    /// (an app in the background, where nobody sees the state).
+    pub deferred: bool,
+    /// Fetch the settings on connect and with every state fetch. A client
+    /// that ignores `SettingsChanged` turns it off.
+    pub fetch_settings: bool,
+}
+
+impl Default for StateSyncPolicy {
+    fn default() -> Self {
+        Self {
+            min_interval: Duration::ZERO,
+            deferred: false,
+            fetch_settings: true,
+        }
+    }
+}
+
+/// Payload bytes a client has received since it was created. Excludes TLS,
+/// HTTP and WebSocket framing overhead.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TrafficStats {
+    /// Live PTY output.
+    pub pty_bytes: u64,
+    /// Screen snapshots sent on (re)subscribe.
+    pub snapshot_bytes: u64,
+    /// `/v1/state` bodies as received (compressed when the server gzips).
+    pub state_bytes: u64,
+    /// Number of `/v1/state` fetches.
+    pub state_fetches: u64,
+    /// Settings bodies.
+    pub settings_bytes: u64,
+    /// Every other WebSocket message (state, git, usage and stats events).
+    pub event_bytes: u64,
+}
+
+#[derive(Default)]
+struct TrafficCounters {
+    pty: std::sync::atomic::AtomicU64,
+    snapshot: std::sync::atomic::AtomicU64,
+    state: std::sync::atomic::AtomicU64,
+    state_fetches: std::sync::atomic::AtomicU64,
+    settings: std::sync::atomic::AtomicU64,
+    events: std::sync::atomic::AtomicU64,
+}
+
+impl TrafficCounters {
+    fn add(counter: &std::sync::atomic::AtomicU64, bytes: usize) {
+        counter.fetch_add(bytes as u64, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    fn record_state(&self, bytes: usize) {
+        Self::add(&self.state, bytes);
+        Self::add(&self.state_fetches, 1);
+    }
+
+    fn snapshot(&self) -> TrafficStats {
+        let load = |c: &std::sync::atomic::AtomicU64| c.load(std::sync::atomic::Ordering::Relaxed);
+        TrafficStats {
+            pty_bytes: load(&self.pty),
+            snapshot_bytes: load(&self.snapshot),
+            state_bytes: load(&self.state),
+            state_fetches: load(&self.state_fetches),
+            settings_bytes: load(&self.settings),
+            event_bytes: load(&self.events),
+        }
+    }
+}
+
+/// Longest wait before retrying a failed state fetch.
+const STATE_RETRY_MAX: Duration = Duration::from_secs(30);
+
+/// When the session should next fetch the state.
+struct StateRefresh {
+    stale: bool,
+    last_fetch: Instant,
+    /// Failed fetches since the last one that succeeded.
+    failures: u32,
+}
+
+impl StateRefresh {
+    fn fetched_at(now: Instant) -> Self {
+        Self {
+            stale: false,
+            last_fetch: now,
+            failures: 0,
+        }
+    }
+
+    fn on_changed(&mut self) {
+        self.stale = true;
+    }
+
+    fn on_fetched(&mut self, now: Instant) {
+        self.stale = false;
+        self.last_fetch = now;
+        self.failures = 0;
+    }
+
+    /// The state stays stale and is retried with a doubling delay, so a
+    /// transient error does not leave it stale until the next change.
+    fn on_failed(&mut self, now: Instant) {
+        self.last_fetch = now;
+        self.failures = self.failures.saturating_add(1);
+    }
+
+    fn retry_delay(&self) -> Duration {
+        match self.failures {
+            0 => Duration::ZERO,
+            n => Duration::from_secs(1)
+                .saturating_mul(1 << (n - 1).min(5))
+                .min(STATE_RETRY_MAX),
+        }
+    }
+
+    /// The instant to fetch at, or `None` while there is nothing to fetch or
+    /// fetching is deferred. May be in the past (fetch now).
+    fn due(&self, policy: &StateSyncPolicy) -> Option<Instant> {
+        (self.stale && !policy.deferred)
+            .then(|| self.last_fetch + policy.min_interval.max(self.retry_delay()))
+    }
+}
+
+/// Why a `/v1/state` fetch failed.
+enum StateFetchError {
+    Unauthorized(reqwest::StatusCode),
+    Status(reqwest::StatusCode),
+    Other(String),
+}
+
+impl std::fmt::Display for StateFetchError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Unauthorized(status) | Self::Status(status) => write!(f, "HTTP {status}"),
+            Self::Other(error) => f.write_str(error),
+        }
+    }
+}
+
+/// Fetch `/v1/state`, returning it with its body size as received. The
+/// session client has transparent decompression off, so a gzipped body is
+/// decoded here and the count is what crossed the network.
+async fn fetch_state(
+    client: &reqwest::Client,
+    base_url: &str,
+    token: &str,
+    accept_gzip: bool,
+) -> Result<(StateResponse, usize), StateFetchError> {
+    let mut request = client
+        .get(format!("{base_url}/v1/state"))
+        .header("Authorization", format!("Bearer {token}"))
+        .timeout(Duration::from_secs(10));
+    if accept_gzip {
+        request = request.header(reqwest::header::ACCEPT_ENCODING, "gzip");
+    }
+    let response = request
+        .send()
+        .await
+        .map_err(|e| StateFetchError::Other(e.to_string()))?;
+    let status = response.status();
+    if status == reqwest::StatusCode::UNAUTHORIZED {
+        return Err(StateFetchError::Unauthorized(status));
+    }
+    if !status.is_success() {
+        return Err(StateFetchError::Status(status));
+    }
+    let gzipped = response
+        .headers()
+        .get(reqwest::header::CONTENT_ENCODING)
+        .is_some_and(|value| value.as_bytes().eq_ignore_ascii_case(b"gzip"));
+    let body = response
+        .bytes()
+        .await
+        .map_err(|e| StateFetchError::Other(e.to_string()))?;
+    let state =
+        parse_state_body(&body, gzipped, MAX_STATE_JSON_BYTES).map_err(StateFetchError::Other)?;
+    Ok((state, body.len()))
+}
+
+/// Largest decompressed state accepted: well above a workspace of hundreds of
+/// projects, low enough that a corrupt or hostile body cannot exhaust memory.
+const MAX_STATE_JSON_BYTES: u64 = 64 * 1024 * 1024;
+
+fn parse_state_body(body: &[u8], gzipped: bool, max_json: u64) -> Result<StateResponse, String> {
+    if gzipped {
+        let mut json = Vec::new();
+        let decoder = flate2::read::GzDecoder::new(body);
+        std::io::Read::read_to_end(&mut std::io::Read::take(decoder, max_json + 1), &mut json)
+            .map_err(|e| format!("cannot decompress state: {e}"))?;
+        if json.len() as u64 > max_json {
+            return Err(format!("decompressed state exceeds {max_json} bytes"));
+        }
+        serde_json::from_slice(&json)
+    } else {
+        serde_json::from_slice(body)
+    }
+    .map_err(|e| format!("cannot parse state: {e}"))
+}
+
+impl SessionControl {
+    fn new() -> Self {
+        Self {
+            kick: Arc::new(tokio::sync::watch::channel(0).0),
+            probe: Arc::new(tokio::sync::watch::channel(0).0),
+            paused: Arc::new(tokio::sync::watch::channel(false).0),
+            streams: Arc::new(tokio::sync::watch::channel(None).0),
+            state_sync: Arc::new(tokio::sync::watch::channel(StateSyncPolicy::default()).0),
+            traffic: Arc::new(TrafficCounters::default()),
+            system_stats: Arc::new(tokio::sync::watch::channel(true).0),
+        }
+    }
+
+    fn kick(&self) {
+        self.kick.send_modify(|generation| *generation += 1);
+    }
+
+    fn probe(&self) {
+        self.probe.send_modify(|generation| *generation += 1);
+    }
+
+    fn set_paused(&self, paused: bool) {
+        self.paused.send_replace(paused);
+    }
+
+    fn set_streams(&self, streams: Option<HashSet<String>>) {
+        self.streams.send_if_modified(|current| {
+            if *current == streams {
+                return false;
+            }
+            *current = streams;
+            true
+        });
+    }
+}
+
+/// The terminals of `state` whose output should stream under `filter`, in
+/// state order. `None` wants all of them.
+fn wanted_streams(state: &StateResponse, filter: Option<&HashSet<String>>) -> Vec<String> {
+    let mut ids = collect_state_terminal_ids(state);
+    if let Some(filter) = filter {
+        ids.retain(|id| filter.contains(id));
+    }
+    ids
+}
+
+/// What to send to move the session's subscriptions from `subscribed` to
+/// `wanted`: `(subscribe, unsubscribe)`, each in a stable order.
+fn subscription_changes(
+    subscribed: &HashSet<String>,
+    wanted: &[String],
+) -> (Vec<String>, Vec<String>) {
+    let subscribe: Vec<String> = wanted
+        .iter()
+        .filter(|id| !subscribed.contains(*id))
+        .cloned()
+        .collect();
+    let wanted: HashSet<&String> = wanted.iter().collect();
+    let mut unsubscribe: Vec<String> = subscribed
+        .iter()
+        .filter(|id| !wanted.contains(id))
+        .cloned()
+        .collect();
+    unsubscribe.sort();
+    (subscribe, unsubscribe)
+}
+
+/// The session's view of its terminal subscriptions.
+#[derive(Default)]
+struct StreamSubscriptions {
+    /// Terminals the session wants streamed (sent Subscribe, no Unsubscribe).
+    subscribed: HashSet<String>,
+    /// Subscribes sent per terminal whose `subscribed` reply has not arrived.
+    /// After an Unsubscribe the server hands out a fresh stream id, so only the
+    /// reply to the latest Subscribe carries a live id.
+    pending: HashMap<String, u32>,
+}
+
+impl StreamSubscriptions {
+    fn sent_subscribe(&mut self, ids: &[String]) {
+        for id in ids {
+            self.subscribed.insert(id.clone());
+            *self.pending.entry(id.clone()).or_default() += 1;
+        }
+    }
+
+    fn sent_unsubscribe(&mut self, ids: &[String]) {
+        for id in ids {
+            self.subscribed.remove(id);
+        }
+    }
+
+    /// Keep the mappings of a `subscribed` reply that are still live: the
+    /// terminal is wanted and this answers its latest Subscribe. A reply that
+    /// crossed an Unsubscribe, or one superseded by a later Subscribe, names a
+    /// stream the server has already dropped.
+    fn accept_reply(&mut self, mut mappings: HashMap<String, u32>) -> HashMap<String, u32> {
+        mappings.retain(|id, _| {
+            let outstanding = match self.pending.get_mut(id) {
+                Some(count) => {
+                    *count = count.saturating_sub(1);
+                    *count
+                }
+                None => 0,
+            };
+            if outstanding == 0 {
+                self.pending.remove(id);
+            }
+            outstanding == 0 && self.subscribed.contains(id)
+        });
+        mappings
+    }
+}
+
+/// Move the session's subscriptions to `wanted`. Sends block rather than
+/// `try_send`: a dropped Subscribe leaves a terminal silently never streaming,
+/// a dropped Unsubscribe keeps downloading output nobody shows.
+async fn reconcile_streams(
+    subs: &mut StreamSubscriptions,
+    wanted: &[String],
+    ws_tx: &async_channel::Sender<WsClientMessage>,
+    stream_map: &std::sync::RwLock<HashMap<String, u32>>,
+    reverse_stream_map: &mut HashMap<u32, String>,
+) {
+    let (subscribe, unsubscribe) = subscription_changes(&subs.subscribed, wanted);
+    if !unsubscribe.is_empty() {
+        // Forget the stream ids now: input to these terminals falls back to the
+        // JSON path, and frames still in flight are not routed.
+        subs.sent_unsubscribe(&unsubscribe);
+        if let Ok(mut map) = stream_map.write() {
+            for id in &unsubscribe {
+                if let Some(stream_id) = map.remove(id) {
+                    reverse_stream_map.remove(&stream_id);
+                }
+            }
+        }
+        let count = unsubscribe.len();
+        if let Err(e) = ws_tx
+            .send(WsClientMessage::Unsubscribe {
+                terminal_ids: unsubscribe,
+            })
+            .await
+        {
+            log::warn!("failed to send Unsubscribe for {count} terminals: {e}");
+        }
+    }
+    if !subscribe.is_empty() {
+        subs.sent_subscribe(&subscribe);
+        let count = subscribe.len();
+        if let Err(e) = ws_tx
+            .send(WsClientMessage::Subscribe {
+                terminal_ids: subscribe,
+            })
+            .await
+        {
+            log::warn!("failed to send Subscribe for {count} terminals: {e}");
+        }
+    }
+}
+
+/// Wait until the control is not paused. Returns immediately when it isn't.
+async fn wait_until_resumed(paused: &mut tokio::sync::watch::Receiver<bool>) {
+    if !*paused.borrow_and_update() {
+        return;
+    }
+    log::info!("Reconnect paused while the app is in the background");
+    while *paused.borrow_and_update() {
+        if paused.changed().await.is_err() {
+            return;
+        }
+    }
+    log::info!("Reconnect resumed");
+}
+
+/// Order resolved addresses for Happy Eyeballs: alternate address families,
+/// starting with the family the resolver listed first (RFC 8305 §4).
+fn interleave_address_families(addrs: Vec<std::net::SocketAddr>) -> Vec<std::net::SocketAddr> {
+    let Some(first) = addrs.first() else {
+        return addrs;
+    };
+    let first_v6 = first.is_ipv6();
+    let (preferred, other): (Vec<_>, Vec<_>) = addrs
+        .into_iter()
+        .partition(|addr| addr.is_ipv6() == first_v6);
+    let mut ordered = Vec::with_capacity(preferred.len() + other.len());
+    let mut preferred = preferred.into_iter();
+    let mut other = other.into_iter();
+    loop {
+        match (preferred.next(), other.next()) {
+            (None, None) => break,
+            (a, b) => ordered.extend(a.into_iter().chain(b)),
+        }
+    }
+    ordered
+}
+
+/// Race TCP connects to `addrs` in order, starting the next one every
+/// `stagger` (or as soon as all running attempts failed). First success wins.
+async fn happy_eyeballs_connect(
+    addrs: Vec<std::net::SocketAddr>,
+    stagger: Duration,
+) -> std::io::Result<tokio::net::TcpStream> {
+    use futures::stream::{FuturesUnordered, StreamExt};
+
+    let mut pending = addrs.into_iter();
+    let mut attempts = FuturesUnordered::new();
+    let mut last_error: Option<std::io::Error> = None;
+    let dial = |addr: std::net::SocketAddr| async move {
+        tokio::net::TcpStream::connect(addr)
+            .await
+            .map_err(|e| std::io::Error::new(e.kind(), format!("{addr}: {e}")))
+    };
+    match pending.next() {
+        Some(addr) => attempts.push(dial(addr)),
+        None => {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "host resolved to no addresses",
+            ));
+        }
+    }
+    loop {
+        tokio::select! {
+            Some(result) = attempts.next() => match result {
+                Ok(stream) => return Ok(stream),
+                Err(error) => {
+                    last_error = Some(error);
+                    if attempts.is_empty() {
+                        match pending.next() {
+                            Some(addr) => attempts.push(dial(addr)),
+                            None => break,
+                        }
+                    }
+                }
+            },
+            _ = tokio::time::sleep(stagger), if pending.len() > 0 => {
+                if let Some(addr) = pending.next() {
+                    attempts.push(dial(addr));
+                }
+            }
+            else => break,
+        }
+    }
+    Err(last_error.unwrap_or_else(|| std::io::Error::other("all connection attempts failed")))
+}
+
+/// TCP-connect to `host:port`. An IP literal is dialed directly; a name is
+/// resolved and its addresses raced (Happy Eyeballs) so one unreachable
+/// address family cannot stall the connection — tungstenite alone would try
+/// the addresses one after another.
+async fn connect_tcp(host: &str, port: u16) -> std::io::Result<tokio::net::TcpStream> {
+    let bare = host.trim_start_matches('[').trim_end_matches(']');
+    if let Ok(ip) = bare.parse::<std::net::IpAddr>() {
+        return tokio::net::TcpStream::connect((ip, port)).await;
+    }
+    let addrs: Vec<_> = tokio::net::lookup_host((bare, port)).await?.collect();
+    happy_eyeballs_connect(interleave_address_families(addrs), HAPPY_EYEBALLS_STAGGER).await
+}
+
+/// Dial the WebSocket of a TCP (non-Unix) config: TCP, then TLS (with the
+/// pinned connector) and the HTTP upgrade. Unbounded — callers wrap it in
+/// [`WS_CONNECT_TIMEOUT`].
+async fn dial_tcp_ws(
+    config: &RemoteConnectionConfig,
+    observed: &crate::client::tls::ObservedFingerprint,
+) -> Result<(TcpWsStream, std::net::SocketAddr), SessionError> {
+    let stream = connect_tcp(&config.host, config.port)
+        .await
+        .map_err(|e| SessionError::Transient(format!("TCP connect failed: {e}")))?;
+    let peer = stream
+        .peer_addr()
+        .unwrap_or_else(|_| std::net::SocketAddr::from(([0, 0, 0, 0], config.port)));
+    let connector = crate::client::tls::ws_connector(
+        config.tls,
+        config.pinned_cert_sha256.clone(),
+        observed.clone(),
+    );
+    let (ws, _response) =
+        tokio_tungstenite::client_async_tls_with_config(config.ws_url(), stream, None, connector)
+            .await
+            .map_err(|e| SessionError::Transient(format!("WebSocket connect failed: {e}")))?;
+    Ok((ws, peer))
+}
+
+/// [`dial_tcp_ws`] bounded by `limit`; a timeout is transient like any other
+/// network failure, so the reconnect loop retries it.
+async fn dial_tcp_ws_within(
+    config: &RemoteConnectionConfig,
+    observed: &crate::client::tls::ObservedFingerprint,
+    limit: Duration,
+) -> Result<(TcpWsStream, std::net::SocketAddr), SessionError> {
+    tokio::time::timeout(limit, dial_tcp_ws(config, observed))
+        .await
+        .map_err(|_| {
+            SessionError::Transient(format!(
+                "WebSocket connect to {} timed out after {}s",
+                config.display_endpoint(),
+                limit.as_secs_f32()
+            ))
+        })?
 }
 
 /// Platform-specific operations that the generic client delegates to.
@@ -237,6 +917,17 @@ pub trait ConnectionHandler: Send + Sync + 'static {
     );
     /// Binary PTY output arrived — route to the terminal's emulator.
     fn on_terminal_output(&self, prefixed_id: &str, data: &[u8]);
+    /// A snapshot arrived: the server's rendered grid, replayed on every
+    /// (re)subscribe. Defaults to [`Self::on_terminal_output`]; a handler that
+    /// derives activity from live output overrides it so replayed state does
+    /// not look like new output.
+    fn on_terminal_snapshot(&self, prefixed_id: &str, data: &[u8]) {
+        self.on_terminal_output(prefixed_id, data);
+    }
+    /// Any frame arrived on the live session (PTY data, state events, pong,
+    /// periodic stats). For a liveness indicator that must not depend on
+    /// terminal output, which a client streaming few terminals rarely gets.
+    fn on_inbound(&self) {}
     /// Terminal removed — clean up platform terminal object.
     fn remove_terminal(&self, prefixed_id: &str);
     /// Resize a terminal's grid to match the server's dimensions.
@@ -269,6 +960,7 @@ pub struct RemoteClient<H: ConnectionHandler> {
     ws_tx: Option<async_channel::Sender<WsClientMessage>>,
     remote_state: Option<StateResponse>,
     system_stats: Option<ApiSystemStats>,
+    usage: Option<ApiUsage>,
     stream_map: HashMap<String, u32>,
     reverse_stream_map: HashMap<u32, String>,
     handler: Arc<H>,
@@ -281,6 +973,11 @@ pub struct RemoteClient<H: ConnectionHandler> {
     /// server drops a connection's entry on close, and a client that never
     /// re-sends would silently fall out of the `gh` PR/CI scope.
     visible_projects: Arc<std::sync::RwLock<Vec<String>>>,
+    /// Last declared window list (unprefixed project ids), re-declared on
+    /// every reconnect for the same reason as `visible_projects`.
+    windows: Arc<std::sync::RwLock<Vec<ApiWindow>>>,
+    /// Lifecycle signals into the background task (retry now, probe, pause).
+    control: SessionControl,
 }
 
 impl<H: ConnectionHandler> RemoteClient<H> {
@@ -298,6 +995,7 @@ impl<H: ConnectionHandler> RemoteClient<H> {
             ws_tx: None,
             remote_state: None,
             system_stats: None,
+            usage: None,
             stream_map: HashMap::new(),
             reverse_stream_map: HashMap::new(),
             handler,
@@ -305,7 +1003,75 @@ impl<H: ConnectionHandler> RemoteClient<H> {
             ws_abort_handle: None,
             shared_token,
             visible_projects: Arc::new(std::sync::RwLock::new(Vec::new())),
+            windows: Arc::new(std::sync::RwLock::new(Vec::new())),
+            control: SessionControl::new(),
         }
+    }
+
+    /// Retry right away: abort the in-flight reconnect attempt or backoff
+    /// sleep and start over with a fresh attempt budget. Only the reconnect
+    /// loop listens, so call it while the status is `Reconnecting`.
+    pub fn reconnect_now(&self) {
+        self.control.kick();
+    }
+
+    /// Verify an established session: if nothing arrived for a moment, send a
+    /// ping and reconnect unless something comes back within a few seconds.
+    /// For when the app returns from the background, where the socket may have
+    /// died silently.
+    pub fn probe_connection(&self) {
+        self.control.probe();
+    }
+
+    /// Pause (or resume) reconnect attempts. A paused loop dials nothing and
+    /// spends no attempt budget; an established session is left alone.
+    pub fn set_reconnect_paused(&self, paused: bool) {
+        self.control.set_paused(paused);
+    }
+
+    /// Limit PTY streaming to these terminals (unprefixed ids); `None` streams
+    /// every terminal (the default). Takes effect on the live session at once
+    /// and on every reconnect. A terminal that is not streamed keeps its last
+    /// content until it is streamed again, when the server sends a fresh
+    /// snapshot.
+    pub fn set_streamed_terminals(&self, terminal_ids: Option<Vec<String>>) {
+        self.control
+            .set_streams(terminal_ids.map(|ids| ids.into_iter().collect()));
+    }
+
+    /// Set how the session follows `state_changed` (see [`StateSyncPolicy`]).
+    /// Applies to the live session at once and to every reconnect.
+    pub fn set_state_sync(&self, policy: StateSyncPolicy) {
+        self.control.state_sync.send_if_modified(|current| {
+            let changed = *current != policy;
+            *current = policy;
+            changed
+        });
+    }
+
+    /// Defer (or resume) state fetches, keeping the rest of the policy. On
+    /// resume a stale state is fetched at once.
+    pub fn set_state_sync_deferred(&self, deferred: bool) {
+        self.control.state_sync.send_if_modified(|policy| {
+            let changed = policy.deferred != deferred;
+            policy.deferred = deferred;
+            changed
+        });
+    }
+
+    /// Ask the server to push host metrics (`system_stats_changed`, every 2 s)
+    /// or not. On by default; applies to the live session and every reconnect.
+    pub fn set_system_stats_push(&self, enabled: bool) {
+        self.control.system_stats.send_if_modified(|current| {
+            let changed = *current != enabled;
+            *current = enabled;
+            changed
+        });
+    }
+
+    /// Payload bytes received since this client was created.
+    pub fn traffic_stats(&self) -> TrafficStats {
+        self.control.traffic.snapshot()
     }
 
     /// Declare which of this connection's projects the client currently renders.
@@ -321,6 +1087,20 @@ impl<H: ConnectionHandler> RemoteClient<H> {
         }
         if let Some(tx) = self.ws_tx.as_ref() {
             let _ = tx.try_send(WsClientMessage::SetVisibleProjects { project_ids });
+        }
+    }
+
+    /// Declare this client's windows (full replacement list, unprefixed
+    /// project ids) so `GET /v1/state` lists them. Stored for reconnects.
+    pub fn set_windows(&self, windows: Vec<ApiWindow>) {
+        if let Ok(mut stored) = self.windows.write() {
+            if *stored == windows {
+                return;
+            }
+            stored.clone_from(&windows);
+        }
+        if let Some(tx) = self.ws_tx.as_ref() {
+            let _ = tx.try_send(WsClientMessage::SetWindows { windows });
         }
     }
 
@@ -362,6 +1142,15 @@ impl<H: ConnectionHandler> RemoteClient<H> {
 
     pub fn set_system_stats(&mut self, stats: Option<ApiSystemStats>) {
         self.system_stats = stats;
+    }
+
+    /// Latest agent usage snapshot pushed by the server (`usage_changed`).
+    pub fn usage(&self) -> Option<&ApiUsage> {
+        self.usage.as_ref()
+    }
+
+    pub fn set_usage(&mut self, usage: Option<ApiUsage>) {
+        self.usage = usage;
     }
 
     /// Update the shared token so WS reconnect loop uses the latest token.
@@ -410,6 +1199,8 @@ impl<H: ConnectionHandler> RemoteClient<H> {
         let (ws_tx, ws_rx) = ws_message_channel();
         self.ws_tx = Some(ws_tx.clone());
         let visible_projects = self.visible_projects.clone();
+        let windows = self.windows.clone();
+        let control = self.control.clone();
 
         let task = self.runtime.spawn(async move {
             let mut config = config;
@@ -429,6 +1220,7 @@ impl<H: ConnectionHandler> RemoteClient<H> {
             };
             let mut chosen: Option<(bool, reqwest::Client, String)> = None;
             let attempts = initial_connect_attempts(&config);
+            let started = Instant::now();
             let mut last_connect_failure: Option<String> = None;
             for attempt in 1..=attempts {
                 if attempt > 1 {
@@ -472,9 +1264,15 @@ impl<H: ConnectionHandler> RemoteClient<H> {
                             continue;
                         }
                     };
+                    log::info!(
+                        "Health check {} starting ({}) at +{}ms",
+                        config.display_endpoint(),
+                        if tls { "https" } else { "http" },
+                        started.elapsed().as_millis()
+                    );
                     let health_result = client
                         .get(format!("{}/health", base_url))
-                        .timeout(std::time::Duration::from_secs(5))
+                        .timeout(Duration::from_secs(5))
                         .send()
                         .await;
                     let ok = matches!(
@@ -486,6 +1284,12 @@ impl<H: ConnectionHandler> RemoteClient<H> {
                         Ok(resp) => Some(format!("health returned HTTP {}", resp.status())),
                         Err(e) => Some(e.to_string()),
                     };
+                    log::info!(
+                        "Health check {} {} at +{}ms",
+                        config.display_endpoint(),
+                        if ok { "ok" } else { "failed" },
+                        started.elapsed().as_millis()
+                    );
                     if ok {
                         chosen = Some((tls, client, base_url));
                         break;
@@ -569,13 +1373,25 @@ impl<H: ConnectionHandler> RemoteClient<H> {
             if let Some(token) = config.effective_auth_token() {
                 let trusted_local_transport =
                     config.saved_token.is_none() && config.is_trusted_local_transport();
-                match client
+                log::info!(
+                    "Token check (GET /v1/state) starting at +{}ms",
+                    started.elapsed().as_millis()
+                );
+                let state_result = client
                     .get(format!("{}/v1/state", base_url))
                     .header("Authorization", format!("Bearer {}", token))
-                    .timeout(std::time::Duration::from_secs(5))
+                    .timeout(Duration::from_secs(5))
                     .send()
-                    .await
-                {
+                    .await;
+                log::info!(
+                    "Token check finished ({}) at +{}ms",
+                    match &state_result {
+                        Ok(resp) => resp.status().to_string(),
+                        Err(_) => "network error".to_string(),
+                    },
+                    started.elapsed().as_millis()
+                );
+                match state_result {
                     Ok(resp) if resp.status().is_success() => {
                         if trusted_local_transport {
                             log::info!(
@@ -596,6 +1412,8 @@ impl<H: ConnectionHandler> RemoteClient<H> {
                             handler,
                             shared_token,
                             visible_projects,
+                            windows,
+                            control,
                         )
                         .await;
                         return;
@@ -669,6 +1487,8 @@ impl<H: ConnectionHandler> RemoteClient<H> {
         let (ws_tx, ws_rx) = ws_message_channel();
         self.ws_tx = Some(ws_tx.clone());
         let visible_projects = self.visible_projects.clone();
+        let windows = self.windows.clone();
+        let control = self.control.clone();
 
         self.status = ConnectionStatus::Connecting;
 
@@ -749,6 +1569,8 @@ impl<H: ConnectionHandler> RemoteClient<H> {
                                 handler,
                                 shared_token,
                                 visible_projects,
+                                windows,
+                                control,
                             )
                             .await;
                         }
@@ -815,6 +1637,7 @@ impl<H: ConnectionHandler> RemoteClient<H> {
         self.reverse_stream_map.clear();
         self.remote_state = None;
         self.system_stats = None;
+        self.usage = None;
         self.status = ConnectionStatus::Disconnected;
     }
 
@@ -838,14 +1661,33 @@ impl<H: ConnectionHandler> RemoteClient<H> {
         handler: Arc<H>,
         shared_token: Arc<std::sync::RwLock<Option<String>>>,
         visible_projects: Arc<std::sync::RwLock<Vec<String>>>,
+        windows: Arc<std::sync::RwLock<Vec<ApiWindow>>>,
+        control: SessionControl,
     ) {
         let config = session_config.into_inner();
-        let mut reconnect_attempt: u32 = 0;
-        let max_reconnect_attempts = ws_reconnect_max_attempts(&config);
+        let mut budget = ReconnectBudget::new(ws_reconnect_max_attempts(&config));
         let mut current_token = token;
+        let mut kick_rx = control.kick.subscribe();
+        let mut paused_rx = control.paused.subscribe();
 
         loop {
-            match Self::ws_session(
+            // Never dial from the background; the attempt would only hang in
+            // Doze and burn budget. Foreground resumes us (and resets budget).
+            wait_until_resumed(&mut paused_rx).await;
+            // A kick only aborts work that was already running when it came.
+            kick_rx.borrow_and_update();
+            // Use the latest token (it may have been refreshed meanwhile).
+            if let Ok(guard) = shared_token.read()
+                && let Some(ref latest) = *guard
+            {
+                current_token = latest.clone();
+            }
+
+            // Set by the session once it reports Connected: a drop after that
+            // starts a fresh budget instead of continuing the old count.
+            let mut reached_connected = false;
+            let session = Self::ws_session(
+                &mut reached_connected,
                 &config,
                 &current_token,
                 &event_tx,
@@ -853,10 +1695,23 @@ impl<H: ConnectionHandler> RemoteClient<H> {
                 &ws_rx,
                 &handler,
                 &visible_projects,
-            )
-            .await
-            {
-                Ok(()) => {
+                &windows,
+                &control,
+            );
+            let outcome = tokio::select! {
+                result = session => Some(result),
+                Ok(()) = kick_rx.changed() => None,
+            };
+
+            match outcome {
+                None => {
+                    log::info!(
+                        "Reconnect to {} requested; abandoning the current attempt",
+                        config.display_endpoint()
+                    );
+                    budget.reset();
+                }
+                Some(Ok(())) => {
                     // Clean disconnect requested
                     log::info!(
                         "WebSocket cleanly disconnected from {}:{}",
@@ -865,7 +1720,7 @@ impl<H: ConnectionHandler> RemoteClient<H> {
                     );
                     break;
                 }
-                Err(SessionError::Auth(msg)) => {
+                Some(Err(SessionError::Auth(msg))) => {
                     log::warn!(
                         "Auth error for {}:{}: {}. Switching to Pairing state.",
                         config.host,
@@ -880,13 +1735,14 @@ impl<H: ConnectionHandler> RemoteClient<H> {
                         .await;
                     break;
                 }
-                Err(SessionError::Transient(e)) => {
-                    reconnect_attempt += 1;
-
-                    if reconnect_attempt > max_reconnect_attempts {
+                Some(Err(SessionError::Transient(e))) => {
+                    if reached_connected {
+                        budget.reset();
+                    }
+                    let Some(attempt) = budget.next_attempt() else {
                         let msg = format!(
                             "Connection lost after {} attempts (last error: {})",
-                            max_reconnect_attempts, e
+                            budget.max, e
                         );
                         log::error!("{}", msg);
                         let _ = event_tx
@@ -896,9 +1752,9 @@ impl<H: ConnectionHandler> RemoteClient<H> {
                             })
                             .await;
                         break;
-                    }
+                    };
 
-                    let backoff = ws_reconnect_backoff_secs(&config, reconnect_attempt);
+                    let backoff = ws_reconnect_backoff_secs(&config, attempt);
 
                     log::warn!(
                         "WebSocket connection to {}:{} lost: {}. Reconnecting in {}s (attempt {}/{})",
@@ -906,26 +1762,27 @@ impl<H: ConnectionHandler> RemoteClient<H> {
                         config.port,
                         e,
                         backoff,
-                        reconnect_attempt,
-                        max_reconnect_attempts
+                        attempt,
+                        budget.max
                     );
 
                     let _ = event_tx
                         .send(ConnectionEvent::StatusChanged {
                             connection_id: config.id.clone(),
-                            status: ConnectionStatus::Reconnecting {
-                                attempt: reconnect_attempt,
-                            },
+                            status: ConnectionStatus::Reconnecting { attempt },
                         })
                         .await;
 
-                    tokio::time::sleep(std::time::Duration::from_secs(backoff)).await;
-
-                    // Read the latest token (may have been refreshed since last attempt)
-                    if let Ok(guard) = shared_token.read()
-                        && let Some(ref latest) = *guard
-                    {
-                        current_token = latest.clone();
+                    tokio::select! {
+                        _ = tokio::time::sleep(Duration::from_secs(backoff)) => {}
+                        Ok(()) = kick_rx.changed() => {
+                            log::info!(
+                                "Reconnect to {} requested; skipping the {}s backoff",
+                                config.display_endpoint(),
+                                backoff
+                            );
+                            budget.reset();
+                        }
                     }
                 }
             }
@@ -933,7 +1790,10 @@ impl<H: ConnectionHandler> RemoteClient<H> {
     }
 
     /// A single WebSocket session. Returns Ok(()) on clean disconnect, Err on failure.
+    // Same per-connection state as run_ws_loop, borrowed.
+    #[allow(clippy::too_many_arguments)]
     async fn ws_session(
+        reached_connected: &mut bool,
         config: &RemoteConnectionConfig,
         token: &str,
         event_tx: &async_channel::Sender<ConnectionEvent>,
@@ -941,29 +1801,52 @@ impl<H: ConnectionHandler> RemoteClient<H> {
         ws_rx: &async_channel::Receiver<WsClientMessage>,
         handler: &Arc<H>,
         visible_projects: &Arc<std::sync::RwLock<Vec<String>>>,
+        windows: &Arc<std::sync::RwLock<Vec<ApiWindow>>>,
+        control: &SessionControl,
     ) -> Result<(), SessionError> {
         // Shared stream maps: terminal_id -> stream_id (for writer) and reverse (for reader)
         let stream_map: Arc<std::sync::RwLock<HashMap<String, u32>>> =
             Arc::new(std::sync::RwLock::new(HashMap::new()));
         let mut reverse_stream_map: HashMap<u32, String> = HashMap::new();
-        let ws_url = config.ws_url();
         let observed = crate::client::tls::new_observed();
 
-        // Connect WebSocket. With TLS we go through connect_async_tls_with_config
-        // using the pinned rustls connector; otherwise the plain ws:// path.
-        let (ws_stream, _response) = if let Some(path) = local_unix_path(config) {
+        let started = Instant::now();
+        let elapsed_ms = || started.elapsed().as_millis();
+
+        // Connect WebSocket (TCP + TLS + upgrade), bounded so a silently
+        // dropped SYN can't stall the session; a timeout is transient.
+        log::info!(
+            "WS connect to {} starting ({})",
+            config.display_endpoint(),
+            if config.tls { "wss" } else { "ws" }
+        );
+        let ws_stream = if let Some(path) = local_unix_path(config) {
             #[cfg(unix)]
             {
-                let stream = tokio::net::UnixStream::connect(path).await.map_err(|e| {
-                    SessionError::Transient(format!("Unix socket connect failed: {}", e))
-                })?;
-                let (ws, response) =
+                let dial = async {
+                    let stream = tokio::net::UnixStream::connect(path).await.map_err(|e| {
+                        SessionError::Transient(format!("Unix socket connect failed: {}", e))
+                    })?;
                     tokio_tungstenite::client_async("ws://okena.local/v1/stream", stream)
                         .await
                         .map_err(|e| {
                             SessionError::Transient(format!("WebSocket connect failed: {}", e))
-                        })?;
-                (AnyWsStream::Unix(Box::new(ws)), response)
+                        })
+                };
+                let (ws, _response) = tokio::time::timeout(WS_CONNECT_TIMEOUT, dial)
+                    .await
+                    .map_err(|_| {
+                        SessionError::Transient(format!(
+                            "WebSocket connect to {} timed out",
+                            config.display_endpoint()
+                        ))
+                    })??;
+                log::info!(
+                    "WS connected to {} in {}ms",
+                    config.display_endpoint(),
+                    elapsed_ms()
+                );
+                AnyWsStream::Unix(Box::new(ws))
             }
             #[cfg(not(unix))]
             {
@@ -972,24 +1855,25 @@ impl<H: ConnectionHandler> RemoteClient<H> {
                     "Unix socket transport is not supported on this platform".to_string(),
                 ));
             }
-        } else if config.tls {
-            let connector = crate::client::tls::ws_connector(
-                true,
-                config.pinned_cert_sha256.clone(),
-                observed.clone(),
-            );
-            let (ws, response) =
-                tokio_tungstenite::connect_async_tls_with_config(&ws_url, None, false, connector)
-                    .await
-                    .map_err(|e| {
-                        SessionError::Transient(format!("WebSocket connect failed: {}", e))
-                    })?;
-            (AnyWsStream::Tcp(Box::new(ws)), response)
         } else {
-            let (ws, response) = tokio_tungstenite::connect_async(&ws_url)
-                .await
-                .map_err(|e| SessionError::Transient(format!("WebSocket connect failed: {}", e)))?;
-            (AnyWsStream::Tcp(Box::new(ws)), response)
+            let result = dial_tcp_ws_within(config, &observed, WS_CONNECT_TIMEOUT).await;
+            match result {
+                Ok((ws, peer)) => {
+                    log::info!(
+                        "WS connected to {} via {} in {}ms",
+                        config.display_endpoint(),
+                        peer,
+                        elapsed_ms()
+                    );
+                    AnyWsStream::Tcp(Box::new(ws))
+                }
+                Err(error) => {
+                    if let SessionError::Transient(msg) = &error {
+                        log::warn!("WS connect failed after {}ms: {}", elapsed_ms(), msg);
+                    }
+                    return Err(error);
+                }
+            }
         };
 
         let (mut ws_write, mut ws_read) = futures::StreamExt::split(ws_stream);
@@ -1024,7 +1908,12 @@ impl<H: ConnectionHandler> RemoteClient<H> {
                     .map_err(|e| SessionError::Transient(format!("Invalid JSON: {}", e)))?;
                 let msg_type = parsed.get("type").and_then(|v| v.as_str()).unwrap_or("");
                 if msg_type == "auth_ok" {
-                    log::info!("Authenticated with {}:{}", config.host, config.port);
+                    log::info!(
+                        "Authenticated with {}:{} at +{}ms",
+                        config.host,
+                        config.port,
+                        elapsed_ms()
+                    );
                 } else if msg_type == "auth_failed" {
                     let error = parsed
                         .get("error")
@@ -1047,41 +1936,42 @@ impl<H: ConnectionHandler> RemoteClient<H> {
 
         // Step 3: Fetch state via HTTP
         let base_url = config.http_origin();
+        // Off-host the state is fetched gzipped and decoded by hand (see
+        // `fetch_state`); a local daemon endpoint is not worth compressing.
+        let accept_gzip = config.local_endpoint.is_none();
         let client = if let Some(path) = local_unix_path(config) {
             unix_http_client(path)
         } else {
-            crate::client::tls::build_reqwest_client(
+            crate::client::tls::reqwest_client_builder(
                 config.tls,
                 config.pinned_cert_sha256.clone(),
                 observed.clone(),
             )
+            .no_gzip()
+            .build()
+            .map_err(|error| format!("Cannot initialise HTTP client: {error}"))
         }
         .map_err(SessionError::Transient)?;
-        let state_resp = client
-            .get(format!("{}/v1/state", base_url))
-            .header("Authorization", format!("Bearer {}", token))
-            .timeout(std::time::Duration::from_secs(10))
-            .send()
-            .await
-            .map_err(|e| SessionError::Transient(format!("Failed to fetch state: {}", e)))?;
-
-        if state_resp.status() == reqwest::StatusCode::UNAUTHORIZED {
-            return Err(SessionError::Auth(format!(
-                "State fetch failed: HTTP {}",
-                state_resp.status()
-            )));
-        }
-        if !state_resp.status().is_success() {
-            return Err(SessionError::Transient(format!(
-                "State fetch failed: HTTP {}",
-                state_resp.status()
-            )));
-        }
-
-        let state: StateResponse = state_resp
-            .json()
-            .await
-            .map_err(|e| SessionError::Transient(format!("Failed to parse state: {}", e)))?;
+        let traffic = control.traffic.clone();
+        let mut sync_rx = control.state_sync.subscribe();
+        let fetch_settings = sync_rx.borrow_and_update().fetch_settings;
+        log::info!("State fetch starting at +{}ms", elapsed_ms());
+        let state = match fetch_state(&client, &base_url, token, accept_gzip).await {
+            Ok((state, bytes)) => {
+                traffic.record_state(bytes);
+                state
+            }
+            Err(error @ StateFetchError::Unauthorized(_)) => {
+                return Err(SessionError::Auth(format!("State fetch failed: {error}")));
+            }
+            Err(error) => {
+                return Err(SessionError::Transient(format!(
+                    "State fetch failed: {error}"
+                )));
+            }
+        };
+        let mut refresh = StateRefresh::fetched_at(Instant::now());
+        log::info!("State fetched at +{}ms", elapsed_ms());
 
         // Step 4: Sync terminal objects.
         // On reconnect, remove terminals that no longer exist on the server,
@@ -1103,26 +1993,34 @@ impl<H: ConnectionHandler> RemoteClient<H> {
         let _ = event_tx
             .send(ConnectionEvent::StateReceived {
                 connection_id: config.id.clone(),
-                state: state.clone(),
+                state: Box::new(state.clone()),
             })
             .await;
-        match fetch_remote_settings(&client, &base_url, token).await {
-            Ok(settings) => {
-                let _ = event_tx
-                    .send(ConnectionEvent::SettingsChanged {
-                        connection_id: config.id.clone(),
-                        settings,
-                    })
-                    .await;
+        if fetch_settings {
+            match fetch_remote_settings(&client, &base_url, token).await {
+                Ok(settings) => {
+                    TrafficCounters::add(&traffic.settings, settings.to_string().len());
+                    let _ = event_tx
+                        .send(ConnectionEvent::SettingsChanged {
+                            connection_id: config.id.clone(),
+                            settings,
+                        })
+                        .await;
+                }
+                Err(error) => log::warn!("{error}"),
             }
-            Err(error) => log::warn!("{error}"),
         }
 
-        // Step 5: Subscribe to all terminal streams
-        if !terminal_ids.is_empty() {
+        // Step 5: Subscribe to the terminal streams the client wants (all of
+        // them unless it narrowed the set with `set_streamed_terminals`).
+        let mut streams_rx = control.streams.subscribe();
+        let initial_streams = wanted_streams(&state, streams_rx.borrow_and_update().as_ref());
+        let mut subscribed = StreamSubscriptions::default();
+        if !initial_streams.is_empty() {
+            subscribed.sent_subscribe(&initial_streams);
             let subscribe_msg = serde_json::json!({
                 "type": "subscribe",
-                "terminal_ids": terminal_ids,
+                "terminal_ids": initial_streams,
             });
             futures::SinkExt::send(
                 &mut ws_write,
@@ -1153,8 +2051,43 @@ impl<H: ConnectionHandler> RemoteClient<H> {
                 SessionError::Transient(format!("Failed to send visible projects: {}", e))
             })?;
         }
+        let declared_windows = windows
+            .read()
+            .map(|windows| windows.clone())
+            .unwrap_or_default();
+        if !declared_windows.is_empty() {
+            let windows_msg = serde_json::json!({
+                "type": "set_windows",
+                "windows": declared_windows,
+            });
+            futures::SinkExt::send(
+                &mut ws_write,
+                tungstenite::Message::Text(windows_msg.to_string()),
+            )
+            .await
+            .map_err(|e| SessionError::Transient(format!("Failed to send windows: {}", e)))?;
+        }
+
+        // Host metrics are on by default server-side; only an opt-out is sent,
+        // so servers that predate the message never see it from clients that
+        // keep the default.
+        let mut system_stats_rx = control.system_stats.subscribe();
+        if !*system_stats_rx.borrow_and_update() {
+            let msg = serde_json::json!({ "type": "set_system_stats", "enabled": false });
+            futures::SinkExt::send(&mut ws_write, tungstenite::Message::Text(msg.to_string()))
+                .await
+                .map_err(|e| {
+                    SessionError::Transient(format!("Failed to send system stats opt-out: {e}"))
+                })?;
+        }
 
         // Notify connected
+        *reached_connected = true;
+        log::info!(
+            "Connected to {} in {}ms",
+            config.display_endpoint(),
+            elapsed_ms()
+        );
         let _ = event_tx
             .send(ConnectionEvent::StatusChanged {
                 connection_id: config.id.clone(),
@@ -1173,7 +2106,7 @@ impl<H: ConnectionHandler> RemoteClient<H> {
         // Spawn writer task
         let ws_rx_clone = ws_rx.clone();
         let stream_map_for_writer = stream_map.clone();
-        let writer_handle = tokio::spawn(async move {
+        let mut writer_handle = tokio::spawn(async move {
             while let Ok(msg) = ws_rx_clone.recv().await {
                 // Prefer compact binary input when the subscription mapping is known.
                 if let WsClientMessage::SendInput { terminal_id, data } = &msg {
@@ -1244,6 +2177,19 @@ impl<H: ConnectionHandler> RemoteClient<H> {
                             "project_ids": project_ids,
                         })
                     }
+                    WsClientMessage::SetWindows { windows } => {
+                        serde_json::json!({
+                            "type": "set_windows",
+                            "windows": windows,
+                        })
+                    }
+                    WsClientMessage::SetSystemStats { enabled } => {
+                        serde_json::json!({
+                            "type": "set_system_stats",
+                            "enabled": enabled,
+                        })
+                    }
+                    WsClientMessage::Ping => serde_json::json!({ "type": "ping" }),
                 };
                 if let Err(e) = futures::SinkExt::send(
                     &mut ws_write,
@@ -1257,22 +2203,192 @@ impl<H: ConnectionHandler> RemoteClient<H> {
             }
         });
 
-        // Reader loop
+        // Reader loop. Besides inbound frames it watches the liveness
+        // deadline, sends the periodic ping, answers probe requests and ends
+        // the session if the writer task dies (a failed send means the socket
+        // is gone even when no read error surfaced yet).
         let mut cached_state = state;
+        let mut liveness = Liveness::new(Instant::now(), WS_IDLE_TIMEOUT, WS_PROBE_GRACE);
+        let mut ping_timer = tokio::time::interval_at(
+            tokio::time::Instant::now() + WS_PING_INTERVAL,
+            WS_PING_INTERVAL,
+        );
+        ping_timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut probe_rx = control.probe.subscribe();
         loop {
-            match futures::StreamExt::next(&mut ws_read).await {
+            let state_due = refresh.due(&sync_rx.borrow_and_update());
+            let frame = tokio::select! {
+                frame = futures::StreamExt::next(&mut ws_read) => frame,
+                Ok(()) = sync_rx.changed() => continue,
+                Ok(()) = system_stats_rx.changed() => {
+                    let enabled = *system_stats_rx.borrow_and_update();
+                    let _ = ws_tx_clone.try_send(WsClientMessage::SetSystemStats { enabled });
+                    continue;
+                }
+                _ = tokio::time::sleep_until(tokio::time::Instant::from_std(
+                    state_due.unwrap_or_else(Instant::now),
+                )), if state_due.is_some() => {
+                    // Reuse the session HTTP client (built once at Step 3) so
+                    // connection pooling / keep-alive is preserved across
+                    // refetches instead of rebuilding a client per event.
+                    let fetched = fetch_state(&client, &base_url, token, accept_gzip).await;
+                    match fetched {
+                        Ok((new_state, bytes)) => {
+                            refresh.on_fetched(Instant::now());
+                            traffic.record_state(bytes);
+                            let diff = diff_states(&cached_state, &new_state);
+                            let new_size_map = collect_terminal_sizes(&new_state);
+
+                            // Add new terminals via handler
+                            for tid in &diff.added_terminals {
+                                let prefixed = make_prefixed_id(&config_id, tid);
+                                let (cols, rows) =
+                                    new_size_map.get(tid).copied().unwrap_or((0, 0));
+                                handler_clone.create_terminal(
+                                    &config_id,
+                                    tid,
+                                    &prefixed,
+                                    ws_tx_clone.clone(),
+                                    cols,
+                                    rows,
+                                );
+                            }
+
+                            // Remove old terminals via handler
+                            for tid in &diff.removed_terminals {
+                                let prefixed = make_prefixed_id(&config_id, tid);
+                                handler_clone.remove_terminal(&prefixed);
+                            }
+
+                            // Stream what is wanted now: new terminals that
+                            // pass the filter start, removed ones stop.
+                            let wanted = wanted_streams(&new_state, streams_rx.borrow().as_ref());
+                            reconcile_streams(
+                                &mut subscribed,
+                                &wanted,
+                                &ws_tx_clone,
+                                &stream_map,
+                                &mut reverse_stream_map,
+                            )
+                            .await;
+
+                            cached_state = new_state.clone();
+
+                            let _ = event_tx_clone
+                                .send(ConnectionEvent::StateReceived {
+                                    connection_id: config_id.clone(),
+                                    state: Box::new(new_state),
+                                })
+                                .await;
+                        }
+                        Err(error) => {
+                            log::warn!("State re-fetch failed: {error}");
+                            refresh.on_failed(Instant::now());
+                        }
+                    }
+                    if sync_rx.borrow().fetch_settings {
+                        match fetch_remote_settings(&client, &base_url, token).await {
+                            Ok(settings) => {
+                                TrafficCounters::add(&traffic.settings, settings.to_string().len());
+                                let _ = event_tx_clone
+                                    .send(ConnectionEvent::SettingsChanged {
+                                        connection_id: config_id.clone(),
+                                        settings,
+                                    })
+                                    .await;
+                            }
+                            Err(error) => log::warn!("{error}"),
+                        }
+                    }
+                    continue;
+                }
+                _ = tokio::time::sleep_until(tokio::time::Instant::from_std(liveness.deadline())) => {
+                    match liveness.on_deadline(Instant::now()) {
+                        LivenessAction::SendProbe => {
+                            log::info!(
+                                "No data from {}:{} for {}s; probing with a ping",
+                                config_host,
+                                config_port,
+                                WS_IDLE_TIMEOUT.as_secs()
+                            );
+                            let _ = ws_tx_clone.try_send(WsClientMessage::Ping);
+                        }
+                        LivenessAction::Dead => {
+                            log::warn!(
+                                "Ping timeout: {}:{} did not answer within {}s",
+                                config_host,
+                                config_port,
+                                WS_PROBE_GRACE.as_secs()
+                            );
+                            writer_handle.abort();
+                            return Err(SessionError::Transient(
+                                "Server stopped responding (ping timeout)".to_string(),
+                            ));
+                        }
+                    }
+                    continue;
+                }
+                _ = ping_timer.tick() => {
+                    let _ = ws_tx_clone.try_send(WsClientMessage::Ping);
+                    continue;
+                }
+                Ok(()) = streams_rx.changed() => {
+                    let wanted =
+                        wanted_streams(&cached_state, streams_rx.borrow_and_update().as_ref());
+                    reconcile_streams(
+                        &mut subscribed,
+                        &wanted,
+                        &ws_tx_clone,
+                        &stream_map,
+                        &mut reverse_stream_map,
+                    )
+                    .await;
+                    continue;
+                }
+                Ok(()) = probe_rx.changed() => {
+                    if liveness.on_probe_request(Instant::now(), WS_PROBE_MIN_QUIET) {
+                        log::info!(
+                            "Probing {}:{} (connection check requested)",
+                            config_host,
+                            config_port
+                        );
+                        let _ = ws_tx_clone.try_send(WsClientMessage::Ping);
+                    }
+                    continue;
+                }
+                _ = &mut writer_handle => {
+                    log::warn!("WebSocket writer to {}:{} stopped", config_host, config_port);
+                    return Err(SessionError::Transient(
+                        "WebSocket writer stopped".to_string(),
+                    ));
+                }
+            };
+            if matches!(frame, Some(Ok(_))) {
+                liveness.on_inbound(Instant::now());
+                handler_clone.on_inbound();
+            }
+            match frame {
                 Some(Ok(tungstenite::Message::Binary(data))) => {
                     // Generic binary frame: [proto:1][type:1][stream_id:4 BE][payload...]
-                    if let Some((frame_type, stream_id, payload)) =
-                        okena_core::ws::parse_binary_frame(&data)
-                    {
+                    let parsed = okena_core::ws::parse_binary_frame(&data);
+                    let counter = match parsed {
+                        Some((okena_core::ws::FRAME_TYPE_PTY, _, _)) => &traffic.pty,
+                        Some((okena_core::ws::FRAME_TYPE_SNAPSHOT, _, _)) => &traffic.snapshot,
+                        _ => &traffic.events,
+                    };
+                    TrafficCounters::add(counter, data.len());
+                    if let Some((frame_type, stream_id, payload)) = parsed {
                         match frame_type {
                             okena_core::ws::FRAME_TYPE_PTY
                             | okena_core::ws::FRAME_TYPE_SNAPSHOT => {
                                 // Route PTY output or snapshot to the correct terminal
                                 if let Some(remote_tid) = reverse_stream_map.get(&stream_id) {
                                     let prefixed = make_prefixed_id(&config_id, remote_tid);
-                                    handler_clone.on_terminal_output(&prefixed, payload);
+                                    if frame_type == okena_core::ws::FRAME_TYPE_SNAPSHOT {
+                                        handler_clone.on_terminal_snapshot(&prefixed, payload);
+                                    } else {
+                                        handler_clone.on_terminal_output(&prefixed, payload);
+                                    }
                                 }
                             }
                             _ => {
@@ -1282,6 +2398,7 @@ impl<H: ConnectionHandler> RemoteClient<H> {
                     }
                 }
                 Some(Ok(tungstenite::Message::Text(text))) => {
+                    TrafficCounters::add(&traffic.events, text.len());
                     // JSON message
                     match serde_json::from_str::<serde_json::Value>(&text) {
                         Ok(value) => {
@@ -1294,6 +2411,9 @@ impl<H: ConnectionHandler> RemoteClient<H> {
                                                 mappings.clone(),
                                             )
                                     {
+                                        // Only live ids: never route to or send input on
+                                        // a stream the server has already dropped.
+                                        let map = subscribed.accept_reply(map);
                                         log::info!("Subscribed to {} terminal streams", map.len());
                                         for (terminal_id, stream_id) in &map {
                                             reverse_stream_map
@@ -1338,121 +2458,9 @@ impl<H: ConnectionHandler> RemoteClient<H> {
                                     }
                                 }
                                 "state_changed" => {
-                                    log::info!("State changed on remote server");
-                                    // Reuse the session HTTP client (built once at
-                                    // Step 3) so connection pooling / keep-alive is
-                                    // preserved across state_changed events instead
-                                    // of rebuilding a client per event.
-                                    match client
-                                        .get(format!("{}/v1/state", base_url))
-                                        .header("Authorization", format!("Bearer {}", token))
-                                        .timeout(std::time::Duration::from_secs(10))
-                                        .send()
-                                        .await
-                                    {
-                                        Ok(resp) if resp.status().is_success() => {
-                                            if let Ok(new_state) =
-                                                resp.json::<StateResponse>().await
-                                            {
-                                                let diff = diff_states(&cached_state, &new_state);
-                                                let new_size_map =
-                                                    collect_terminal_sizes(&new_state);
-
-                                                // Add new terminals via handler
-                                                for tid in &diff.added_terminals {
-                                                    let prefixed =
-                                                        make_prefixed_id(&config_id, tid);
-                                                    let (cols, rows) = new_size_map
-                                                        .get(tid)
-                                                        .copied()
-                                                        .unwrap_or((0, 0));
-                                                    handler_clone.create_terminal(
-                                                        &config_id,
-                                                        tid,
-                                                        &prefixed,
-                                                        ws_tx_clone.clone(),
-                                                        cols,
-                                                        rows,
-                                                    );
-                                                }
-
-                                                // Remove old terminals via handler
-                                                for tid in &diff.removed_terminals {
-                                                    let prefixed =
-                                                        make_prefixed_id(&config_id, tid);
-                                                    handler_clone.remove_terminal(&prefixed);
-                                                }
-
-                                                // Subscribe to new terminals. Use a blocking
-                                                // send (not try_send): dropping this on a full
-                                                // channel would leave the new terminals silently
-                                                // never streaming output.
-                                                if !diff.added_terminals.is_empty()
-                                                    && let Err(e) = ws_tx_clone
-                                                        .send(WsClientMessage::Subscribe {
-                                                            terminal_ids: diff
-                                                                .added_terminals
-                                                                .clone(),
-                                                        })
-                                                        .await
-                                                {
-                                                    log::warn!(
-                                                        "failed to send Subscribe for {} terminals: {}",
-                                                        diff.added_terminals.len(),
-                                                        e
-                                                    );
-                                                }
-
-                                                // Unsubscribe from removed terminals. Likewise
-                                                // blocking — a dropped Unsubscribe leaks a stream
-                                                // for an already-gone terminal.
-                                                if !diff.removed_terminals.is_empty()
-                                                    && let Err(e) = ws_tx_clone
-                                                        .send(WsClientMessage::Unsubscribe {
-                                                            terminal_ids: diff
-                                                                .removed_terminals
-                                                                .clone(),
-                                                        })
-                                                        .await
-                                                {
-                                                    log::warn!(
-                                                        "failed to send Unsubscribe for {} terminals: {}",
-                                                        diff.removed_terminals.len(),
-                                                        e
-                                                    );
-                                                }
-
-                                                cached_state = new_state.clone();
-
-                                                let _ = event_tx_clone
-                                                    .send(ConnectionEvent::StateReceived {
-                                                        connection_id: config_id.clone(),
-                                                        state: new_state,
-                                                    })
-                                                    .await;
-                                            }
-                                        }
-                                        Ok(resp) => {
-                                            log::warn!(
-                                                "State re-fetch failed: HTTP {}",
-                                                resp.status()
-                                            );
-                                        }
-                                        Err(e) => {
-                                            log::warn!("State re-fetch failed: {}", e);
-                                        }
-                                    }
-                                    match fetch_remote_settings(&client, &base_url, token).await {
-                                        Ok(settings) => {
-                                            let _ = event_tx_clone
-                                                .send(ConnectionEvent::SettingsChanged {
-                                                    connection_id: config_id.clone(),
-                                                    settings,
-                                                })
-                                                .await;
-                                        }
-                                        Err(error) => log::warn!("{error}"),
-                                    }
+                                    // Fetched by the refresh branch above, at
+                                    // once or coalesced per the sync policy.
+                                    refresh.on_changed();
                                 }
                                 "pong" => {
                                     // Keep-alive response, ignore
@@ -1539,14 +2547,125 @@ impl<H: ConnectionHandler> RemoteClient<H> {
                                             .await;
                                     }
                                 }
+                                "usage_changed" => {
+                                    match value
+                                        .get("usage")
+                                        .cloned()
+                                        .map(serde_json::from_value::<ApiUsage>)
+                                    {
+                                        Some(Ok(usage)) => {
+                                            let _ = event_tx_clone
+                                                .send(ConnectionEvent::UsageChanged {
+                                                    connection_id: config_id.clone(),
+                                                    usage,
+                                                })
+                                                .await;
+                                        }
+                                        Some(Err(e)) => {
+                                            log::warn!("Failed to parse usage message: {}", e);
+                                        }
+                                        None => {}
+                                    }
+                                }
                                 "terminal_focus_requested" => {
+                                    if let Some(request) = parse_presentation_request(
+                                        &value,
+                                        ClientPresentationRequest::FocusTerminal,
+                                    ) {
+                                        let _ = event_tx_clone
+                                            .send(ConnectionEvent::PresentationRequested {
+                                                connection_id: config_id.clone(),
+                                                request,
+                                            })
+                                            .await;
+                                    }
+                                }
+                                "project_visibility_requested" => {
+                                    if let Some(request) = parse_presentation_request(
+                                        &value,
+                                        ClientPresentationRequest::ProjectVisibility,
+                                    ) {
+                                        let _ = event_tx_clone
+                                            .send(ConnectionEvent::PresentationRequested {
+                                                connection_id: config_id.clone(),
+                                                request,
+                                            })
+                                            .await;
+                                    }
+                                }
+                                "fullscreen_requested" => {
+                                    if let Some(request) = parse_presentation_request(
+                                        &value,
+                                        ClientPresentationRequest::Fullscreen,
+                                    ) {
+                                        let _ = event_tx_clone
+                                            .send(ConnectionEvent::PresentationRequested {
+                                                connection_id: config_id.clone(),
+                                                request,
+                                            })
+                                            .await;
+                                    }
+                                }
+                                "project_placement_requested" => {
+                                    if let Some(request) = parse_presentation_request(
+                                        &value,
+                                        ClientPresentationRequest::ProjectPlacement,
+                                    ) {
+                                        let _ = event_tx_clone
+                                            .send(ConnectionEvent::PresentationRequested {
+                                                connection_id: config_id.clone(),
+                                                request,
+                                            })
+                                            .await;
+                                    }
+                                }
+                                "project_layout_requested" => {
+                                    if let Some(request) = parse_presentation_request(
+                                        &value,
+                                        ClientPresentationRequest::ProjectLayout,
+                                    ) {
+                                        let _ = event_tx_clone
+                                            .send(ConnectionEvent::PresentationRequested {
+                                                connection_id: config_id.clone(),
+                                                request,
+                                            })
+                                            .await;
+                                    }
+                                }
+                                "status_lanes_requested" => {
+                                    if let Some(request) = parse_presentation_request(
+                                        &value,
+                                        ClientPresentationRequest::StatusLanes,
+                                    ) {
+                                        let _ = event_tx_clone
+                                            .send(ConnectionEvent::PresentationRequested {
+                                                connection_id: config_id.clone(),
+                                                request,
+                                            })
+                                            .await;
+                                    }
+                                }
+                                "overview_status_lanes_requested" => {
+                                    if let Some(request) = parse_presentation_request(
+                                        &value,
+                                        ClientPresentationRequest::OverviewStatusLanes,
+                                    ) {
+                                        let _ = event_tx_clone
+                                            .send(ConnectionEvent::PresentationRequested {
+                                                connection_id: config_id.clone(),
+                                                request,
+                                            })
+                                            .await;
+                                    }
+                                }
+                                "app_restart_requested" => {
                                     match serde_json::from_value::<
-                                        okena_core::api::ApiTerminalFocusRequest,
+                                        okena_core::api::ApiAppRestartRequest,
                                     >(value.clone())
                                     {
                                         Ok(request) => {
                                             let _ = event_tx_clone
-                                                .send(ConnectionEvent::TerminalFocusRequested {
+                                                .send(ConnectionEvent::AppRestartRequested {
                                                     connection_id: config_id.clone(),
                                                     request,
                                                 })
@@ -1554,7 +2673,7 @@ impl<H: ConnectionHandler> RemoteClient<H> {
                                         }
                                         Err(e) => {
                                             log::warn!(
-                                                "Failed to parse terminal focus request: {}",
+                                                "Failed to parse app restart request: {}",
                                                 e
                                             );
                                         }
@@ -1730,6 +2849,241 @@ mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
+    fn state_with_terminals(projects: &[(&str, &str)]) -> StateResponse {
+        let projects: Vec<serde_json::Value> = projects
+            .iter()
+            .map(|(project_id, terminal_id)| {
+                serde_json::json!({
+                    "id": project_id,
+                    "name": project_id,
+                    "path": "/tmp",
+                    "show_in_overview": true,
+                    "layout": {
+                        "type": "terminal",
+                        "terminal_id": terminal_id,
+                        "minimized": false,
+                        "detached": false,
+                    },
+                    "terminal_names": {},
+                    "folder_color": "default",
+                })
+            })
+            .collect();
+        serde_json::from_value(serde_json::json!({
+            "state_version": 1,
+            "projects": projects,
+            "focused_project_id": null,
+            "fullscreen_terminal": null,
+        }))
+        .expect("test state deserializes")
+    }
+
+    #[test]
+    fn state_refresh_fetches_at_once_without_an_interval() {
+        let t0 = Instant::now();
+        let mut refresh = StateRefresh::fetched_at(t0);
+        let policy = StateSyncPolicy::default();
+        assert_eq!(refresh.due(&policy), None);
+        refresh.on_changed();
+        assert_eq!(refresh.due(&policy), Some(t0));
+        refresh.on_fetched(t0);
+        assert_eq!(refresh.due(&policy), None);
+    }
+
+    #[test]
+    fn state_refresh_coalesces_changes_inside_the_interval() {
+        let t0 = Instant::now();
+        let mut refresh = StateRefresh::fetched_at(t0);
+        let policy = StateSyncPolicy {
+            min_interval: Duration::from_secs(1),
+            ..StateSyncPolicy::default()
+        };
+        // Several changes right after a fetch: one fetch when the window ends.
+        refresh.on_changed();
+        refresh.on_changed();
+        assert_eq!(refresh.due(&policy), Some(t0 + Duration::from_secs(1)));
+        // A change that comes after a quiet window is already due when it
+        // arrives: the window ended a second after the last fetch.
+        refresh.on_fetched(t0);
+        refresh.on_changed();
+        let arrives = t0 + Duration::from_secs(5);
+        assert!(refresh.due(&policy).unwrap() < arrives);
+    }
+
+    #[test]
+    fn a_failed_state_fetch_is_retried_with_a_growing_delay() {
+        let t0 = Instant::now();
+        let mut refresh = StateRefresh::fetched_at(t0);
+        let policy = StateSyncPolicy::default();
+        refresh.on_changed();
+        refresh.on_failed(t0);
+        assert_eq!(refresh.due(&policy), Some(t0 + Duration::from_secs(1)));
+        refresh.on_failed(t0);
+        assert_eq!(refresh.due(&policy), Some(t0 + Duration::from_secs(2)));
+        for _ in 0..20 {
+            refresh.on_failed(t0);
+        }
+        assert_eq!(refresh.due(&policy), Some(t0 + STATE_RETRY_MAX));
+        // A success ends the retries and the backoff.
+        refresh.on_fetched(t0);
+        assert_eq!(refresh.due(&policy), None);
+        refresh.on_changed();
+        assert_eq!(refresh.due(&policy), Some(t0));
+    }
+
+    #[test]
+    fn a_state_retry_waits_at_least_the_coalescing_interval() {
+        let t0 = Instant::now();
+        let mut refresh = StateRefresh::fetched_at(t0);
+        let policy = StateSyncPolicy {
+            min_interval: Duration::from_secs(5),
+            ..StateSyncPolicy::default()
+        };
+        refresh.on_changed();
+        refresh.on_failed(t0);
+        assert_eq!(refresh.due(&policy), Some(t0 + Duration::from_secs(5)));
+    }
+
+    #[test]
+    fn deferred_state_refresh_waits_and_then_fetches_once() {
+        let t0 = Instant::now();
+        let mut refresh = StateRefresh::fetched_at(t0);
+        let mut policy = StateSyncPolicy {
+            deferred: true,
+            ..StateSyncPolicy::default()
+        };
+        refresh.on_changed();
+        refresh.on_changed();
+        assert_eq!(refresh.due(&policy), None);
+        policy.deferred = false;
+        assert_eq!(refresh.due(&policy), Some(t0));
+    }
+
+    #[test]
+    fn state_bodies_parse_plain_and_gzipped() {
+        let state = state_with_terminals(&[("p1", "t1")]);
+        let json = serde_json::to_vec(&state).unwrap();
+        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        std::io::Write::write_all(&mut encoder, &json).unwrap();
+        let gzipped = encoder.finish().unwrap();
+
+        for (body, gzip) in [(&json, false), (&gzipped, true)] {
+            let parsed = parse_state_body(body, gzip, MAX_STATE_JSON_BYTES).expect("state parses");
+            assert_eq!(wanted_streams(&parsed, None), vec!["t1"]);
+        }
+        assert!(parse_state_body(&json, true, MAX_STATE_JSON_BYTES).is_err());
+
+        // A body that inflates past the limit is refused, not decoded.
+        let limit = json.len() as u64 - 1;
+        match parse_state_body(&gzipped, true, limit) {
+            Err(error) => assert!(error.contains("exceeds"), "{error}"),
+            Ok(_) => panic!("a body past the limit must be refused"),
+        }
+        assert!(parse_state_body(&gzipped, true, json.len() as u64).is_ok());
+    }
+
+    #[test]
+    fn without_a_filter_every_terminal_streams() {
+        let state = state_with_terminals(&[("p1", "t1"), ("p2", "t2")]);
+        assert_eq!(wanted_streams(&state, None), vec!["t1", "t2"]);
+    }
+
+    #[test]
+    fn a_filter_streams_only_listed_terminals_that_exist() {
+        let state = state_with_terminals(&[("p1", "t1"), ("p2", "t2")]);
+        let filter: HashSet<String> = ["t2", "gone"].map(String::from).into();
+        assert_eq!(wanted_streams(&state, Some(&filter)), vec!["t2"]);
+        assert!(wanted_streams(&state, Some(&HashSet::new())).is_empty());
+    }
+
+    #[test]
+    fn subscription_changes_start_new_streams_and_stop_unwanted_ones() {
+        let subscribed: HashSet<String> = ["t1", "t2"].map(String::from).into();
+        let wanted = vec!["t2".to_string(), "t3".to_string()];
+        assert_eq!(
+            subscription_changes(&subscribed, &wanted),
+            (vec!["t3".to_string()], vec!["t1".to_string()])
+        );
+        assert_eq!(
+            subscription_changes(&subscribed, &["t1".to_string(), "t2".to_string()]),
+            (vec![], vec![])
+        );
+    }
+
+    #[test]
+    fn only_the_reply_to_the_latest_subscribe_maps_a_stream() {
+        let mut subs = StreamSubscriptions::default();
+        let t1 = || vec!["t1".to_string()];
+        // Subscribe, unsubscribe and subscribe again before any reply.
+        subs.sent_subscribe(&t1());
+        subs.sent_unsubscribe(&t1());
+        subs.sent_subscribe(&t1());
+
+        // The first reply names stream 1, which the server already dropped.
+        assert!(
+            subs.accept_reply(HashMap::from([("t1".to_string(), 1)]))
+                .is_empty()
+        );
+        // The reply to the second Subscribe is live.
+        assert_eq!(
+            subs.accept_reply(HashMap::from([("t1".to_string(), 2)])),
+            HashMap::from([("t1".to_string(), 2)])
+        );
+        assert!(subs.pending.is_empty());
+    }
+
+    #[test]
+    fn a_reply_after_an_unsubscribe_maps_nothing() {
+        let mut subs = StreamSubscriptions::default();
+        subs.sent_subscribe(&["t1".to_string()]);
+        subs.sent_unsubscribe(&["t1".to_string()]);
+        assert!(
+            subs.accept_reply(HashMap::from([("t1".to_string(), 1)]))
+                .is_empty()
+        );
+        assert!(subs.pending.is_empty());
+    }
+
+    #[tokio::test]
+    async fn reconcile_forgets_stream_ids_of_stopped_terminals() {
+        let (tx, rx) = async_channel::unbounded();
+        let mut subscribed = StreamSubscriptions {
+            subscribed: ["t1", "t2"].map(String::from).into(),
+            pending: HashMap::new(),
+        };
+        let stream_map = std::sync::RwLock::new(HashMap::from([
+            ("t1".to_string(), 1),
+            ("t2".to_string(), 2),
+        ]));
+        let mut reverse = HashMap::from([(1, "t1".to_string()), (2, "t2".to_string())]);
+
+        reconcile_streams(
+            &mut subscribed,
+            &["t2".to_string(), "t3".to_string()],
+            &tx,
+            &stream_map,
+            &mut reverse,
+        )
+        .await;
+
+        assert_eq!(subscribed.subscribed, ["t2", "t3"].map(String::from).into());
+        assert_eq!(subscribed.pending, HashMap::from([("t3".to_string(), 1)]));
+        assert_eq!(
+            *stream_map.read().unwrap(),
+            HashMap::from([("t2".to_string(), 2)])
+        );
+        assert_eq!(reverse, HashMap::from([(2, "t2".to_string())]));
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(WsClientMessage::Unsubscribe { terminal_ids }) if terminal_ids == ["t1"]
+        ));
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(WsClientMessage::Subscribe { terminal_ids }) if terminal_ids == ["t3"]
+        ));
+        assert!(rx.try_recv().is_err());
+    }
+
     #[derive(Default)]
     struct TestHandler {
         remove_all_calls: AtomicUsize,
@@ -1810,7 +3164,7 @@ mod tests {
         let local = config(LOCAL_DAEMON_CONNECTION_ID, unix_endpoint());
         let remote = config("user-remote", None);
         assert_eq!(ws_reconnect_max_attempts(&local), 3);
-        assert_eq!(ws_reconnect_max_attempts(&remote), 10);
+        assert_eq!(ws_reconnect_max_attempts(&remote), 8);
     }
 
     #[test]
@@ -1829,9 +3183,225 @@ mod tests {
         assert_eq!(ws_reconnect_backoff_secs(&remote, 1), 1);
         assert_eq!(ws_reconnect_backoff_secs(&remote, 2), 2);
         assert_eq!(ws_reconnect_backoff_secs(&remote, 3), 4);
-        assert_eq!(ws_reconnect_backoff_secs(&remote, 5), 16);
-        assert_eq!(ws_reconnect_backoff_secs(&remote, 6), 30);
-        assert_eq!(ws_reconnect_backoff_secs(&remote, 10), 30, "capped at 30s");
+        assert_eq!(ws_reconnect_backoff_secs(&remote, 4), 8);
+        assert_eq!(ws_reconnect_backoff_secs(&remote, 5), 10);
+        assert_eq!(ws_reconnect_backoff_secs(&remote, 10), 10, "capped at 10s");
+    }
+
+    #[test]
+    fn ws_reconnect_total_backoff_stays_around_a_minute() {
+        let remote = config("user-remote", None);
+        let total: u64 = (1..=ws_reconnect_max_attempts(&remote))
+            .map(|attempt| ws_reconnect_backoff_secs(&remote, attempt))
+            .sum();
+        assert_eq!(total, 55);
+    }
+
+    #[test]
+    fn reconnect_budget_runs_out_and_reset_restores_it() {
+        let mut budget = ReconnectBudget::new(2);
+        assert_eq!(budget.next_attempt(), Some(1));
+        assert_eq!(budget.next_attempt(), Some(2));
+        assert_eq!(budget.next_attempt(), None, "budget spent");
+
+        budget.reset();
+        assert_eq!(budget.next_attempt(), Some(1), "fresh budget after reset");
+    }
+
+    #[test]
+    fn liveness_probes_after_idle_then_declares_dead() {
+        let t0 = Instant::now();
+        let idle = Duration::from_secs(45);
+        let grace = Duration::from_secs(5);
+        let mut live = Liveness::new(t0, idle, grace);
+        assert_eq!(live.deadline(), t0 + idle);
+
+        let t1 = t0 + idle;
+        assert_eq!(live.on_deadline(t1), LivenessAction::SendProbe);
+        assert_eq!(live.deadline(), t1 + grace, "probe gets the short grace");
+        assert_eq!(live.on_deadline(t1 + grace), LivenessAction::Dead);
+    }
+
+    #[test]
+    fn liveness_inbound_answers_the_probe() {
+        let t0 = Instant::now();
+        let idle = Duration::from_secs(45);
+        let grace = Duration::from_secs(5);
+        let mut live = Liveness::new(t0, idle, grace);
+
+        let t1 = t0 + idle;
+        assert_eq!(live.on_deadline(t1), LivenessAction::SendProbe);
+        let t2 = t1 + Duration::from_secs(1);
+        live.on_inbound(t2);
+        assert_eq!(live.deadline(), t2 + idle);
+        assert_eq!(
+            live.on_deadline(t2 + idle),
+            LivenessAction::SendProbe,
+            "a fresh idle period probes again instead of dying"
+        );
+    }
+
+    #[test]
+    fn liveness_probe_request_shortens_the_deadline_only_when_quiet() {
+        let t0 = Instant::now();
+        let idle = Duration::from_secs(45);
+        let grace = Duration::from_secs(5);
+        let quiet = Duration::from_secs(2);
+        let mut live = Liveness::new(t0, idle, grace);
+
+        // Output just arrived: no probe needed.
+        assert!(!live.on_probe_request(t0 + Duration::from_secs(1), quiet));
+        assert_eq!(live.deadline(), t0 + idle);
+
+        // Back from background after 20s of silence: ping with a short deadline.
+        let t1 = t0 + Duration::from_secs(20);
+        assert!(live.on_probe_request(t1, quiet));
+        assert_eq!(live.deadline(), t1 + grace);
+        assert_eq!(live.on_deadline(t1 + grace), LivenessAction::Dead);
+    }
+
+    #[test]
+    fn session_control_signals_are_seen_by_a_busy_task() {
+        let control = SessionControl::new();
+        let mut kick = control.kick.subscribe();
+        let mut paused = control.paused.subscribe();
+        assert!(!kick.has_changed().unwrap());
+
+        // Sent while nobody is awaiting: still observed afterwards.
+        control.kick();
+        assert!(kick.has_changed().unwrap());
+        kick.borrow_and_update();
+        assert!(!kick.has_changed().unwrap());
+
+        control.set_paused(true);
+        assert!(*paused.borrow_and_update());
+        control.set_paused(false);
+        assert!(!*paused.borrow_and_update());
+    }
+
+    fn rt() -> tokio::runtime::Runtime {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap()
+    }
+
+    /// A server that accepts TCP but never answers the HTTP upgrade — the
+    /// shape of a half-dead NAT mapping or a stuck proxy. The dial must give
+    /// up at the deadline instead of hanging.
+    #[test]
+    fn ws_dial_times_out_when_the_upgrade_never_answers() {
+        rt().block_on(async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let _hold = tokio::spawn(async move {
+                let mut held = Vec::new();
+                while let Ok((socket, _)) = listener.accept().await {
+                    held.push(socket);
+                }
+            });
+            let mut cfg = config("blackhole", None);
+            cfg.port = port;
+
+            let started = Instant::now();
+            let result = dial_tcp_ws_within(
+                &cfg,
+                &crate::client::tls::new_observed(),
+                Duration::from_millis(300),
+            )
+            .await;
+
+            match result {
+                Err(SessionError::Transient(msg)) => assert!(msg.contains("timed out"), "{msg}"),
+                Err(SessionError::Auth(msg)) => {
+                    panic!("timeout must be transient, got auth: {msg}")
+                }
+                Ok(_) => panic!("blackhole must not connect"),
+            }
+            assert!(started.elapsed() < Duration::from_secs(3));
+        });
+    }
+
+    /// A non-routable address: SYNs go nowhere. Either the deadline fires or
+    /// the OS rejects the route immediately — never a two-minute hang.
+    #[test]
+    fn ws_dial_to_a_non_routable_address_is_bounded() {
+        rt().block_on(async {
+            let mut cfg = config("non-routable", None);
+            cfg.host = "10.255.255.1".to_string();
+            cfg.port = 19199;
+            let started = Instant::now();
+            let result = dial_tcp_ws_within(
+                &cfg,
+                &crate::client::tls::new_observed(),
+                Duration::from_millis(500),
+            )
+            .await;
+            assert!(matches!(result, Err(SessionError::Transient(_))));
+            assert!(started.elapsed() < Duration::from_secs(3));
+        });
+    }
+
+    #[test]
+    fn address_families_are_interleaved_starting_with_the_first() {
+        let v6a: std::net::SocketAddr = "[2001:db8::1]:1".parse().unwrap();
+        let v6b: std::net::SocketAddr = "[2001:db8::2]:1".parse().unwrap();
+        let v4a: std::net::SocketAddr = "192.0.2.1:1".parse().unwrap();
+        let v4b: std::net::SocketAddr = "192.0.2.2:1".parse().unwrap();
+        assert_eq!(
+            interleave_address_families(vec![v6a, v6b, v4a, v4b]),
+            vec![v6a, v4a, v6b, v4b]
+        );
+        assert_eq!(
+            interleave_address_families(vec![v4a, v4b, v6a]),
+            vec![v4a, v6a, v4b]
+        );
+        assert!(interleave_address_families(Vec::new()).is_empty());
+    }
+
+    /// The first address hangs (non-routable); the racer must still connect
+    /// through the second one shortly after the stagger.
+    #[test]
+    fn happy_eyeballs_skips_a_hanging_address() {
+        rt().block_on(async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let good = listener.local_addr().unwrap();
+            let _accept = tokio::spawn(async move {
+                let _ = listener.accept().await;
+            });
+            let hanging: std::net::SocketAddr = "10.255.255.1:19199".parse().unwrap();
+
+            let started = Instant::now();
+            let stream = tokio::time::timeout(
+                Duration::from_secs(5),
+                happy_eyeballs_connect(vec![hanging, good], Duration::from_millis(50)),
+            )
+            .await
+            .expect("racer must not wait for the hanging address")
+            .expect("second address connects");
+            assert_eq!(stream.peer_addr().unwrap(), good);
+            assert!(started.elapsed() < Duration::from_secs(2));
+        });
+    }
+
+    #[test]
+    fn happy_eyeballs_reports_failure_when_every_address_fails() {
+        rt().block_on(async {
+            // Bind then drop to get a port that refuses connections.
+            let closed = {
+                let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+                l.local_addr().unwrap()
+            };
+            let result =
+                happy_eyeballs_connect(vec![closed, closed], Duration::from_millis(50)).await;
+            assert!(result.is_err());
+            assert!(
+                happy_eyeballs_connect(Vec::new(), Duration::from_millis(50))
+                    .await
+                    .is_err()
+            );
+        });
     }
 
     /// The bearer token must not go out over a certificate this task has not
@@ -1860,8 +3430,13 @@ mod tests {
     }
 
     #[test]
-    fn plain_http_and_unix_transports_have_no_certificate_to_adopt() {
+    fn plain_http_has_no_certificate_to_adopt() {
         assert!(!needs_certificate_adoption(&tls_config(None), false));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_transport_has_no_certificate_to_adopt() {
         assert!(!needs_certificate_adoption(
             &config(LOCAL_DAEMON_CONNECTION_ID, unix_endpoint()),
             true
@@ -1996,6 +3571,8 @@ mod tests {
             spaces: Vec::new(),
             active_space: okena_core::spaces::default_space_id(),
             state_version: 1,
+            supports_start_page: false,
+            supports_command_tabs: false,
             projects: Vec::new(),
             focused_project_id: None,
             fullscreen_terminal: None,
@@ -2004,6 +3581,11 @@ mod tests {
             windows: Vec::new(),
             hooks: Vec::new(),
             extensions: Vec::new(),
+            claude_dialogs: Default::default(),
+            claude_sessions: Vec::new(),
+            claude_pr_links: Default::default(),
+            live_terminal_ids: Vec::new(),
+            terminal_attention: Default::default(),
         }));
 
         client.reconnect();

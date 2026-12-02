@@ -60,7 +60,7 @@ impl ShellCommandExt for ShellType {
                 cmd.arg(&wsl_path);
                 cmd
             }
-            ShellType::Custom { path, args } => {
+            ShellType::Custom { path, args } | ShellType::Program { path, args } => {
                 let mut cmd = CommandBuilder::new(path);
                 for arg in args {
                     cmd.arg(arg);

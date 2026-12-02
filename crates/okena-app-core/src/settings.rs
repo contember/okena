@@ -15,6 +15,11 @@ use okena_terminal::shell_config::ShellType;
 #[cfg(feature = "gpui")]
 use okena_theme::ThemeMode;
 #[cfg(feature = "gpui")]
+use okena_workspace::settings::{
+    MAX_FONT_SIZE, MAX_LINE_HEIGHT, MAX_TERMINAL_CLOSE_GRACE_SECS, MAX_UI_FONT_SIZE, MIN_FONT_SIZE,
+    MIN_LINE_HEIGHT, MIN_UI_FONT_SIZE,
+};
+#[cfg(feature = "gpui")]
 use okena_workspace::toast::ToastManager;
 
 /// Global settings wrapper for app-wide access
@@ -93,15 +98,45 @@ impl SettingsState {
         &self.settings
     }
 
+    setting_setter!(
+        set_show_active_terminal_title,
+        show_active_terminal_title,
+        bool
+    );
+
     // Generate all setters using the macro
-    setting_setter!(set_font_size, font_size, f32, 8.0, 48.0);
+    setting_setter!(set_font_size, font_size, f32, MIN_FONT_SIZE, MAX_FONT_SIZE);
     setting_setter!(set_font_family, font_family, String);
-    setting_setter!(set_line_height, line_height, f32, 1.0, 3.0);
-    setting_setter!(set_ui_font_size, ui_font_size, f32, 8.0, 24.0);
+    setting_setter!(
+        set_line_height,
+        line_height,
+        f32,
+        MIN_LINE_HEIGHT,
+        MAX_LINE_HEIGHT
+    );
+    setting_setter!(
+        set_ui_font_size,
+        ui_font_size,
+        f32,
+        MIN_UI_FONT_SIZE,
+        MAX_UI_FONT_SIZE
+    );
     setting_setter!(set_ui_font_family, ui_font_family, String);
-    setting_setter!(set_file_font_size, file_font_size, f32, 8.0, 24.0);
+    setting_setter!(
+        set_file_font_size,
+        file_font_size,
+        f32,
+        MIN_UI_FONT_SIZE,
+        MAX_UI_FONT_SIZE
+    );
     setting_setter!(set_file_font_family, file_font_family, String);
-    setting_setter!(set_file_line_height, file_line_height, f32, 1.0, 3.0);
+    setting_setter!(
+        set_file_line_height,
+        file_line_height,
+        f32,
+        MIN_LINE_HEIGHT,
+        MAX_LINE_HEIGHT
+    );
     /// Set the cursor style (Block, Bar, Underline)
     pub fn set_cursor_style(
         &mut self,
@@ -138,20 +173,53 @@ impl SettingsState {
         self.save_and_notify(cx);
     }
 
+    /// Show or hide the CPU/MEM readout in the status bar.
+    pub fn set_status_bar_show_metrics(&mut self, value: bool, cx: &mut Context<Self>) {
+        self.settings.status_bar.show_metrics = value;
+        self.save_and_notify(cx);
+    }
+
     setting_setter!(set_cursor_blink, cursor_blink, bool);
-    setting_setter!(set_scrollback_lines, scrollback_lines, u32, 100, 100000);
+    setting_setter!(
+        set_scrollback_lines,
+        scrollback_lines,
+        u32,
+        okena_terminal::terminal::MIN_SCROLLBACK_LINES,
+        okena_terminal::terminal::MAX_SCROLLBACK_LINES
+    );
     setting_setter!(
         set_terminal_close_grace_secs,
         terminal_close_grace_secs,
         u32,
         0,
-        60
+        MAX_TERMINAL_CLOSE_GRACE_SECS
     );
     setting_setter!(set_show_focused_border, show_focused_border, bool);
+    setting_setter!(
+        set_show_whats_new_after_update,
+        show_whats_new_after_update,
+        bool
+    );
+
+    /// Record the version whose What's New the user has seen. A no-op when
+    /// it is already recorded, so opening the overlay twice saves once.
+    pub fn set_whats_new_seen_version(&mut self, version: Option<String>, cx: &mut Context<Self>) {
+        if self.settings.whats_new_seen_version == version {
+            return;
+        }
+        self.settings.whats_new_seen_version = version;
+        self.save_and_notify(cx);
+    }
     setting_setter!(set_color_tinted_background, color_tinted_background, bool);
     setting_setter!(
         set_detached_overlays_by_default,
         detached_overlays_by_default,
+        bool
+    );
+    setting_setter!(set_cap_unfocused_window_fps, cap_unfocused_window_fps, bool);
+    setting_setter!(
+        set_hide_projects_without_terminals,
+        hide_projects_without_terminals,
         bool
     );
 
@@ -171,10 +239,23 @@ impl SettingsState {
         bool
     );
     setting_setter!(
+        set_show_terminal_name_when_inactive,
+        show_terminal_name_when_inactive,
+        bool
+    );
+    setting_setter!(
         set_auto_resume_agent_sessions,
         auto_resume_agent_sessions,
         bool
     );
+    setting_setter!(
+        set_expand_terminal_list_on_open,
+        expand_terminal_list_on_open,
+        bool
+    );
+    setting_setter!(set_claude_remote, claude_remote, bool);
+    setting_setter!(set_claude_remote_channel, claude_remote_channel, bool);
+    setting_setter!(set_ai_proxy_enabled, ai_proxy_enabled, bool);
     setting_setter!(
         set_terminal_ctrl_c_copies_selection,
         terminal_ctrl_c_copies_selection,
@@ -197,6 +278,11 @@ impl SettingsState {
     );
     setting_setter!(set_terminal_option_as_meta, terminal_option_as_meta, bool);
     setting_setter!(set_blame_visible, blame_visible, bool);
+    setting_setter!(
+        set_close_file_viewer_on_open_externally,
+        close_file_viewer_on_open_externally,
+        bool
+    );
 
     /// Master switch for native desktop notifications (opt-in).
     pub fn set_notifications_enabled(&mut self, value: bool, cx: &mut Context<Self>) {
@@ -226,8 +312,24 @@ impl SettingsState {
         self.save_and_notify(cx);
     }
     setting_setter!(set_min_column_width, min_column_width, f32, 100.0, 2000.0);
+    setting_setter!(set_min_tile_width, min_tile_width, f32, 100.0, 4000.0);
+    setting_setter!(set_min_tile_height, min_tile_height, f32, 100.0, 4000.0);
     setting_setter!(set_idle_timeout_secs, idle_timeout_secs, u32, 0, 300);
     /// Set the default shell type for new terminals
+    pub fn set_show_start_page(&mut self, value: bool, cx: &mut Context<Self>) {
+        self.settings.show_start_page = value;
+        self.save_and_notify(cx);
+    }
+
+    pub fn set_start_page_buttons(
+        &mut self,
+        buttons: Vec<okena_workspace::settings::StartPageButton>,
+        cx: &mut Context<Self>,
+    ) {
+        self.settings.start_page_buttons = buttons;
+        self.save_and_notify(cx);
+    }
+
     pub fn set_default_shell(&mut self, value: ShellType, cx: &mut Context<Self>) {
         self.settings.default_shell = value;
         self.save_and_notify(cx);
@@ -296,6 +398,130 @@ impl SettingsState {
     /// Set sidebar auto-hide mode
     pub fn set_sidebar_auto_hide(&mut self, value: bool, cx: &mut Context<Self>) {
         self.settings.sidebar.auto_hide = value;
+        self.save_and_notify(cx);
+    }
+
+    /// Set how remote projects are laid out in the sidebar.
+    pub fn set_sidebar_remote_layout(
+        &mut self,
+        value: crate::workspace::settings::RemoteSidebarLayout,
+        cx: &mut Context<Self>,
+    ) {
+        self.settings.sidebar.remote_layout = value;
+        self.save_and_notify(cx);
+    }
+
+    /// Set how the sidebar shows host CPU / memory.
+    pub fn set_sidebar_host_stats(
+        &mut self,
+        value: crate::workspace::settings::HostStatsStyle,
+        cx: &mut Context<Self>,
+    ) {
+        self.settings.sidebar.host_stats = value;
+        self.save_and_notify(cx);
+    }
+
+    /// Set what the ring before a worktree row shows.
+    pub fn set_sidebar_worktree_marker(
+        &mut self,
+        value: crate::workspace::settings::WorktreeMarker,
+        cx: &mut Context<Self>,
+    ) {
+        self.settings.sidebar.worktree_marker = value;
+        self.save_and_notify(cx);
+    }
+
+    /// Show or hide the family guide in the sidebar.
+    pub fn set_sidebar_worktree_guide(&mut self, value: bool, cx: &mut Context<Self>) {
+        self.settings.sidebar.worktree_guide = value;
+        self.save_and_notify(cx);
+    }
+
+    /// Show or hide the bell on worktree rows whose terminals need attention.
+    pub fn set_sidebar_worktree_attention(&mut self, value: bool, cx: &mut Context<Self>) {
+        self.settings.sidebar.worktree_attention = value;
+        self.save_and_notify(cx);
+    }
+
+    /// Switch the status board feature on or off.
+    pub fn set_status_board_enabled(&mut self, value: bool, cx: &mut Context<Self>) {
+        self.settings.status_board.enabled = value;
+        self.save_and_notify(cx);
+    }
+
+    /// Replace the status board columns wholesale.
+    pub fn set_status_board_columns(
+        &mut self,
+        columns: Vec<crate::workspace::settings::BoardColumn>,
+        cx: &mut Context<Self>,
+    ) {
+        self.settings.status_board.columns = columns;
+        self.save_and_notify(cx);
+    }
+
+    /// Append a column named `name` and return its id.
+    pub fn add_status_board_column(&mut self, name: &str, cx: &mut Context<Self>) -> String {
+        let id = self.settings.status_board.add_column(name);
+        self.save_and_notify(cx);
+        id
+    }
+
+    /// Rename a column, keeping its id (and every project's status).
+    pub fn rename_status_board_column(&mut self, id: &str, name: String, cx: &mut Context<Self>) {
+        if self.settings.status_board.rename_column(id, name) {
+            self.save_and_notify(cx);
+        }
+    }
+
+    /// Recolour a column.
+    pub fn set_status_board_column_color(
+        &mut self,
+        id: &str,
+        color: okena_core::theme::FolderColor,
+        cx: &mut Context<Self>,
+    ) {
+        if self.settings.status_board.set_column_color(id, color) {
+            self.save_and_notify(cx);
+        }
+    }
+
+    /// Recolour the "No status" group.
+    pub fn set_status_board_no_status_color(
+        &mut self,
+        color: okena_core::theme::FolderColor,
+        cx: &mut Context<Self>,
+    ) {
+        if self.settings.status_board.no_status_color == color {
+            return;
+        }
+        self.settings.status_board.no_status_color = color;
+        self.save_and_notify(cx);
+    }
+
+    /// Remove a column. Projects in it keep their status id and render as
+    /// unassigned until they are re-sorted.
+    pub fn remove_status_board_column(&mut self, id: &str, cx: &mut Context<Self>) {
+        if self.settings.status_board.remove_column(id) {
+            self.save_and_notify(cx);
+        }
+    }
+
+    /// Move a column, or "No status" (`None`), one step up (`-1`) or down
+    /// (`1`) in the board order the settings list shows.
+    pub fn step_status_board_entry(
+        &mut self,
+        id: Option<&str>,
+        delta: i32,
+        cx: &mut Context<Self>,
+    ) {
+        if self.settings.status_board.step_in_board_order(id, delta) {
+            self.save_and_notify(cx);
+        }
+    }
+
+    /// Set whether the sidebar shows the cross-project AGENTS section.
+    pub fn set_sidebar_show_agents(&mut self, value: bool, cx: &mut Context<Self>) {
+        self.settings.sidebar.show_agents = value;
         self.save_and_notify(cx);
     }
 
@@ -418,7 +644,7 @@ impl SettingsState {
         self.save_and_notify(cx);
     }
 
-    // Note: diff_view_mode and diff_ignore_whitespace are managed via
+    // Note: diff_view_mode, diff_ignore_whitespace and diff_wrap_lines are managed via
     // ExtensionSettingsStore ("git" namespace). Changes are written back
     // to AppSettings fields by the store's setter callback in main.rs.
 
@@ -684,6 +910,18 @@ impl SettingsState {
     /// Set worktree default delete branch
     pub fn set_worktree_default_delete_branch(&mut self, value: bool, cx: &mut Context<Self>) {
         self.settings.worktree.default_delete_branch = value;
+        self.save_and_notify(cx);
+    }
+
+    /// Set whether worktrees created outside Okena are added to the sidebar
+    pub fn set_worktree_auto_track(&mut self, value: bool, cx: &mut Context<Self>) {
+        self.settings.worktree.auto_track = value;
+        self.save_and_notify(cx);
+    }
+
+    /// Set whether focusing a project also shows its hidden worktrees
+    pub fn set_worktree_show_hidden_when_focused(&mut self, value: bool, cx: &mut Context<Self>) {
+        self.settings.worktree.show_hidden_when_focused = value;
         self.save_and_notify(cx);
     }
 

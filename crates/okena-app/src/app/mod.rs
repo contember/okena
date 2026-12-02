@@ -3,6 +3,9 @@ mod detached_terminals;
 mod extras;
 mod local_build;
 mod notifications;
+mod presentation_requests;
+mod title_repaints;
+mod update_restart;
 
 pub use detached_overlays::open_detached_overlay;
 
@@ -12,11 +15,28 @@ use crate::views::window::{
 };
 use crate::workspace::state::{GlobalWorkspace, WindowId, Workspace, WorkspaceData};
 use gpui::*;
-use okena_ui::activity_repaint::{ActivityRepaintBatch, ActivityRepaintThrottle};
+use okena_ui::activity_repaint::{
+    ActivityRepaintBatch, ActivityRepaintThrottle, PacedFrame, WindowRepaintPacer,
+};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
+
+/// What every okena window is opened with before its own options.
+///
+/// Okena paces frames itself: terminal activity in `present_paced_repaints`,
+/// unfocused windows and one-line rewrites through `WindowRepaintPacer`. GPUI Fast's own caps for
+/// inactive windows, low-power mode and thermal pressure are turned off, so a
+/// focused window keeps the cadence terminal output arrives at.
+pub fn base_window_options() -> WindowOptions {
+    WindowOptions {
+        inactive_frame_interval: None,
+        low_power_frame_interval: None,
+        thermal_frame_interval: None,
+        ..Default::default()
+    }
+}
 
 /// Repaint-only terminal activity is limited to one app-wide presentation frame.
 /// A ~50 FPS terminal scene keeps interactive output responsive without allowing
@@ -26,6 +46,32 @@ const TERMINAL_ACTIVITY_REPAINT_INTERVAL: Duration = Duration::from_millis(20);
 /// Sidebar state does not need terminal-scene frame rates. Preserve the first
 /// activity edge, then coalesce sustained and trailing updates to ~4 FPS.
 const SIDEBAR_ACTIVITY_REPAINT_INTERVAL: Duration = Duration::from_millis(250);
+/// Terminal frame interval for windows without OS focus while
+/// `cap_unfocused_window_fps` is on (10 FPS).
+const UNFOCUSED_WINDOW_REPAINT_INTERVAL: Duration = Duration::from_millis(100);
+/// Terminal frame interval while a pane's output only rewrites one line in
+/// place, as a spinner or progress line does (25 FPS). The first frame of a
+/// burst and the echo of user input are not delayed.
+const SINGLE_LINE_REWRITE_REPAINT_INTERVAL: Duration = Duration::from_millis(40);
+
+/// Panes paced as one-line rewrites in a frame.
+enum Rewrites {
+    /// A regular frame: terminals whose output since their last frame was one.
+    Terminals(HashSet<String>),
+    /// A flush: the panes that were deferred as one.
+    Panes(HashSet<(String, WindowId)>),
+}
+
+impl Rewrites {
+    fn contains(&self, terminal_id: &String, window: Option<WindowId>) -> bool {
+        match self {
+            Self::Terminals(terminals) => terminals.contains(terminal_id),
+            Self::Panes(panes) => {
+                window.is_some_and(|window| panes.contains(&(terminal_id.clone(), window)))
+            }
+        }
+    }
+}
 
 #[derive(Default)]
 struct WindowLayoutSaveTracker {
@@ -214,14 +260,20 @@ pub struct Okena {
     /// Independent, lower-frequency presentation stream for sidebar activity
     /// indicators and activity ordering. Terminal panes retain their 20 ms path.
     sidebar_activity_repaints: ActivityRepaintThrottle,
-    /// Sender handed to desktop-notification threads. When a user clicks an
-    /// XDG notification, the thread sends a `NotificationJump` here and the
-    /// click loop focuses the originating pane. See `app/notifications.rs`.
+    /// Paces terminal repaints of windows without OS focus while
+    /// `cap_unfocused_window_fps` is on and of panes that only rewrite one
+    /// line, and holds the panes it deferred.
+    repaint_pacer: WindowRepaintPacer<WindowId, String>,
+    pending_title_repaints: title_repaints::PendingTitleRepaints<WindowId>,
+    /// Native notification clicks are routed to the originating pane on the UI thread.
     notification_jump_tx: async_channel::Sender<notifications::NotificationJump>,
     /// Child this GUI spawned, retained for owner-checked recovery fallback.
     spawned_daemon: Option<std::process::Child>,
     /// A rebuilt successor already owns the daemon; quitting must not shut it down.
     preserve_daemon_on_quit: bool,
+    /// Single-flight guard for the relaunch into an update: a repeated restart
+    /// push must not start a second successor.
+    relaunching_for_update: bool,
     /// Single-flight guard for the local-daemon recovery task: set while a
     /// recovery loop runs so repeat `LocalConnectionFailed` events don't stack
     /// up parallel recoveries (each would re-run `ensure_local_daemon`).
@@ -247,6 +299,46 @@ fn mirrored_settings(settings: &crate::workspace::persistence::AppSettings) -> s
     })
 }
 
+/// Record the running version as seen, posting the one-time post-update toast
+/// first when it is due — see
+/// `okena_ext_updater::whats_new::whats_new_nudge` for the rules.
+fn nudge_whats_new(cx: &mut App) {
+    use crate::workspace::toast::{Toast, ToastAction, ToastActionStyle, ToastManager};
+    use okena_ext_updater::whats_new::{Nudge, whats_new_nudge};
+
+    let Some(running) = cx
+        .try_global::<okena_ext_updater::GlobalUpdateInfo>()
+        .map(|global| global.0.app_version())
+    else {
+        return;
+    };
+    let settings = crate::settings::settings_entity(cx);
+    let (seen, enabled) = {
+        let settings = &settings.read(cx).settings;
+        (
+            settings.whats_new_seen_version.clone(),
+            settings.show_whats_new_after_update,
+        )
+    };
+    match whats_new_nudge(seen.as_deref(), &running, enabled) {
+        Nudge::Nothing => return,
+        Nudge::RecordOnly => {}
+        Nudge::Toast => ToastManager::post(
+            Toast::info(format!("Okena v{running} — see what's new"))
+                .with_ttl(Duration::from_secs(30))
+                .with_actions(vec![ToastAction::new(
+                    crate::soft_close::WHATS_NEW_OPEN_ACTION,
+                    "What's new",
+                    ToastActionStyle::Primary,
+                )]),
+            cx,
+        ),
+    }
+    settings.update(cx, |state, cx| {
+        state.set_whats_new_seen_version(Some(running), cx);
+    });
+}
+
 impl Okena {
     pub fn new(
         workspace_data: WorkspaceData,
@@ -258,9 +350,18 @@ impl Okena {
         // Create workspace entity. The GUI is always a thin daemon client: the
         // daemon owns persistence + the instance lock and is the single writer,
         // so the GUI's `Workspace` is a pure mirror with no autosave.
+        let (show_hidden_worktrees_when_focused, hide_projects_without_terminals) = {
+            let settings = &crate::settings::settings_entity(cx).read(cx).settings;
+            (
+                settings.worktree.show_hidden_when_focused,
+                settings.hide_projects_without_terminals,
+            )
+        };
         let workspace = cx.new(|_cx| {
             let mut workspace = Workspace::new(workspace_data);
             workspace.seed_client_project_layouts(client_project_layouts);
+            workspace.set_show_hidden_worktrees_when_focused(show_hidden_worktrees_when_focused);
+            workspace.set_hide_projects_without_terminals(hide_projects_without_terminals);
             workspace
         });
         cx.set_global(GlobalWorkspace(workspace.clone()));
@@ -295,8 +396,19 @@ impl Okena {
 
         // Create remote connection manager and wire to main window
         let remote_manager = cx.new(|cx| RemoteConnectionManager::new(terminals.clone(), cx));
+        let extension_manager = remote_manager.downgrade();
+        cx.set_global(okena_extensions::ExtensionActions::new(
+            move |connection_id, action, cx| {
+                let Some(manager) = extension_manager.upgrade() else {
+                    return gpui::Task::ready(Err("Daemon connection is unavailable".into()));
+                };
+                manager.update(cx, |manager, cx| {
+                    manager.send_action_with_result(connection_id, action, cx)
+                })
+            },
+        ));
         main_window.update(cx, |rv, cx| {
-            rv.set_remote_manager(remote_manager.clone(), cx);
+            rv.set_remote_manager(remote_manager.clone(), window, cx);
         });
 
         // Register the implicit, trusted loopback connection to our local
@@ -349,9 +461,12 @@ impl Okena {
             last_settings_sent: mirrored_settings(&crate::settings::settings(cx)),
             terminal_activity_repaints: ActivityRepaintBatch::default(),
             sidebar_activity_repaints: ActivityRepaintThrottle::default(),
+            repaint_pacer: WindowRepaintPacer::new(),
+            pending_title_repaints: Default::default(),
             notification_jump_tx,
             spawned_daemon,
             preserve_daemon_on_quit: false,
+            relaunching_for_update: false,
             recovering: Arc::new(AtomicBool::new(false)),
             quitting: Arc::new(AtomicBool::new(false)),
             pending_extra_forgets: extras::PendingExtraForgets::default(),
@@ -375,6 +490,28 @@ impl Okena {
             }
         })
         .detach();
+
+        // Keep the workspace's copies of `worktree.show_hidden_when_focused`
+        // and `hide_projects_without_terminals` in step with settings — both
+        // local edits and ones the daemon pushes — so every window's
+        // visible-project set follows the toggles live.
+        {
+            let workspace = workspace.clone();
+            let settings = crate::settings::settings_entity(cx);
+            cx.observe(&settings, move |_this, settings, cx| {
+                let settings = &settings.read(cx).settings;
+                let show = settings.worktree.show_hidden_when_focused;
+                let hide_empty = settings.hide_projects_without_terminals;
+                workspace.update(cx, |ws, cx| {
+                    let show_changed = ws.set_show_hidden_worktrees_when_focused(show);
+                    let hide_changed = ws.set_hide_projects_without_terminals(hide_empty);
+                    if show_changed || hide_changed {
+                        cx.notify();
+                    }
+                });
+            })
+            .detach();
+        }
 
         // Fire OS notifications for remote (daemon-served) terminals. Their PTY
         // output never reaches the local PTY event loop above — it arrives over
@@ -408,7 +545,64 @@ impl Okena {
             .detach();
         }
 
+        // Agent usage: the daemon polls Claude Code / Codex. Mirror its
+        // snapshot into the global the usage widgets read, and route their
+        // refresh requests (popover opened) and pool history reads back to
+        // the daemons.
+        {
+            let store = okena_usage::GlobalDaemonUsage::entity(cx);
+            let weak_manager = remote_manager.downgrade();
+            let history_manager = remote_manager.downgrade();
+            store.update(cx, |store, _| {
+                store.set_refresh(std::rc::Rc::new(move |provider, cx: &mut App| {
+                    weak_manager.upgrade().is_some_and(|manager| {
+                        manager.read(cx).request_usage_refresh(
+                            okena_transport::client::LOCAL_DAEMON_CONNECTION_ID,
+                            Some(provider),
+                        )
+                    })
+                }));
+                store.set_pool_history(std::rc::Rc::new(
+                    move |connection_id, account_id, cx: &mut App| {
+                        let Some(manager) = history_manager.upgrade() else {
+                            return gpui::Task::ready(Err(
+                                "Daemon connection is unavailable".into()
+                            ));
+                        };
+                        manager.update(cx, |manager, cx| {
+                            manager.pool_account_history(connection_id, account_id, cx)
+                        })
+                    },
+                ));
+            });
+        }
+
+        // The first start after an update gets a one-time toast that opens
+        // What's New; a fresh install only records the running version.
+        // Placed after the settings subscription above so the recorded version
+        // reaches the daemon (the action queue holds it until the loopback
+        // connection is up).
+        nudge_whats_new(cx);
+
         cx.subscribe(&remote_manager, |this, _rm, event, cx| match event {
+            RemoteManagerEvent::TerminalTitlesChanged(ids) => {
+                // Only windows showing the terminal; others would spend a paced
+                // frame slot and a flush timer on nothing.
+                for view in std::iter::once(&this.main_window).chain(this.extra_windows.values()) {
+                    let view = view.read(cx);
+                    let shown: Vec<String> = ids
+                        .iter()
+                        .filter(|id| view.shows_terminal(id, cx))
+                        .cloned()
+                        .collect();
+                    if !shown.is_empty() {
+                        this.pending_title_repaints
+                            .queue([view.window_id()], &shown);
+                    }
+                }
+                // The pump emits TerminalActivity for these IDs immediately
+                // afterwards. Schedule only there to avoid a duplicate frame.
+            }
             RemoteManagerEvent::TerminalActivity(terminal_ids) => {
                 if !terminal_ids.is_empty() {
                     for terminal_id in terminal_ids {
@@ -435,12 +629,66 @@ impl Okena {
                 terminal_id,
                 window,
             } => {
-                this.jump_to_terminal(project_id, terminal_id, window.as_deref(), cx);
+                let expand_terminal_list = crate::settings::settings_entity(cx)
+                    .read(cx)
+                    .settings
+                    .expand_terminal_list_on_open;
+                this.jump_to_terminal(
+                    project_id,
+                    terminal_id,
+                    *window,
+                    Some(expand_terminal_list),
+                    cx,
+                );
+            }
+            RemoteManagerEvent::ProjectVisibilityRequested {
+                project_id,
+                show,
+                window,
+            } => {
+                this.apply_project_visibility_request(project_id, *show, *window, cx);
+            }
+            RemoteManagerEvent::FullscreenRequested {
+                project_id,
+                terminal_id,
+                window,
+            } => {
+                this.apply_fullscreen_request(project_id, terminal_id.as_deref(), *window, cx);
+            }
+            RemoteManagerEvent::ProjectPlacementRequested { project_id, window } => {
+                let window = *window;
+                this.workspace.update(cx, |ws, cx| {
+                    ws.request_project_placement(window, project_id, cx);
+                });
+            }
+            RemoteManagerEvent::ProjectLayoutRequested { mode, window } => {
+                this.apply_project_layout_request(*mode, *window, cx);
+            }
+            RemoteManagerEvent::StatusLanesRequested {
+                project_id,
+                on,
+                window,
+            } => {
+                this.apply_status_lanes_request(project_id, *on, *window, cx);
+            }
+            RemoteManagerEvent::OverviewStatusLanesRequested { on, window } => {
+                this.apply_overview_status_lanes_request(*on, *window, cx);
+            }
+            RemoteManagerEvent::AppRestartRequested(request) => {
+                this.relaunch_for_update(request.clone(), cx);
             }
             // Local daemon connection dead-ended — re-run discovery/ensure so
             // the GUI recovers instead of staying wedged on a dead socket.
             RemoteManagerEvent::LocalConnectionFailed => {
                 this.recover_local_daemon(cx);
+            }
+            // Every host's usage is mirrored per connection; the widgets'
+            // main snapshot stays the desktop's own daemon.
+            RemoteManagerEvent::UsageChanged { connection_id } => {
+                this.sync_host_usage(connection_id, cx);
+                if connection_id == okena_transport::client::LOCAL_DAEMON_CONNECTION_ID {
+                    this.sync_daemon_usage(cx);
+                }
             }
             RemoteManagerEvent::SettingsChanged(settings) => {
                 // Initial/reconnected daemon snapshots also restore the
@@ -579,7 +827,7 @@ impl Okena {
             let last_saved_version = Arc::new(AtomicU64::new(0));
             let workspace_for_save = workspace.clone();
             let window_layout_saves = window_layout_saves.clone();
-            cx.observe(&workspace, move |_this, ws_entity, cx| {
+            cx.observe(&workspace, move |this, ws_entity, cx| {
                 let current_version = ws_entity.read(cx).data_version();
                 if current_version == last_saved_version.load(Ordering::Relaxed) {
                     return;
@@ -590,9 +838,13 @@ impl Okena {
                 let last_saved = last_saved_version.clone();
                 let workspace = workspace_for_save.clone();
                 let window_layout_saves = window_layout_saves.clone();
+                let quitting = this.quitting.clone();
                 cx.spawn(async move |_, cx| {
                     smol::Timer::after(Duration::from_millis(500)).await;
-                    if save_pending.swap(false, Ordering::Relaxed) {
+                    // Quit already captured the layout before disconnecting the daemon.
+                    if !quitting.load(Ordering::SeqCst)
+                        && save_pending.swap(false, Ordering::Relaxed)
+                    {
                         let (data, project_layouts, version) = cx.update(|cx| {
                             let ws = workspace.read(cx);
                             (
@@ -655,6 +907,7 @@ impl Okena {
         // the `gh` PR/CI fan-out to it. See `publish_visible_projects`.
         cx.observe(&workspace, |this, _workspace, cx| {
             this.publish_visible_projects(cx);
+            this.publish_windows(cx);
         })
         .detach();
 
@@ -706,6 +959,46 @@ impl Okena {
             manager.publish_visible_projects(&visible)
         });
         self.sync_hidden_project_scrollback(&visible, cx);
+    }
+
+    /// Declare this client's open windows to every connection, so `okena ls`
+    /// lists them and `--window` resolves to them. Windows are client-owned;
+    /// the daemon otherwise only knows its synthetic main window.
+    pub(super) fn publish_windows(&self, cx: &mut Context<Self>) {
+        let active = self.active_window_id(cx);
+        let ws = self.workspace.read(cx);
+        let open = std::iter::once(WindowId::Main).chain(
+            ws.data()
+                .extra_windows
+                .iter()
+                .map(|w| WindowId::Extra(w.id))
+                .filter(|id| self.extra_windows.contains_key(id)),
+        );
+        let windows: Vec<okena_core::api::ApiWindow> = open
+            .map(|id| okena_core::api::ApiWindow {
+                id: id.to_wire(),
+                kind: if id == WindowId::Main {
+                    "main"
+                } else {
+                    "extra"
+                }
+                .to_string(),
+                active: active == Some(id),
+                focused_project_id: None,
+                focused_terminal_id: None,
+                fullscreen: None,
+                visible_project_ids: ws
+                    .visible_projects(id, None, false)
+                    .iter()
+                    .map(|p| p.id.clone())
+                    .collect(),
+                folder_filter: None,
+                bounds: None,
+                sidebar_open: None,
+            })
+            .collect();
+        self.remote_manager
+            .update(cx, |manager, _cx| manager.publish_windows(&windows));
     }
 
     /// Free the scrollback of terminals in projects no window is showing, and
@@ -791,7 +1084,7 @@ impl Okena {
             .queue_activity(terminal_ids.iter().cloned(), input_response_ids);
         if !decision.immediate.is_empty() {
             let immediate_ids: Vec<_> = decision.immediate.into_iter().collect();
-            self.present_terminal_activity_repaints(&immediate_ids, cx);
+            self.present_terminal_activity_repaints(&immediate_ids, false, cx);
         }
         if !decision.start_timer {
             return;
@@ -809,7 +1102,7 @@ impl Okena {
                             return false;
                         };
                         let terminal_ids: Vec<_> = terminal_ids.into_iter().collect();
-                        this.present_terminal_activity_repaints(&terminal_ids, cx);
+                        this.present_terminal_activity_repaints(&terminal_ids, true, cx);
                         true
                     })
                     .unwrap_or(false);
@@ -821,9 +1114,47 @@ impl Okena {
         .detach();
     }
 
+    /// `pace_rewrites`: a sustained-activity frame, where panes that only
+    /// rewrite one line present at 25 FPS. Leading edges and input echoes don't.
     fn present_terminal_activity_repaints(
         &mut self,
         terminal_ids: &[String],
+        pace_rewrites: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let rewrites: HashSet<String> = {
+            let registry = self.terminals.lock();
+            terminal_ids
+                .iter()
+                .filter(|terminal_id| {
+                    // Always taken, so the next frame sees only newer output.
+                    registry
+                        .get(*terminal_id)
+                        .is_some_and(|terminal| terminal.take_single_line_rewrite())
+                        && pace_rewrites
+                })
+                .cloned()
+                .collect()
+        };
+        let frame = self.repaint_pacer.frame(Instant::now());
+        self.present_paced_repaints(
+            terminal_ids,
+            frame,
+            None,
+            &Rewrites::Terminals(rewrites),
+            cx,
+        );
+        self.queue_sidebar_activity_repaint(cx);
+    }
+
+    /// `activated` names a window that just gained focus. `rewrites`: panes
+    /// paced as one-line rewrites in this frame.
+    fn present_paced_repaints(
+        &mut self,
+        terminal_ids: &[String],
+        mut frame: PacedFrame<WindowId, String>,
+        activated: Option<WindowId>,
+        rewrites: &Rewrites,
         cx: &mut Context<Self>,
     ) {
         for terminal_id in terminal_ids {
@@ -831,18 +1162,99 @@ impl Okena {
         }
 
         // Terminal content keeps the ~50 FPS activity cadence for interactive
-        // output. Sidebar activity is queued independently below.
+        // output, except in unfocused windows while the 10 FPS cap is on and
+        // for one-line rewrites (25 FPS).
+        let cap_unfocused = crate::settings::settings_entity(cx)
+            .read(cx)
+            .settings
+            .cap_unfocused_window_fps;
+        // On X11 `cx.active_window()` still names no window while the newly
+        // focused one reports its activation.
+        let active_window = if cap_unfocused {
+            activated.or_else(|| self.active_window_id(cx))
+        } else {
+            None
+        };
+        let interval = |terminal_id: &String, window: Option<WindowId>| {
+            if cap_unfocused && window.is_some_and(|w| Some(w) != active_window) {
+                Some(UNFOCUSED_WINDOW_REPAINT_INTERVAL)
+            } else if rewrites.contains(terminal_id, window) {
+                Some(SINGLE_LINE_REWRITE_REPAINT_INTERVAL)
+            } else {
+                None
+            }
+        };
+        let pacer = &self.repaint_pacer;
         let repaint_stats = {
             let mut registry = content_pane_registry().lock();
-            request_registered_content_pane_repaints(&mut registry, terminal_ids, cx)
+            request_registered_content_pane_repaints(
+                &mut registry,
+                terminal_ids,
+                cx,
+                |terminal_id, window| {
+                    pacer.admit(
+                        &mut frame,
+                        terminal_id,
+                        window,
+                        interval(terminal_id, window),
+                    )
+                },
+            )
         };
+        // Use the same frame as content panes, including deferred title-only
+        // updates for inactive tabs that have no registered content pane.
+        for view in std::iter::once(&self.main_window).chain(self.extra_windows.values()) {
+            let window_id = view.read(cx).window_id();
+            let titles = self
+                .pending_title_repaints
+                .take_admitted(window_id, terminal_ids, |id| {
+                    pacer.admit(
+                        &mut frame,
+                        id,
+                        Some(window_id),
+                        interval(id, Some(window_id)),
+                    )
+                });
+            if !titles.is_empty() {
+                view.update(cx, |view, cx| view.refresh_terminal_titles(&titles, cx));
+            }
+        }
+        if let Some(deadline) = self.repaint_pacer.finish_frame(frame) {
+            self.arm_deferred_flush(deadline, cx);
+        }
         okena_core::render_probe::terminal_activity_frame(
             terminal_ids.len(),
             repaint_stats.terminals,
             repaint_stats.panes,
         );
+    }
 
-        self.queue_sidebar_activity_repaint(cx);
+    /// Present the deferred panes at `deadline`, unless a
+    /// timer with an earlier deadline or an activation flush took over.
+    fn arm_deferred_flush(&mut self, deadline: Instant, cx: &mut Context<Self>) {
+        cx.spawn(async move |this: WeakEntity<Self>, cx| {
+            cx.background_executor()
+                .timer(deadline.saturating_duration_since(Instant::now()))
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if this.repaint_pacer.is_flush_current(deadline) {
+                    this.flush_deferred_repaints(None, cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Present every deferred pane now; one whose window is
+    /// still not due is deferred again.
+    fn flush_deferred_repaints(&mut self, activated: Option<WindowId>, cx: &mut Context<Self>) {
+        let (frame, terminal_ids) = self.repaint_pacer.start_flush(Instant::now());
+        if !terminal_ids.is_empty() {
+            // A rewrite deferred to its 25 FPS slot stays paced at it, so the
+            // flush records the frame and a later tick measures from it.
+            let rewrites = Rewrites::Panes(frame.deferred_at(SINGLE_LINE_REWRITE_REPAINT_INTERVAL));
+            self.present_paced_repaints(&terminal_ids, frame, activated, &rewrites, cx);
+        }
     }
 
     fn queue_sidebar_activity_repaint(&mut self, cx: &mut Context<Self>) {
@@ -984,6 +1396,55 @@ impl Okena {
         // should hold just did — clear the memo so the sync actually runs.
         self.scrollback_visible_projects.lock().take();
         self.publish_visible_projects(cx);
+    }
+
+    /// Copy the local daemon's usage snapshot into the widgets' global. When
+    /// that daemon is reached over the network rather than this machine's
+    /// socket/loopback, label the numbers with its name.
+    fn sync_daemon_usage(&self, cx: &mut Context<Self>) {
+        let (usage, source_label) = {
+            let manager = self.remote_manager.read(cx);
+            let id = okena_transport::client::LOCAL_DAEMON_CONNECTION_ID;
+            let usage = manager.usage(id).cloned();
+            let source_label = manager
+                .connections()
+                .into_iter()
+                .find(|(config, _, _)| config.id == id)
+                .and_then(|(config, _, _)| {
+                    let on_this_machine = config.local_endpoint.is_some()
+                        || config
+                            .host
+                            .parse::<std::net::IpAddr>()
+                            .is_ok_and(|ip| ip.is_loopback())
+                        || config.host.eq_ignore_ascii_case("localhost");
+                    (!on_this_machine).then(|| SharedString::from(config.name.clone()))
+                });
+            (usage, source_label)
+        };
+        let store = okena_usage::GlobalDaemonUsage::entity(cx);
+        store.update(cx, |store, cx| {
+            store.set_source_label(source_label, cx);
+            store.set_usage(usage, cx);
+        });
+    }
+
+    /// Copy one connection's usage snapshot into the widgets' per-host store;
+    /// a removed or dead connection has none, which clears its entry.
+    fn sync_host_usage(&self, connection_id: &str, cx: &mut Context<Self>) {
+        let (usage, host_name) = {
+            let manager = self.remote_manager.read(cx);
+            let host_name = manager
+                .connections()
+                .into_iter()
+                .find(|(config, _, _)| config.id == connection_id)
+                .map(|(config, _, _)| config.name.clone())
+                .unwrap_or_default();
+            (manager.usage(connection_id).cloned(), host_name)
+        };
+        let store = okena_usage::GlobalDaemonUsage::entity(cx);
+        store.update(cx, |store, cx| {
+            store.set_host_usage(connection_id, &host_name, usage, cx);
+        });
     }
 
     fn sync_system_appearance(&self, cx: &mut Context<Self>) {

@@ -531,6 +531,7 @@ mod tests {
 
     fn pr(state: PrState, readiness: PrReadiness) -> PrInfo {
         PrInfo {
+            merge_queue: None,
             url: "https://github.com/o/r/pull/1".into(),
             state,
             number: 1,

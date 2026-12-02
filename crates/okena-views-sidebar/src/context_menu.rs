@@ -11,7 +11,7 @@ use okena_workspace::state::{WindowId, Workspace};
 /// Pick the hide/show menu label given (a) whether any extra windows exist and
 /// (b) whether the project is currently hidden in the window hosting the menu.
 ///
-/// ADR `docs/decisions/0002-window-as-viewport.md` (no cross-window ops)
+/// ADR `docs/decisions/0002-window-as-viewport.md`
 /// criteria 1 + 2: single-window users keep the legacy "Hide Project" /
 /// "Show Project" labels (no learning tax — user story 30); when at least one
 /// extra window exists the per-window scope becomes explicit via
@@ -30,9 +30,37 @@ pub(crate) fn hide_project_menu_label(
     }
 }
 
+/// A window offered as a "Move to window" target: positional name (windows
+/// are not named, ADR-0002) plus the projects it shows, so it can be told apart.
+pub(crate) fn move_target_label(window_name: &str, project_names: &[&str]) -> String {
+    const SHOWN: usize = 3;
+    match project_names {
+        [] => format!("{window_name} (empty)"),
+        names if names.len() <= SHOWN => format!("{window_name}: {}", names.join(", ")),
+        names => format!(
+            "{window_name}: {} +{}",
+            names[..SHOWN].join(", "),
+            names.len() - SHOWN
+        ),
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::hide_project_menu_label;
+    use super::{hide_project_menu_label, move_target_label};
+
+    #[test]
+    fn move_target_label_lists_shown_projects() {
+        assert_eq!(move_target_label("Window 2", &[]), "Window 2 (empty)");
+        assert_eq!(
+            move_target_label("Main window", &["api", "web"]),
+            "Main window: api, web"
+        );
+        assert_eq!(
+            move_target_label("Window 3", &["a", "b", "c", "d", "e"]),
+            "Window 3: a, b, c +2"
+        );
+    }
 
     #[test]
     fn single_window_visible_reads_hide_project() {
@@ -78,6 +106,15 @@ pub enum ContextMenuEvent {
         project_id: String,
         project_name: String,
     },
+    /// Sort the project into a status board column (`None` = unassigned).
+    SetStatus {
+        project_id: String,
+        status: Option<String>,
+    },
+    /// Flip the status-lanes view of this project's family in this window.
+    ToggleStatusLanes {
+        project_id: String,
+    },
     RenameDirectory {
         project_id: String,
         project_path: String,
@@ -119,6 +156,12 @@ pub enum ContextMenuEvent {
     HideProject {
         project_id: String,
     },
+    /// Show the project in `target` and hide it in this window. `None` opens
+    /// a new window for it.
+    MoveToWindow {
+        project_id: String,
+        target: Option<WindowId>,
+    },
     ToggleProjectPinned {
         project_id: String,
     },
@@ -141,6 +184,13 @@ pub struct ContextMenu {
     workspace: Entity<Workspace>,
     request: ContextMenuRequest,
     focus_handle: FocusHandle,
+    submenus: okena_ui::submenu::SubmenuState,
+}
+
+impl okena_ui::submenu::SubmenuHost for ContextMenu {
+    fn submenu_state(&mut self) -> &mut okena_ui::submenu::SubmenuState {
+        &mut self.submenus
+    }
 }
 
 impl ContextMenu {
@@ -156,6 +206,7 @@ impl ContextMenu {
             workspace,
             request,
             focus_handle,
+            submenus: okena_ui::submenu::SubmenuState::default(),
         }
     }
 
@@ -265,6 +316,11 @@ impl ContextMenu {
         cx.emit(ContextMenuEvent::BrowseFiles { project_id });
     }
 
+    fn open_in_file_manager(&self, path: &str, cx: &mut Context<Self>) {
+        cx.open_with_system(std::path::Path::new(path));
+        self.close(cx);
+    }
+
     fn show_diff(&self, cx: &mut Context<Self>) {
         cx.emit(ContextMenuEvent::ShowDiff {
             project_id: self.request.project_id.clone(),
@@ -300,7 +356,15 @@ impl Render for ContextMenu {
         // Get project info
         let ws = self.workspace.read(cx);
         let project = ws.project(&self.request.project_id);
-        let project_name = project.map(|p| p.name.clone()).unwrap_or_default();
+        // Seed the rename with the label the sidebar shows (a worktree's live
+        // branch), not the stored name it may be hiding.
+        let branch = ws
+            .remote_snapshot(&self.request.project_id)
+            .and_then(|s| s.git_status.as_ref())
+            .and_then(|g| g.branch.as_deref());
+        let project_name = project
+            .map(|p| crate::sidebar::SidebarProjectInfo::display_name(p, branch))
+            .unwrap_or_default();
         let project_path = project.map(|p| p.path.clone()).unwrap_or_default();
         let is_worktree = project.map(|p| p.worktree_info.is_some()).unwrap_or(false);
         let is_pinned = project.map(|p| p.pinned).unwrap_or(false);
@@ -336,6 +400,131 @@ impl Render for ContextMenu {
         } else {
             "icons/eye-off.svg"
         };
+        let current_status = project.and_then(|p| p.status.clone());
+
+        // Status board column: the current one ticked, "No status" last and
+        // ticked when the project has none (or a column that no longer exists).
+        let board_columns = okena_ui::board::board_columns(cx);
+        let known = current_status
+            .as_deref()
+            .is_some_and(|s| board_columns.iter().any(|c| c.id == s));
+        let mut status_items: Vec<okena_ui::submenu::SubmenuItem> = board_columns
+            .iter()
+            .map(|column| {
+                let selected = current_status.as_deref() == Some(column.id.as_str());
+                let status = Some(column.id.clone());
+                okena_ui::submenu::SubmenuItem::new(
+                    format!("context-menu-status-{}", column.id),
+                    if selected {
+                        "icons/check.svg"
+                    } else {
+                        "icons/focus.svg"
+                    },
+                    column.name.clone(),
+                    cx.listener(move |this: &mut Self, _, _window, cx| {
+                        cx.emit(ContextMenuEvent::SetStatus {
+                            project_id: this.request.project_id.clone(),
+                            status: status.clone(),
+                        });
+                    }),
+                )
+            })
+            .collect();
+        status_items.push(okena_ui::submenu::SubmenuItem::new(
+            "context-menu-status-none",
+            if known {
+                "icons/focus.svg"
+            } else {
+                "icons/check.svg"
+            },
+            "No status",
+            cx.listener(|this: &mut Self, _, _window, cx| {
+                cx.emit(ContextMenuEvent::SetStatus {
+                    project_id: this.request.project_id.clone(),
+                    status: None,
+                });
+            }),
+        ));
+        let status_label = match current_status
+            .as_deref()
+            .and_then(|id| board_columns.iter().find(|c| c.id == id))
+        {
+            Some(column) => format!("Status: {}", column.name),
+            None => "Status".to_string(),
+        };
+        let status_board = okena_ui::board::status_board_enabled(cx);
+        let lanes_on = ws.status_lanes(self.window_id, &self.request.project_id);
+
+        // Every other open window, positionally named, then a fresh window.
+        let other_windows = std::iter::once(WindowId::Main)
+            .chain(
+                ws.data()
+                    .extra_windows
+                    .iter()
+                    .map(|w| WindowId::Extra(w.id)),
+            )
+            .enumerate()
+            .filter(|(_, id)| *id != self.window_id)
+            .map(|(index, id)| {
+                let name = match id {
+                    WindowId::Main => "Main window".to_string(),
+                    WindowId::Extra(_) => format!("Window {}", index + 1),
+                };
+                let projects: Vec<&str> = ws
+                    .visible_projects(id, None, false)
+                    .iter()
+                    .map(|p| p.name.as_str())
+                    .collect();
+                (id, move_target_label(&name, &projects))
+            })
+            .collect::<Vec<_>>();
+        let new_window_label = if other_windows.is_empty() {
+            "Move to new window"
+        } else {
+            "New window"
+        };
+        let mut move_items: Vec<okena_ui::submenu::SubmenuItem> = other_windows
+            .into_iter()
+            .map(|(id, label)| {
+                okena_ui::submenu::SubmenuItem::new(
+                    format!("context-menu-move-to-{id:?}"),
+                    "icons/external-link.svg",
+                    label,
+                    cx.listener(move |this: &mut Self, _, _window, cx| {
+                        cx.emit(ContextMenuEvent::MoveToWindow {
+                            project_id: this.request.project_id.clone(),
+                            target: Some(id),
+                        });
+                    }),
+                )
+            })
+            .collect();
+        move_items.push(okena_ui::submenu::SubmenuItem::new(
+            "context-menu-move-to-new-window",
+            "icons/plus.svg",
+            new_window_label,
+            cx.listener(|this: &mut Self, _, _window, cx| {
+                cx.emit(ContextMenuEvent::MoveToWindow {
+                    project_id: this.request.project_id.clone(),
+                    target: None,
+                });
+            }),
+        ));
+        let move_group = okena_ui::submenu::Submenu::new(
+            "context-menu-move-to-window",
+            "icons/external-link.svg",
+            "Move to window",
+        )
+        .items(move_items)
+        .render(&mut self.submenus, &t, window, cx);
+
+        let status_group = okena_ui::submenu::Submenu::new(
+            "context-menu-status",
+            "icons/arrow-up-down.svg",
+            status_label,
+        )
+        .items(status_items)
+        .render(&mut self.submenus, &t, window, cx);
 
         div()
             .track_focus(&self.focus_handle)
@@ -391,6 +580,22 @@ impl Render for ContextMenu {
                                 }
                             })),
                         )
+                        .when(shares_local_filesystem, |d| {
+                            d.child(
+                                menu_item(
+                                    "context-menu-open-directory",
+                                    "icons/folder.svg",
+                                    "Open in file manager",
+                                    &t,
+                                )
+                                .on_click(cx.listener({
+                                    let project_path = project_path.clone();
+                                    move |this, _, _window, cx| {
+                                        this.open_in_file_manager(&project_path, cx);
+                                    }
+                                })),
+                            )
+                        })
                         // Show Diff
                         .when(is_git_repo, |d| {
                             d.child(
@@ -461,6 +666,7 @@ impl Render for ContextMenu {
                                 },
                             )),
                         )
+                        .child(move_group)
                         .child(menu_separator(&t))
                         // Create Worktree option (only for git repos that are not already worktrees)
                         .when(is_git_repo && !is_worktree, |d| {
@@ -512,6 +718,27 @@ impl Render for ContextMenu {
                         })
                         // Separator (only if worktree items above were shown)
                         .when(is_git_repo && !is_worktree, |d| d.child(menu_separator(&t)))
+                        .when(status_board, |menu| {
+                            menu.child(status_group).child(
+                                menu_item(
+                                    "context-menu-status-lanes",
+                                    if lanes_on {
+                                        "icons/check.svg"
+                                    } else {
+                                        "icons/kanban.svg"
+                                    },
+                                    "Status lanes",
+                                    &t,
+                                )
+                                .on_click(cx.listener(
+                                    |this, _, _window, cx| {
+                                        cx.emit(ContextMenuEvent::ToggleStatusLanes {
+                                            project_id: this.request.project_id.clone(),
+                                        });
+                                    },
+                                )),
+                            )
+                        })
                         // Rename option
                         .child(
                             menu_item(

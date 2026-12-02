@@ -14,27 +14,29 @@ pub mod store;
 pub use blame::{BlameCommit, BlameError, BlameKind, BlameLine, get_blame};
 pub use commit_graph::fetch_commit_log;
 pub use diff::{
-    DiffLineType, DiffMode, DiffResult, FileDiff, get_diff_with_options, get_file_bytes_for_diff,
-    get_file_contents_for_diff, get_file_from_git, is_git_repo, merge_base,
+    DiffFileEntry, DiffLineType, DiffMode, DiffResult, FileDiff, get_diff_files,
+    get_diff_with_options, get_file_bytes_for_diff, get_file_contents_for_diff, get_file_diff,
+    get_file_from_git, is_git_repo, merge_base,
 };
 pub use error::{GitError, GitResult};
 pub use file_history::{FileHistoryEntry, get_file_history};
 pub use repository::{
-    BranchDetail, BranchList, CloneProgress, DirtyCheck, HeadSnapshot, OrphanedWorktree,
-    UpstreamState, VerifiedWorktree, checkout_local_branch, checkout_remote_branch, clone_dir_name,
+    BranchDetail, BranchInUse, BranchList, CloneProgress, DirtyCheck, HeadSnapshot, IndexStamp,
+    LinkedWorktreeCheckout, OrphanedWorktree, RepoPollSnapshot, UpstreamState, VerifiedWorktree,
+    WorktreeBranch, branch_in_use, checkout_local_branch, checkout_remote_branch, clone_dir_name,
     clone_repository, compute_target_paths, count_ahead_behind, count_unpushed_commits,
     create_and_checkout_branch, create_worktree, create_worktree_with_start_point,
     checked_out_branch, delete_local_branch, delete_remote_branch, discard_file_changes, fetch_all,
     fetch_and_fast_forward, finish_clone_repository, force_delete_local_branch,
-    get_available_branches_for_worktree, get_current_branch, get_default_branch,
-    get_head_snapshot, get_repo_common_dir, get_repo_root, has_uncommitted_changes,
-    is_branch_merged, is_complete_checkout, list_branches, list_branches_classified,
-    list_linked_worktree_paths, list_pull_requests, merge_branch, move_worktree,
-    parse_clone_progress, path_identity, project_path_in_worktree, push_branch, rebase_onto,
-    remove_orphaned_worktree, remove_worktree, remove_worktree_fast, resolve_git_root_and_subdir,
-    resolve_review_base, stage_file, start_clone_repository, stash_changes, stash_pop,
-    try_list_linked_worktree_paths, uncommitted_changes, unstage_file, validate_clone_url,
-    verify_linked_worktree_fresh, verify_orphaned_worktree,
+    get_available_branches_for_worktree, get_current_branch, get_default_branch, get_head_snapshot,
+    get_repo_common_dir, get_repo_poll_snapshot, get_repo_root, has_uncommitted_changes,
+    is_branch_merged, is_complete_checkout, linked_worktree_checkout, list_branches,
+    list_branches_classified, list_linked_worktree_paths, list_pull_requests, merge_branch,
+    move_worktree, parse_clone_progress, path_identity, project_path_in_worktree, push_branch,
+    rebase_onto, remove_orphaned_worktree, remove_worktree, remove_worktree_fast,
+    resolve_git_root_and_subdir, resolve_review_base, stage_file, start_clone_repository,
+    stash_changes, stash_pop, try_list_linked_worktree_paths, uncommitted_changes, unstage_file,
+    validate_clone_url, verify_linked_worktree_fresh, verify_orphaned_worktree,
 };
 
 /// Validate that a git ref (branch name, commit hash, revision) doesn't look
@@ -56,8 +58,8 @@ use std::path::{Path, PathBuf};
 // (`ApiGitStatus`). Re-exported here so existing `okena_git::{PrInfo, ..}`
 // paths keep working and `GitStatus` below can embed them.
 pub use okena_core::api::{
-    CiCheck, CiCheckSummary, CiStatus, MergeState, PrInfo, PrReadiness, PrState, RepoPullRequest,
-    ReviewDecision,
+    CiCheck, CiCheckSummary, CiStatus, MergeQueueEntry, MergeQueueState, MergeState, PrInfo,
+    PrReadiness, PrState, RepoPullRequest, ReviewDecision,
 };
 
 /// Git status information for display in project header

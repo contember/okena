@@ -10,16 +10,13 @@
 //! focus). So background tabs, inactive detached windows, and "the whole app
 //! isn't focused" all notify, matching the issue's intent.
 //!
-//! Click-to-focus is best-effort and platform-dependent. On XDG (Linux/BSD)
-//! clicking the bubble invokes its `default` action, which routes a
-//! [`NotificationJump`] back to the GPUI thread to focus the originating pane
-//! (and raise its window). `notify-rust` can't surface a click callback on
-//! macOS/Windows, so there the bubble is shown without a jump.
+//! On Windows and XDG, clicking an alert sends its [`NotificationJump`] to
+//! the running GPUI client to focus the originating pane and raise its window.
 
-use crate::terminal::terminal::TerminalNotification;
 use crate::views::window::WindowView;
 use crate::workspace::state::WindowId;
 use gpui::*;
+#[cfg(not(windows))]
 use notify_rust::Notification;
 
 use super::Okena;
@@ -28,7 +25,6 @@ use super::Okena;
 /// terminal that raised the alert.
 #[derive(Clone, Debug)]
 pub(crate) struct NotificationJump {
-    pub project_id: String,
     pub terminal_id: String,
 }
 
@@ -58,12 +54,70 @@ fn choose_notification_window(candidates: &[NotificationWindowCandidate]) -> Win
         .unwrap_or(WindowId::Main)
 }
 
-/// Fire a single native OS notification on a dedicated thread.
-///
-/// `notify-rust`'s `show()` (and, on XDG, `wait_for_action`) block, so each
-/// notification owns a short-lived thread that ends when the OS closes the
-/// bubble. On XDG a click invokes the `default` action and sends `jump` back
-/// through `tx`; elsewhere the bubble is shown without click handling.
+fn notification_title(source: Option<(&str, &str)>, title: Option<String>) -> String {
+    let source = match source {
+        Some((project, terminal)) if !terminal.is_empty() && terminal != project => {
+            format!("{project} · {terminal}")
+        }
+        Some((project, _)) => project.to_string(),
+        None => return title.unwrap_or_else(|| "Okena".to_string()),
+    };
+    match title {
+        Some(title) => format!("{source} — {title}"),
+        None => source,
+    }
+}
+
+/// Okena's toast AppUserModelID (same as `WindowOptions::app_id`). Unpackaged
+/// apps must register it under `HKCU\...\AppUserModelId` once per process.
+#[cfg(windows)]
+fn windows_app_id() -> Option<&'static str> {
+    const APP_ID: &str = "okena";
+    static REGISTERED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let registered = *REGISTERED.get_or_init(|| {
+        let result = windows_registry::CURRENT_USER
+            .create(format!(r"Software\Classes\AppUserModelId\{APP_ID}"))
+            .and_then(|key| key.set_string("DisplayName", "Okena"));
+        if let Err(error) = &result {
+            // Without the entry Windows drops toasts sent under our ID, so keep
+            // the PowerShell fallback instead.
+            log::warn!("cannot register the Windows notification identity: {error}");
+        }
+        result.is_ok()
+    });
+    registered.then_some(APP_ID)
+}
+
+/// Show a WinRT toast whose activation callback belongs to this exact pane.
+#[cfg(windows)]
+pub(crate) fn show_notification(
+    title: String,
+    body: String,
+    jump: Option<NotificationJump>,
+    tx: async_channel::Sender<NotificationJump>,
+) {
+    use tauri_winrt_notification::{Duration, Toast};
+
+    std::thread::spawn(move || {
+        let mut toast = Toast::new(windows_app_id().unwrap_or(Toast::POWERSHELL_APP_ID))
+            .title(&title)
+            .text1(&body)
+            .sound(None)
+            .duration(Duration::Short);
+        if let Some(jump) = jump {
+            toast = toast.on_activated(move |_| {
+                let _ = tx.try_send(jump.clone());
+                Ok(())
+            });
+        }
+        if let Err(error) = toast.show() {
+            log::warn!("desktop notification failed: {error}");
+        }
+    });
+}
+
+/// Show a notification off the UI thread. XDG waits for the default action.
+#[cfg(not(windows))]
 pub(crate) fn show_notification(
     title: String,
     body: String,
@@ -102,9 +156,7 @@ pub(crate) fn show_notification(
 }
 
 impl Okena {
-    /// Spawn the loop that turns clicked XDG notifications into pane jumps.
-    /// The notification threads (see [`show_notification`]) send a
-    /// [`NotificationJump`] here; on other platforms nothing is ever sent.
+    /// Dispatch native notification clicks on the GPUI thread.
     pub(super) fn start_notification_click_loop(
         &mut self,
         rx: async_channel::Receiver<NotificationJump>,
@@ -113,7 +165,15 @@ impl Okena {
         cx.spawn(async move |this: WeakEntity<Okena>, cx| {
             while let Ok(jump) = rx.recv().await {
                 let _ = this.update(cx, |this, cx| {
-                    this.jump_to_terminal(&jump.project_id, &jump.terminal_id, None, cx);
+                    // Resolve ownership at click time: the pane may have moved or closed.
+                    if let Some(project) = this
+                        .workspace
+                        .read(cx)
+                        .find_project_for_terminal(&jump.terminal_id)
+                    {
+                        let project_id = project.id.clone();
+                        this.jump_to_terminal(&project_id, &jump.terminal_id, None, None, cx);
+                    }
                 });
             }
         })
@@ -133,7 +193,7 @@ impl Okena {
         // PTY hot path. Both drains are a quick lock + take/swap, so we drain
         // unconditionally to keep the queues bounded (and clear a stale bell
         // edge), then bail before touching settings when there's nothing.
-        let mut drained: Vec<(String, Vec<TerminalNotification>, bool)> = Vec::new();
+        let mut drained = Vec::new();
         {
             let reg = self.terminals.lock();
             for tid in dirty_terminal_ids {
@@ -141,7 +201,7 @@ impl Okena {
                     let osc = term.take_pending_notifications();
                     let bell = term.take_pending_bell();
                     if !osc.is_empty() || bell {
-                        drained.push((tid.clone(), osc, bell));
+                        drained.push((tid.clone(), osc, bell, term.title()));
                     }
                 }
             }
@@ -168,41 +228,41 @@ impl Okena {
             return;
         }
 
-        for (tid, osc, bell) in drained {
+        for (tid, osc, bell, osc_title) in drained {
             // Resolve the owning project + pane for focus suppression and
             // click-to-focus. Unmapped terminals (e.g. some service/hook PTYs)
             // still notify — just without suppression or a jump target.
-            let resolved: Option<(String, String, Vec<usize>)> = {
+            let resolved = {
                 let ws = self.workspace.read(cx);
-                ws.find_project_for_terminal(&tid).and_then(|p| {
-                    p.layout
-                        .as_ref()
-                        .and_then(|l| l.find_terminal_path(&tid))
-                        .map(|path| (p.id.clone(), p.name.clone(), path))
+                ws.find_project_for_terminal(&tid).and_then(|project| {
+                    let path = project.layout.as_ref()?.find_terminal_path(&tid)?;
+                    let terminal_name = project.terminal_display_name(&tid, osc_title);
+                    Some((
+                        project.id.clone(),
+                        project.name.clone(),
+                        path,
+                        terminal_name,
+                    ))
                 })
             };
 
-            if let Some((project_id, _, path)) = &resolved
+            if let Some((project_id, _, path, _)) = &resolved
                 && self.pane_focused_in_active_window(project_id, path, cx)
             {
                 continue;
             }
 
-            let jump = resolved.as_ref().map(|(pid, _, _)| NotificationJump {
-                project_id: pid.clone(),
+            let jump = resolved.as_ref().map(|_| NotificationJump {
                 terminal_id: tid.clone(),
             });
-            // OSC 9 / bell carry no title; fall back to the project name.
-            let fallback_title = resolved
+            let source = resolved
                 .as_ref()
-                .map(|(_, name, _)| name.clone())
-                .unwrap_or_else(|| "Okena".to_string());
+                .map(|(_, project, _, terminal)| (project.as_str(), terminal.as_str()));
 
             if n.osc && !osc.is_empty() {
                 for notification in osc {
-                    let title = notification.title.unwrap_or_else(|| fallback_title.clone());
                     show_notification(
-                        title,
+                        notification_title(source, notification.title),
                         notification.body,
                         jump.clone(),
                         self.notification_jump_tx.clone(),
@@ -218,7 +278,7 @@ impl Okena {
 
             if bell && n.bell {
                 show_notification(
-                    fallback_title,
+                    notification_title(source, None),
                     "🔔 Terminal bell".to_string(),
                     jump,
                     self.notification_jump_tx.clone(),
@@ -354,23 +414,16 @@ impl Okena {
     }
 
     /// Focus an exact terminal in the requested or best matching window.
+    /// `Some(expand)` queues an external request until its layout arrives;
+    /// `None` keeps notification navigation immediate without replacing that intent.
     pub(super) fn jump_to_terminal(
         &mut self,
         project_id: &str,
         terminal_id: &str,
-        requested_window: Option<&str>,
+        requested_window: Option<WindowId>,
+        expand_terminal_list: Option<bool>,
         cx: &mut Context<Self>,
     ) {
-        let requested_window = match requested_window {
-            None => None,
-            Some("main") => Some(WindowId::Main),
-            Some(id) => {
-                let Ok(id) = uuid::Uuid::parse_str(id) else {
-                    return;
-                };
-                Some(WindowId::Extra(id))
-            }
-        };
         let target = requested_window.unwrap_or_else(|| {
             choose_notification_window(&self.notification_window_candidates(
                 project_id,
@@ -393,7 +446,11 @@ impl Okena {
                 // focused project drops that context) before the reveal could
                 // retarget it, so a jump out of a fullscreened pane dumped the
                 // user back into the overview.
-                ws.focus_terminal_by_id(fm, target, &pid, &tid, cx);
+                if let Some(expand) = expand_terminal_list {
+                    ws.request_terminal_focus(fm, target, pid, tid, expand, cx);
+                } else {
+                    ws.focus_terminal_by_id(fm, target, &pid, &tid, cx);
+                }
             });
             cx.notify();
         });
@@ -408,7 +465,7 @@ impl Okena {
 
     /// Resolve a window's view entity + OS handle, or `None` if the id names an
     /// extra that has been dropped (close race).
-    fn window_view_and_handle(
+    pub(super) fn window_view_and_handle(
         &self,
         window_id: WindowId,
     ) -> Option<(Entity<WindowView>, AnyWindowHandle)> {
@@ -499,9 +556,34 @@ impl Okena {
 
 #[cfg(test)]
 mod tests {
-    use super::{NotificationWindowCandidate, choose_notification_window};
+    use super::{NotificationWindowCandidate, choose_notification_window, notification_title};
     use crate::workspace::state::WindowId;
     use uuid::Uuid;
+
+    #[test]
+    fn notification_title_includes_the_source_with_or_without_a_supplied_title() {
+        let source = Some(("Okena", "Překlad"));
+        assert_eq!(notification_title(source, None), "Okena · Překlad");
+        assert_eq!(
+            notification_title(source, Some("Build finished".into())),
+            "Okena · Překlad — Build finished"
+        );
+    }
+
+    #[test]
+    fn notification_title_uses_the_project_when_the_tab_name_is_empty_or_identical() {
+        assert_eq!(notification_title(Some(("Okena", "")), None), "Okena");
+        assert_eq!(notification_title(Some(("Okena", "Okena")), None), "Okena");
+    }
+
+    #[test]
+    fn notification_title_keeps_the_fallback_for_unmapped_terminals() {
+        assert_eq!(notification_title(None, None), "Okena");
+        assert_eq!(
+            notification_title(None, Some("Build finished".into())),
+            "Build finished"
+        );
+    }
 
     fn candidate(
         id: WindowId,

@@ -3,6 +3,7 @@
 
 use super::{
     GroupKind, Sidebar, SidebarCursorItem, SidebarItem, SidebarProjectInfo, SidebarServiceInfo,
+    SidebarSettings,
 };
 use crate::activity_order::{ActivityEntry, ActivityTier, order_by_activity};
 use crate::drag::{FolderDrag, ProjectDrag};
@@ -13,6 +14,13 @@ use okena_ui::tokens::ui_text_ms;
 use okena_workspace::requests::SidebarRequest;
 use okena_workspace::state::{ProjectData, Workspace};
 use std::collections::HashMap;
+
+/// One step of the manual walk: a host section header or a `project_order`
+/// entry as `(merged_index, id)`.
+enum SectionEntry {
+    Header(super::sections::SidebarSectionInfo),
+    Order((usize, String)),
+}
 
 impl Sidebar {
     /// Build the `project_id -> services` map from the local `ServiceManager`
@@ -243,21 +251,8 @@ impl Sidebar {
                 // mirror is authoritative (and heals on abort), the local flag
                 // gives instant feedback before the daemon acknowledges.
                 info.is_closing = project.is_closing || workspace.is_project_closing(&project.id);
-                let has_attention = info.terminal_ids.iter().any(|tid| {
-                    terminals
-                        .get(tid.as_str())
-                        .is_some_and(|t| t.has_bell() || t.has_notification())
-                });
-                // "Running" uses cached atomics only (no live /proc read per
-                // render): a terminal the user has driven that is not sitting at
-                // an idle prompt is treated as actively running a command. The
-                // `waiting_for_input` flag is the same background-computed signal
-                // the manual view's idle dot uses.
-                let is_running = info.terminal_ids.iter().any(|tid| {
-                    terminals
-                        .get(tid.as_str())
-                        .is_some_and(|t| t.had_user_input() && !t.is_waiting_for_input())
-                });
+                let (has_attention, is_running) =
+                    super::bulk::terminal_activity(&info.terminal_ids, &terminals);
                 e.push(ActivityEntry {
                     id: project.id.clone(),
                     pinned: project.pinned,
@@ -323,8 +318,8 @@ impl Sidebar {
                 cursor_items.push(SidebarCursorItem::Project {
                     project_id: id.clone(),
                 });
-                if self.expanded_projects.contains(id) {
-                    self.push_activity_group_cursor_items(info, &mut cursor_items);
+                if self.is_project_expanded(id, cx) {
+                    self.push_activity_group_cursor_items(info, &mut cursor_items, cx);
                 }
                 Self::push_agent_cursor_items(
                     project_agents.placement.for_worktree(id),
@@ -339,6 +334,7 @@ impl Sidebar {
                 scroll_indices.extend((first..cursor_items.len()).map(|i| i + headers_before));
             }
         }
+        self.restore_bulk_cursor(&cursor_items);
         self.validate_cursor(cursor_items.len());
         let cursor_index = self.cursor_index;
         self.activity_cursor_items = cursor_items;
@@ -368,7 +364,7 @@ impl Sidebar {
                     .into_any_element(),
             );
             flat_idx += 1;
-            if self.expanded_projects.contains(&id) {
+            if self.is_project_expanded(&id, cx) {
                 self.render_expanded_children(
                     info,
                     20.0,
@@ -414,6 +410,7 @@ impl Sidebar {
         &self,
         info: &SidebarProjectInfo,
         cursor_items: &mut Vec<SidebarCursorItem>,
+        cx: &App,
     ) {
         // Terminals group
         if !info.terminal_ids.is_empty() {
@@ -421,7 +418,7 @@ impl Sidebar {
                 project_id: info.id.clone(),
                 group: GroupKind::Terminals,
             });
-            if !self.is_group_collapsed(&info.id, &GroupKind::Terminals) {
+            if !self.is_group_collapsed(&info.id, &GroupKind::Terminals, cx) {
                 for tid in &info.terminal_ids {
                     cursor_items.push(SidebarCursorItem::Terminal {
                         project_id: info.id.clone(),
@@ -436,7 +433,7 @@ impl Sidebar {
                 project_id: info.id.clone(),
                 group: GroupKind::Services,
             });
-            if !self.is_group_collapsed(&info.id, &GroupKind::Services) {
+            if !self.is_group_collapsed(&info.id, &GroupKind::Services, cx) {
                 for service in &info.services {
                     cursor_items.push(SidebarCursorItem::Service {
                         project_id: info.id.clone(),
@@ -451,7 +448,7 @@ impl Sidebar {
                 project_id: info.id.clone(),
                 group: GroupKind::Hooks,
             });
-            if !self.is_group_collapsed(&info.id, &GroupKind::Hooks) {
+            if !self.is_group_collapsed(&info.id, &GroupKind::Hooks, cx) {
                 for hook in &info.hook_terminals {
                     cursor_items.push(SidebarCursorItem::Hook {
                         project_id: info.id.clone(),
@@ -477,7 +474,6 @@ impl Sidebar {
         workspace: &Workspace,
         focused_terminal_id: Option<&str>,
     ) -> Vec<SidebarProjectInfo> {
-        let terminals = self.terminals.lock();
         // Determine attention cheaply from raw layout + terminal state first;
         // only build the (potentially git-touching) `SidebarProjectInfo` for the
         // few projects that actually qualify. Hook terminals are excluded to
@@ -488,24 +484,18 @@ impl Sidebar {
             if project.is_closed() {
                 continue;
             }
-            let has_attention = project
+            let terminal_ids: Vec<String> = project
                 .layout
                 .as_ref()
                 .map(|l| l.collect_terminal_ids())
                 .unwrap_or_default()
-                .iter()
-                .any(|tid| {
-                    Some(tid.as_str()) != focused_terminal_id
-                        && !project.hook_terminals.contains_key(tid)
-                        && terminals
-                            .get(tid.as_str())
-                            .is_some_and(|t| t.has_bell() || t.has_notification())
-                });
-            if has_attention {
+                .into_iter()
+                .filter(|tid| !project.hook_terminals.contains_key(tid))
+                .collect();
+            if self.terminals_need_attention(&terminal_ids, focused_terminal_id) {
                 hits.push((project.last_activity_at, project));
             }
         }
-        drop(terminals);
         // Most-recent activity first; `None` (never active) sorts last.
         hits.sort_by_key(|h| std::cmp::Reverse(h.0));
         hits.into_iter()
@@ -629,7 +619,7 @@ impl Sidebar {
 
         // Terminals group
         if !project.terminal_ids.is_empty() {
-            let is_collapsed = self.is_group_collapsed(&project.id, &GroupKind::Terminals);
+            let is_collapsed = self.is_group_collapsed(&project.id, &GroupKind::Terminals, cx);
             let is_cursor = cursor_index == Some(*flat_idx);
             let project_id = project.id.clone();
             flat_elements.push(
@@ -644,7 +634,7 @@ impl Sidebar {
                     cx,
                 )
                 .on_click(cx.listener(move |this, _, _window, cx| {
-                    this.toggle_group(&project_id, GroupKind::Terminals);
+                    this.toggle_group(&project_id, GroupKind::Terminals, cx);
                     cx.notify();
                 }))
                 .into_any_element(),
@@ -686,7 +676,7 @@ impl Sidebar {
 
         // Services group
         if !project.services.is_empty() {
-            let is_collapsed = self.is_group_collapsed(&project.id, &GroupKind::Services);
+            let is_collapsed = self.is_group_collapsed(&project.id, &GroupKind::Services, cx);
             let is_cursor = cursor_index == Some(*flat_idx);
             flat_elements.push(
                 self.render_services_group_header(
@@ -720,7 +710,7 @@ impl Sidebar {
 
         // Hooks group
         if !project.hook_terminals.is_empty() {
-            let is_collapsed = self.is_group_collapsed(&project.id, &GroupKind::Hooks);
+            let is_collapsed = self.is_group_collapsed(&project.id, &GroupKind::Hooks, cx);
             let is_cursor = cursor_index == Some(*flat_idx);
             flat_elements.push(
                 self.render_hooks_group_header(
@@ -757,6 +747,9 @@ impl Render for Sidebar {
         let pending = std::mem::take(&mut self.pending_sidebar_requests);
         for request in pending {
             match request {
+                SidebarRequest::SetActiveProjectsExpanded { expanded } => {
+                    self.set_active_projects_expanded(expanded, cx);
+                }
                 SidebarRequest::RenameProject {
                     project_id,
                     project_name,
@@ -814,6 +807,10 @@ impl Render for Sidebar {
         // Manual path: cursor nav uses `build_cursor_items` (manual order), so
         // drop the activity-view cursor list from a previous render.
         self.activity_cursor_items.clear();
+        if self.pending_bulk_cursor.is_some() {
+            let items = self.build_cursor_items(cx);
+            self.restore_bulk_cursor(&items);
+        }
 
         // Agent sessions under the worktrees and repos they work in.
         let project_agents = self.collect_project_agents(cx);
@@ -828,8 +825,10 @@ impl Render for Sidebar {
             .window(self.window_id)
             .map(|w| w.show_attention_section)
             .unwrap_or(false);
+        // The terminal the user is looking at never counts toward attention,
+        // neither in the section nor on worktree rows.
+        let focused_terminal_id = self.active_focused_terminal_id(workspace, window, cx);
         let attention_infos = if show_attention {
-            let focused_terminal_id = self.active_focused_terminal_id(workspace, window, cx);
             self.collect_attention_infos(workspace, focused_terminal_id.as_deref())
         } else {
             Vec::new()
@@ -852,8 +851,6 @@ impl Render for Sidebar {
                         let mut info =
                             SidebarProjectInfo::from_project(p, workspace, self.window_id);
                         info.is_closing = p.is_closing || workspace.is_project_closing(&p.id);
-                        // Inherit parent project's color for visual association
-                        info.folder_color = parent.folder_color;
                         children.push(info);
                     }
                 }
@@ -866,9 +863,25 @@ impl Render for Sidebar {
         // Collect services (local ServiceManager + remote snapshots) for all projects
         let mut project_services = self.collect_project_services(workspace, cx);
 
-        // Build sidebar items from project_order
+        // Build sidebar items from project_order, regrouped into host sections
+        // when the Separate remote layout is on (a single headerless section
+        // otherwise). `top_index` stays the merged `project_order` index so
+        // drop targets keep dispatching valid reorder positions.
         let mut items: Vec<SidebarItem> = Vec::new();
-        for (top_index, id) in workspace.data().project_order.iter().enumerate() {
+        let sections = self.ordered_sections(workspace, cx);
+        let section_entries = sections.into_iter().flat_map(|section| {
+            let header = section.info.map(SectionEntry::Header).into_iter();
+            header.chain(section.entries.into_iter().map(SectionEntry::Order))
+        });
+        for entry in section_entries {
+            let (top_index, id) = match entry {
+                SectionEntry::Header(section) => {
+                    items.push(SidebarItem::SectionHeader { section });
+                    continue;
+                }
+                SectionEntry::Order(pair) => pair,
+            };
+            let id = &id;
             // Check if this is a folder
             if let Some(folder) = super::visible_folder(workspace, id) {
                 let mut folder_projects: Vec<SidebarProjectInfo> = folder
@@ -958,7 +971,7 @@ impl Render for Sidebar {
                     project_info.services = services;
                 }
                 items.push(SidebarItem::Project {
-                    project: project_info,
+                    project: Box::new(project_info),
                     index: top_index,
                     worktree_children: wt_children,
                 });
@@ -986,16 +999,19 @@ impl Render for Sidebar {
         // Map each cursor index to its scroll-child index. Manual rows are 1:1
         // with cursor items, offset by the leading drop zone (1) plus the
         // attention section (header + one row per attention project + a trailing
-        // divider, when shown).
+        // divider, when shown). Host section headers (Separate remote layout)
+        // are extra non-cursor scroll children; they are collected while the
+        // rows are emitted below and folded in afterwards.
         let attention_section_len = if attention_infos.is_empty() {
             0
         } else {
             1 + attention_infos.len() + 1
         };
         let cursor_scroll_base = 1 + attention_section_len;
-        self.cursor_scroll_indices = (0..cursor_items.len())
-            .map(|i| cursor_scroll_base + i)
-            .collect();
+        let cursor_item_count = cursor_items.len();
+        // `flat_idx` at which each section header was pushed: a header at
+        // position `h` precedes every cursor item `i >= h`.
+        let mut section_header_positions: Vec<usize> = Vec::new();
 
         // Determine which project is focused — only highlight when explicitly focused via sidebar click
         let (focused_project_id, focus_individual) = {
@@ -1003,9 +1019,17 @@ impl Render for Sidebar {
             (fm.focused_project_id().cloned(), fm.is_focus_individual())
         };
 
+        let SidebarSettings {
+            worktree_marker,
+            worktree_guide,
+            ..
+        } = self.sidebar_settings(cx);
+
         // Build flat elements with cursor tracking
         let mut flat_elements: Vec<AnyElement> = Vec::new();
         let mut flat_idx: usize = 0;
+        // Non-cursor rows (status captions) by the cursor index they precede.
+        let mut extra_rows: Vec<usize> = Vec::new();
 
         // Leading drop zone so items can be dropped before the first entry
         flat_elements.push(
@@ -1079,6 +1103,10 @@ impl Render for Sidebar {
 
         for item in items {
             match item {
+                SidebarItem::SectionHeader { section } => {
+                    section_header_positions.push(flat_idx);
+                    flat_elements.push(self.render_section_header(&section, cx));
+                }
                 SidebarItem::Project {
                     project,
                     index,
@@ -1111,81 +1139,117 @@ impl Render for Sidebar {
                         );
                         flat_idx += 1;
 
-                        let is_expanded = self.is_project_expanded(&project.id, true);
+                        let is_expanded = self.are_worktrees_expanded(&project.id, cx);
                         if is_expanded {
-                            // Main project as first child — highlights when focused individual
-                            let is_cursor = cursor_index == Some(flat_idx);
-                            let is_focused_project = focused_project_id.as_ref()
-                                == Some(&project.id)
-                                && focus_individual;
-                            flat_elements.push(
-                                self.render_project_group_child(
-                                    &project,
-                                    20.0,
-                                    "gc",
-                                    "group-child-item",
-                                    is_cursor,
-                                    is_focused_project,
-                                    window,
-                                    cx,
-                                )
-                                .into_any_element(),
-                            );
-                            flat_idx += 1;
-
-                            if self.expanded_projects.contains(&project.id) {
-                                self.render_expanded_children(
-                                    &project,
-                                    34.0,
-                                    48.0,
-                                    "gm-",
-                                    cursor_index,
-                                    &mut flat_idx,
-                                    &mut flat_elements,
-                                    cx,
-                                );
-                            }
-
-                            // Worktree children as siblings
-                            for (wt_idx, child) in worktree_children.iter().enumerate() {
-                                let is_cursor = cursor_index == Some(flat_idx);
-                                let is_focused_project =
-                                    focused_project_id.as_ref() == Some(&child.id);
-                                flat_elements.push(
-                                    self.render_worktree_item(
-                                        child,
-                                        20.0,
-                                        wt_idx,
-                                        is_cursor,
-                                        is_focused_project,
-                                        window,
-                                        cx,
-                                    )
-                                    .into_any_element(),
-                                );
-                                flat_idx += 1;
-
-                                if self.expanded_projects.contains(&child.id) {
-                                    self.render_expanded_children(
-                                        child,
-                                        34.0,
-                                        48.0,
-                                        "wt-",
-                                        cursor_index,
-                                        &mut flat_idx,
-                                        &mut flat_elements,
-                                        cx,
+                            let guide_start = flat_elements.len();
+                            // The main checkout and its worktrees, grouped by
+                            // status the way the lanes group them.
+                            for row in super::status_groups::family_rows(
+                                project.status.as_deref(),
+                                &worktree_children
+                                    .iter()
+                                    .map(|c| c.status.as_deref())
+                                    .collect::<Vec<_>>(),
+                                cx,
+                            ) {
+                                if let Some(caption) = &row.caption {
+                                    extra_rows.push(flat_idx);
+                                    flat_elements.push(
+                                        self.render_status_group_header(
+                                            caption,
+                                            &project.id,
+                                            20.0,
+                                            cx,
+                                        )
+                                        .into_any_element(),
                                     );
                                 }
-                                self.render_project_agents(
-                                    &project_agents,
-                                    project_agents.placement.for_worktree(&child.id),
-                                    &child.id,
-                                    36.0,
-                                    cursor_index,
-                                    &mut flat_idx,
-                                    &mut flat_elements,
-                                    cx,
+                                let is_cursor = cursor_index == Some(flat_idx);
+                                match row.member {
+                                    super::status_groups::FamilyMember::Main => {
+                                        // Highlights when focused individual.
+                                        let is_focused_project = focused_project_id.as_ref()
+                                            == Some(&project.id)
+                                            && focus_individual;
+                                        flat_elements.push(
+                                            self.render_project_group_child(
+                                                &project,
+                                                20.0,
+                                                "gc",
+                                                "group-child-item",
+                                                is_cursor,
+                                                is_focused_project,
+                                                window,
+                                                cx,
+                                            )
+                                            .into_any_element(),
+                                        );
+                                        flat_idx += 1;
+
+                                        if self.is_project_expanded(&project.id, cx) {
+                                            self.render_expanded_children(
+                                                &project,
+                                                34.0,
+                                                48.0,
+                                                "gm-",
+                                                cursor_index,
+                                                &mut flat_idx,
+                                                &mut flat_elements,
+                                                cx,
+                                            );
+                                        }
+                                    }
+                                    super::status_groups::FamilyMember::Worktree(wt_idx) => {
+                                        let child = &worktree_children[wt_idx];
+                                        let is_focused_project =
+                                            focused_project_id.as_ref() == Some(&child.id);
+                                        flat_elements.push(
+                                            self.render_worktree_item(
+                                                child,
+                                                20.0,
+                                                wt_idx,
+                                                is_cursor,
+                                                is_focused_project,
+                                                worktree_marker,
+                                                focused_terminal_id.as_deref(),
+                                                window,
+                                                cx,
+                                            )
+                                            .into_any_element(),
+                                        );
+                                        flat_idx += 1;
+
+                                        if self.is_project_expanded(&child.id, cx) {
+                                            self.render_expanded_children(
+                                                child,
+                                                34.0,
+                                                48.0,
+                                                "wt-",
+                                                cursor_index,
+                                                &mut flat_idx,
+                                                &mut flat_elements,
+                                                cx,
+                                            );
+                                        }
+                                        self.render_project_agents(
+                                            &project_agents,
+                                            project_agents.placement.for_worktree(&child.id),
+                                            &child.id,
+                                            36.0,
+                                            cursor_index,
+                                            &mut flat_idx,
+                                            &mut flat_elements,
+                                            cx,
+                                        );
+                                    }
+                                }
+                            }
+                            if worktree_guide {
+                                // Under the group header's arrow (its padding is 4).
+                                super::status_groups::add_tree_guide(
+                                    &mut flat_elements[guide_start..],
+                                    4.0,
+                                    t.get_folder_color(project.folder_color),
                                 );
                             }
                             // Sessions given this repo with no worktree yet,
@@ -1213,6 +1277,8 @@ impl Render for Sidebar {
                                     0,
                                     is_cursor,
                                     is_focused_project,
+                                    worktree_marker,
+                                    focused_terminal_id.as_deref(),
                                     window,
                                     cx,
                                 )
@@ -1233,7 +1299,7 @@ impl Render for Sidebar {
                         }
                         flat_idx += 1;
 
-                        let show_children = self.expanded_projects.contains(&project.id);
+                        let show_children = self.is_project_expanded(&project.id, cx);
                         if show_children {
                             self.render_expanded_children(
                                 &project,
@@ -1341,84 +1407,122 @@ impl Render for Sidebar {
                                 });
                                 flat_idx += 1;
 
-                                let is_expanded = self.is_project_expanded(&fp.id, true);
+                                let is_expanded = self.are_worktrees_expanded(&fp.id, cx);
                                 if is_expanded {
-                                    // Main project as first child
-                                    let is_cursor = cursor_index == Some(flat_idx);
-                                    let is_focused_project = focused_project_id.as_ref()
-                                        == Some(&fp.id)
-                                        && focus_individual;
-                                    flat_elements.push(
-                                        self.render_project_group_child(
-                                            fp,
-                                            36.0,
-                                            "fgc",
-                                            "fgc-item",
-                                            is_cursor,
-                                            is_focused_project,
-                                            window,
-                                            cx,
-                                        )
-                                        .into_any_element(),
-                                    );
-                                    flat_idx += 1;
-
-                                    if self.expanded_projects.contains(&fp.id) {
-                                        self.render_expanded_children(
-                                            fp,
-                                            50.0,
-                                            64.0,
-                                            "gm-",
-                                            cursor_index,
-                                            &mut flat_idx,
-                                            &mut flat_elements,
-                                            cx,
-                                        );
-                                    }
-
-                                    // Worktree children as siblings
-                                    if let Some(wt_children) = fp_wt_children {
-                                        for (wt_idx, child) in wt_children.iter().enumerate() {
-                                            let is_cursor = cursor_index == Some(flat_idx);
-                                            let is_focused_project =
-                                                focused_project_id.as_ref() == Some(&child.id);
+                                    let guide_start = flat_elements.len();
+                                    // The main checkout and its worktrees,
+                                    // grouped by status the way the lanes
+                                    // group them.
+                                    let wt_children: &[_] =
+                                        fp_wt_children.map_or(&[], |c| c.as_slice());
+                                    for row in super::status_groups::family_rows(
+                                        fp.status.as_deref(),
+                                        &wt_children
+                                            .iter()
+                                            .map(|c| c.status.as_deref())
+                                            .collect::<Vec<_>>(),
+                                        cx,
+                                    ) {
+                                        if let Some(caption) = &row.caption {
+                                            extra_rows.push(flat_idx);
                                             flat_elements.push(
-                                                self.render_worktree_item(
-                                                    child,
-                                                    36.0,
-                                                    wt_idx,
-                                                    is_cursor,
-                                                    is_focused_project,
-                                                    window,
-                                                    cx,
+                                                self.render_status_group_header(
+                                                    caption, &fp.id, 36.0, cx,
                                                 )
                                                 .into_any_element(),
                                             );
-                                            flat_idx += 1;
+                                        }
+                                        let is_cursor = cursor_index == Some(flat_idx);
+                                        match row.member {
+                                            super::status_groups::FamilyMember::Main => {
+                                                let is_focused_project =
+                                                    focused_project_id.as_ref() == Some(&fp.id)
+                                                        && focus_individual;
+                                                flat_elements.push(
+                                                    self.render_project_group_child(
+                                                        fp,
+                                                        36.0,
+                                                        "fgc",
+                                                        "fgc-item",
+                                                        is_cursor,
+                                                        is_focused_project,
+                                                        window,
+                                                        cx,
+                                                    )
+                                                    .into_any_element(),
+                                                );
+                                                flat_idx += 1;
 
-                                            if self.expanded_projects.contains(&child.id) {
-                                                self.render_expanded_children(
-                                                    child,
-                                                    50.0,
-                                                    64.0,
-                                                    "wt-",
+                                                if self.is_project_expanded(&fp.id, cx) {
+                                                    self.render_expanded_children(
+                                                        fp,
+                                                        50.0,
+                                                        64.0,
+                                                        "gm-",
+                                                        cursor_index,
+                                                        &mut flat_idx,
+                                                        &mut flat_elements,
+                                                        cx,
+                                                    );
+                                                }
+                                            }
+                                            super::status_groups::FamilyMember::Worktree(
+                                                wt_idx,
+                                            ) => {
+                                                let child = &wt_children[wt_idx];
+                                                let is_focused_project =
+                                                    focused_project_id.as_ref() == Some(&child.id);
+                                                flat_elements.push(
+                                                    self.render_worktree_item(
+                                                        child,
+                                                        36.0,
+                                                        wt_idx,
+                                                        is_cursor,
+                                                        is_focused_project,
+                                                        worktree_marker,
+                                                        focused_terminal_id.as_deref(),
+                                                        window,
+                                                        cx,
+                                                    )
+                                                    .into_any_element(),
+                                                );
+                                                flat_idx += 1;
+
+                                                if self.is_project_expanded(&child.id, cx) {
+                                                    self.render_expanded_children(
+                                                        child,
+                                                        50.0,
+                                                        64.0,
+                                                        "wt-",
+                                                        cursor_index,
+                                                        &mut flat_idx,
+                                                        &mut flat_elements,
+                                                        cx,
+                                                    );
+                                                }
+                                                self.render_project_agents(
+                                                    &project_agents,
+                                                    project_agents
+                                                        .placement
+                                                        .for_worktree(&child.id),
+                                                    &child.id,
+                                                    52.0,
                                                     cursor_index,
                                                     &mut flat_idx,
                                                     &mut flat_elements,
                                                     cx,
                                                 );
                                             }
-                                            self.render_project_agents(
-                                                &project_agents,
-                                                project_agents.placement.for_worktree(&child.id),
-                                                &child.id,
-                                                52.0,
-                                                cursor_index,
-                                                &mut flat_idx,
-                                                &mut flat_elements,
-                                                cx,
-                                            );
                                         }
+                                    }
+                                    if worktree_guide {
+                                        // Under the folder group header's arrow
+                                        // (its padding is 20).
+                                        super::status_groups::add_tree_guide(
+                                            &mut flat_elements[guide_start..],
+                                            20.0,
+                                            t.get_folder_color(fp.folder_color),
+                                        );
                                     }
                                     self.render_project_agents(
                                         &project_agents,
@@ -1444,6 +1548,8 @@ impl Render for Sidebar {
                                             0,
                                             is_cursor,
                                             is_focused_project,
+                                            worktree_marker,
+                                            focused_terminal_id.as_deref(),
                                             window,
                                             cx,
                                         )
@@ -1464,7 +1570,7 @@ impl Render for Sidebar {
                                 }
                                 flat_idx += 1;
 
-                                let show_children = self.expanded_projects.contains(&fp.id);
+                                let show_children = self.is_project_expanded(&fp.id, cx);
                                 if show_children {
                                     self.render_expanded_children(
                                         fp,
@@ -1497,6 +1603,14 @@ impl Render for Sidebar {
                 }
             }
         }
+
+        self.cursor_scroll_indices = (0..cursor_item_count)
+            .map(|i| {
+                let headers_before = section_header_positions.iter().filter(|&&h| h <= i).count();
+                cursor_scroll_base + i + headers_before
+            })
+            .collect();
+        super::status_groups::fold_extra_rows(&mut self.cursor_scroll_indices, &extra_rows);
 
         // Trailing drop zone so items can be dropped after the last entry
         flat_elements.push(

@@ -4142,7 +4142,7 @@ impl HarnessPane {
                 // Occluding: without it the wheel scrolled the task list behind the
                 // dialog, and hovers and clicks reached it too.
                 .occlude()
-                .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
+                .on_scroll(|_, _, cx| cx.stop_propagation())
                 // Swallow clicks on the backdrop so they can't reach the board
                 // behind it.
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())

@@ -74,6 +74,7 @@ pub fn build_api_project(
         show_in_overview: api_project_visibility(&p.id, hidden_project_ids),
         layout: p.layout.as_ref().map(|l| l.to_api_with_sizes(size_map)),
         terminal_names: p.terminal_names.clone(),
+        status: p.status.clone(),
         terminal_agent_status: p
             .layout
             .as_ref()
@@ -96,6 +97,7 @@ pub fn build_api_project(
             parent_project_id: wt.parent_project_id.clone(),
             color_override: wt.color_override,
             branch_name: wt.branch_name.clone(),
+            custom_name: wt.custom_name,
         }),
         worktree_ids: p.worktree_ids.clone(),
         task_ref: p.task_ref.clone(),
@@ -247,6 +249,8 @@ pub fn build_state_response(
 
     StateResponse {
         state_version,
+        supports_start_page: true,
+        supports_command_tabs: true,
         projects,
         focused_project_id,
         fullscreen_terminal: fullscreen,
@@ -254,6 +258,11 @@ pub fn build_state_response(
         folders,
         windows,
         hooks,
+        claude_dialogs: Default::default(),
+        claude_sessions: Vec::new(),
+        claude_pr_links: Default::default(),
+        live_terminal_ids: Vec::new(),
+        terminal_attention: Default::default(),
         // The daemon fills these in from its extension host.
         extensions: Vec::new(),
         // …and these from its settings, which this function does not take.
@@ -309,6 +318,7 @@ mod worktree_wire_tests {
         p.worktree_info = Some(WorktreeMetadata {
             parent_project_id: "repo1".into(),
             color_override: None,
+            custom_name: false,
             main_repo_path: "/p/okena".into(),
             worktree_path: "/p/wt".into(),
             branch_name: branch.into(),

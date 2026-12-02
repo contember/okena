@@ -2,8 +2,9 @@ use crate::auth::AuthStore;
 use crate::bridge::BridgeSender;
 use crate::pty_broadcaster::PtyBroadcaster;
 use crate::routes;
-use okena_core::api::{ApiGitStatus, ApiProcessMemory, ApiTerminalFocusRequest, ApiToast};
+use okena_core::api::{ApiGitStatus, ApiProcessMemory, ApiToast};
 use okena_core::git_poll::GitPollTrigger;
+use okena_core::ws::ClientPresentationRequest;
 use okena_transport::client::LocalEndpoint;
 use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, SocketAddr};
@@ -34,6 +35,7 @@ impl RemoteServer {
     #[allow(clippy::too_many_arguments)]
     pub fn start(
         bridge_tx: BridgeSender,
+        claude_hub: Arc<crate::claude_remote::ClaudeRemoteHub>,
         auth_store: Arc<AuthStore>,
         broadcaster: Arc<PtyBroadcaster>,
         state_version: Arc<watch::Sender<u64>>,
@@ -41,7 +43,7 @@ impl RemoteServer {
         git_status: Arc<watch::Sender<HashMap<String, ApiGitStatus>>>,
         process_memory: Arc<watch::Sender<Option<ApiProcessMemory>>>,
         toast_tx: Arc<tokio::sync::broadcast::Sender<ApiToast>>,
-        terminal_focus_tx: Arc<tokio::sync::broadcast::Sender<ApiTerminalFocusRequest>>,
+        presentation_tx: Arc<tokio::sync::broadcast::Sender<ClientPresentationRequest>>,
         remote_subscribed_terminals: Arc<RwLock<HashMap<u64, HashSet<String>>>>,
         remote_visible_projects: Arc<RwLock<HashMap<u64, HashSet<String>>>>,
         git_poll_trigger_tx: Option<tokio::sync::mpsc::UnboundedSender<GitPollTrigger>>,
@@ -51,6 +53,7 @@ impl RemoteServer {
         ui_owned: bool,
         tls_enabled: bool,
         app_version: &'static str,
+        usage: crate::usage::UsageHub,
     ) -> anyhow::Result<Self> {
         let _slow = okena_core::timing::SlowGuard::new("RemoteServer::start");
         let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -131,7 +134,9 @@ impl RemoteServer {
             );
         }
 
-        let mut local_endpoint = crate::local::default_local_endpoint();
+        let local_endpoint = crate::local::default_local_endpoint();
+        #[cfg(unix)]
+        let mut local_endpoint = local_endpoint;
         #[cfg(unix)]
         let local_listener = match &local_endpoint {
             Some(LocalEndpoint::UnixSocket { path }) => {
@@ -177,7 +182,7 @@ impl RemoteServer {
 
         let start_time = std::time::Instant::now();
         okena_ext_updater::installer::cleanup_old_binary();
-        let update_info = okena_ext_updater::UpdateInfo::new(app_version.to_string());
+        let update_info = okena_ext_updater::UpdateInfo::for_daemon(app_version.to_string());
 
         // Set true once a client authenticates; gates the idle-exit monitor so a
         // freshly-spawned daemon isn't reaped before its GUI first connects.
@@ -204,6 +209,7 @@ impl RemoteServer {
 
             let app = routes::build_router(
                 bridge_tx,
+                claude_hub,
                 auth_store,
                 broadcaster,
                 state_version,
@@ -211,7 +217,7 @@ impl RemoteServer {
                 git_status,
                 process_memory,
                 toast_tx,
-                terminal_focus_tx,
+                presentation_tx,
                 remote_subscribed_terminals,
                 remote_visible_projects,
                 git_poll_trigger_tx,
@@ -222,6 +228,7 @@ impl RemoteServer {
                 had_client,
                 local_bootstrap,
                 update_info,
+                usage,
             );
             #[cfg(unix)]
             let local_server = if let Some((path, listener)) = local_listener {

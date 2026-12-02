@@ -18,18 +18,25 @@ npm run format      # prettier (opt-in; NOT enforced by lint)
 ```
 
 Device build (needs Android NDK / Xcode — see `README.md`): `npm run ubrn:android|ios` then
-`npm run android|ios`. The native host dirs (`android/`, `ios/`) and ubrn output
-(`src/generated/`) are generated and gitignored.
+`npm run android|ios`. Android and iOS host sources are versioned; do not regenerate them from
+the React Native template. Generated contents of `modules/okena-mobile-ffi/` remain gitignored.
+The npm scripts run ubrn from that local package and apply Android generation fixes.
+See `README.md` for the pinned toolchains, CPU leases, and signed CI release procedures.
 
 ## Key boundaries
 
 - **`src/native/okena.ts`** — the `OkenaNative` TS interface: the hand-maintained contract for
   the ~60 functions in `crates/okena-mobile-ffi/src/lib.rs`. Keep both sides in sync.
-  `getOkenaNative()` `require`s the ubrn-generated module from `src/generated` (throws with a
+  `getOkenaNative()` `require`s the local `okena-mobile-ffi` package (throws with a
   "run ubrn" message until generated).
 - **`src/native/cells.ts`** — decoder for the packed cell buffer from `get_visible_cells_packed`
   (the render hot path). Its byte layout is the contract the Rust encoder must match; the jest
   smoke test (`__tests__/cells.test.ts`) guards it.
+- **`modules/okena-terminal-view/`** — versioned local package (NOT generated) with the native
+  terminal renderer: a Fabric component `OkenaTerminalView` (codegen spec in `src/`, Swift view
+  + ObjC++ Fabric wrapper in `ios/`, Kotlin view + ViewManager in `android/`). `TerminalPane`
+  uses it when the `renderer` setting is `'native'`; the default is still `'skia'`. Plan:
+  `docs/sprints/sprint-2026-10-17-native-terminal-view.md`.
 - The native module is **dependency-injected**, never imported globally: stores via
   `configureConnectionStore` / `configureWorkspaceStore`, `TerminalView`/`TerminalPane` via a
   `native` prop. This keeps everything testable with a mock and lets `tsc`/jest run with no

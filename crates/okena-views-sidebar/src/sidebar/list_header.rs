@@ -61,7 +61,7 @@ impl Sidebar {
         let workspace = self.workspace.clone();
         self.focus_manager.update(cx, |fm, cx| {
             workspace.update(cx, |ws, cx| {
-                ws.set_focused_project(fm, None, cx);
+                ws.set_focused_project(fm, window_id, None, cx);
                 // The two overviews select different things and must not be
                 // able to contradict each other.
                 ws.set_agents_overview(window_id, agents, cx);
@@ -378,7 +378,9 @@ impl Sidebar {
                         this.header_menu = None;
                         this.request_broker.update(cx, |broker, cx| {
                             broker.push_overlay_request(
-                                okena_workspace::requests::OverlayRequest::AddProjectDialog,
+                                okena_workspace::requests::OverlayRequest::AddProjectDialog {
+                                    target_connection_id: None,
+                                },
                                 cx,
                             );
                         });
@@ -420,12 +422,10 @@ impl Sidebar {
     /// The overflow menu's contents, which depend on the list it belongs to.
     fn render_overflow_menu(&mut self, window_id: WindowId, cx: &mut Context<Self>) -> AnyElement {
         let t = theme(cx);
-        let (rows, canvas) = {
+        let (rows, grid, canvas) = {
             let ws = self.workspace.read(cx);
-            (
-                ws.grid_layout_mode(window_id).is_rows(),
-                ws.grid_is_canvas(window_id),
-            )
+            let mode = ws.grid_layout_mode(window_id);
+            (mode.is_rows(), mode.is_grid(), ws.grid_is_canvas(window_id))
         };
         let projects_list = matches!(self.list, SidebarList::Projects);
         let mut panel = okena_ui::menu::context_menu_panel("list-overflow-menu", &t)
@@ -537,7 +537,45 @@ impl Sidebar {
                             });
                         },
                         cx,
+                    ))
+                    .child(okena_ui::menu::menu_separator(&t))
+                    // Bulk expand / collapse of the active projects' terminal
+                    // lists (also bound to Expand/CollapseActiveProjects).
+                    .child(self.menu_toggle(
+                        "expand-active-projects",
+                        "Expand active projects",
+                        false,
+                        "icons/chevron-down.svg",
+                        |this, cx| this.set_active_projects_expanded(true, cx),
+                        cx,
+                    ))
+                    .child(self.menu_toggle(
+                        "collapse-active-projects",
+                        "Collapse active projects",
+                        false,
+                        "icons/chevron-up.svg",
+                        |this, cx| this.set_active_projects_expanded(false, cx),
+                        cx,
                     ));
+                // Lanes for the overview grid (no project focused); a focused
+                // family keeps its own toggle in the project menu.
+                if okena_ui::board::status_board_enabled(cx) {
+                    let overview_lanes = self.workspace.read(cx).status_lanes_overview(window_id);
+                    panel = panel
+                        .child(okena_ui::menu::menu_section("Overview", &t))
+                        .child(self.menu_toggle(
+                            "overview-status-lanes",
+                            "Status lanes",
+                            overview_lanes,
+                            "icons/kanban.svg",
+                            move |this, cx| {
+                                this.workspace.update(cx, |ws, cx| {
+                                    ws.toggle_status_lanes_overview(window_id, cx);
+                                });
+                            },
+                            cx,
+                        ));
+                }
             }
             SidebarList::Agents => {
                 let by_activity = self
@@ -603,7 +641,7 @@ impl Sidebar {
             .child(self.menu_toggle(
                 "layout-columns",
                 "Side by side",
-                !rows && !canvas,
+                !rows && !grid && !canvas,
                 "icons/split-vertical.svg",
                 move |this, cx| {
                     this.workspace.update(cx, |ws, cx| {
@@ -626,6 +664,23 @@ impl Sidebar {
                         ws.set_grid_layout_mode(
                             window_id,
                             okena_workspace::state::ProjectLayoutMode::Rows,
+                            cx,
+                        );
+                    });
+                },
+                cx,
+            ))
+            // Equal tiles flowed into rows (upstream's grid layout).
+            .child(self.menu_toggle(
+                "layout-grid",
+                "Grid",
+                grid,
+                "icons/tabs.svg",
+                move |this, cx| {
+                    this.workspace.update(cx, |ws, cx| {
+                        ws.set_grid_layout_mode(
+                            window_id,
+                            okena_workspace::state::ProjectLayoutMode::Grid,
                             cx,
                         );
                     });

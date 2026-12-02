@@ -10,10 +10,46 @@ Wraps `alacritty_terminal` for ANSI processing and `portable-pty` for cross-plat
 | `pty_manager.rs` | `PtyManager` — PTY lifecycle. `PtyHandle` per terminal. Spawns OS reader/writer threads. `PtyOutputSink` trait for broadcasting. |
 | `shell_config.rs` | `ShellType` enum, `CommandBuilder` construction. Cross-platform shell detection (bash/zsh/fish/sh on Unix; cmd/PowerShell/WSL on Windows). |
 | `session_backend.rs` | `SessionBackend` enum — tmux/screen/dtach on Unix; psmux on Windows; per-distro tmux/dtach/screen inside WSL. |
+| `dtach_pool.rs` | Guards for the dtach session pool every daemon of a user shares: owner tags (`tm-<id>.owner`, the profile dir of the daemon that runs the session), `DtachPoolLease` (one `flock`ed file per live daemon in `<pool>/leases/`) and the attached-client probe used by start-up reconciliation. |
+| `pane_scope.rs` | Per-pane systemd user scope with `MemoryHigh`/`MemoryMax`/`MemorySwapMax` (Linux): `PaneMemoryLimits` (the `pane_memory` setting), the `env … systemd-run --user --scope` launcher prefixed to a new pane's program (inside dtach/tmux/screen, never around the session client), and adoption of an unscoped dtach session on reattach via `busctl` `StartTransientUnit` with `PIDs`. `ScopeRunner` is probed once per process (off-thread via `warm_up`) with the launcher's exact argv; `OOMPolicy` (>= 253) and `--expand-environment=no` (>= 254, later releases otherwise expand `$` in the pane's argv) follow `systemd-run --version`; scopes stay off when the daemon is outside `user@<uid>.service` without linger, because logind stops the user manager, and every scope, at logout. |
 | `input.rs` | Key-to-bytes conversion. DECCKM cursor mode handling. Platform-specific modifier mappings. |
 | `backend.rs` | Terminal backend abstraction. |
 | `brief_file.rs` | An agent's opening brief handed over from a file: `@okena-brief-file:<path>` in the launch args is resolved at spawn by a `/bin/sh` wrapper, so the session backend's command does not grow with the brief (tmux refuses more than ~16 KB). Windows/WSL read it back into argv. |
 | `process.rs` | Process spawning utilities. |
+
+## Scrollback archive
+
+alacritty stores every history cell as a 24-byte `Cell`, so history costs
+`lines x columns x 24 B` per terminal, in the daemon and again in each client
+mirror. The grid therefore keeps only `LIVE_HISTORY_LINES` (1,000) history rows
+(alacritty's storage keeps up to 1,000 more allocated as spare); older rows
+move into `terminal/archive.rs` (text plus attribute runs, deflated in 256-row
+blocks). The archive is memory only: terminal output holds secrets, never
+write it to disk.
+
+- `terminal/scrollback.rs` — `Scrollback` (archive, view offset into it, the
+  history-wide selection) and `HistoryView`, the one read path over grid and
+  archive. Line numbers continue below the grid's topmost line, so a row keeps
+  its number when it is archived. Lock order: `term`, then `scrollback`.
+- The grid's own limit stays the full `scrollback_lines`, so one burst loses
+  nothing; `advance_with_prompt_marks` drains it after every ≤ 4 KiB step, and
+  `resize_term` / `set_scrollback_lines` drain too.
+- Anything that reads history or the scrolled viewport (render, search, links,
+  selection, snapshots, `tail_text`, export) goes through `with_history` /
+  `HistoryView`, never `term.grid()` with `display_offset`.
+- Selection: alacritty's `term.selection` mirrors the history selection while
+  both ends are in the grid; once an end is archived, `history_selection.rs`
+  (a port of alacritty's range and text rules) resolves it.
+- A column change reflows archived rows like alacritty's grid, lazily: a full
+  archive takes tens of ms, too long for every frame of a resize drag. Reads
+  through `with_settled_history` (copy, search, export, snapshots) reflow at
+  once; a viewport showing archived rows reflows once the width has held for
+  300 ms (`Terminal::settle_scrolled_history`, called by the renderer). Until
+  then archived rows render clipped or padded, and in the alternate screen the
+  reflow waits for the primary one. Right before it reflows, the archive takes
+  in the rest of a line it ends in from the grid, so no line is split between
+  the two reflows.
+- CSI 3 J (outside the alternate screen) and RIS clear the archive.
 
 ## OSC sequences (sidecar)
 
@@ -21,7 +57,17 @@ Wraps `alacritty_terminal` for ANSI processing and `portable-pty` for cross-plat
 stream as the main processor, for sequences alacritty ignores or answers
 differently than Okena wants: `OSC 7` / `OSC 1337 CurrentDir` (cwd), `OSC 9` /
 `OSC 777` / `OSC 99` (notifications), `OSC 9;4` (progress), `OSC 133` (shell
-marks, via a separate prompt sidecar), and `XTVERSION`.
+marks, via a separate prompt sidecar), `OSC 7501` / `OSC 9001` (agent status),
+and `XTVERSION`.
+
+### `OSC 7501` — Program Status Protocol
+
+Parsed and stored per pane in `terminal/program_status.rs`; the sidecar answers
+the `?` probe (pty owner only), ends `working` / `blocked` records on
+`OSC 133 ; A` and clears all on `RIS`. While a pane has any `7501` record, its
+top record is the pane's agent status and the `OSC 9001` status waits
+underneath (`SidecarPerform::publish_status`). See
+`docs/reference/agent-status.md`.
 
 ### `OSC 9001` — agent status (Okena private)
 
@@ -131,6 +177,8 @@ See the doc comments on `pub struct Terminal` in `terminal.rs` for per-field thr
 - **Batched PTY processing**: The PTY reader thread sends `PtyEvent::Data` via `async_channel`. The host reactor drains all pending events before notifying, avoiding per-byte updates.
 - **Remote output decoupling**: Remote tokio readers call `enqueue_output` (append to `pending_output` + set `dirty`) and ring the manager's capacity-1 activity doorbell. The host reactor's activity pump drains/parses output, then emits targeted pane/sidebar notifications; `with_content` remains the fallback drain. Never restore per-pane polling or hold `term.lock()` on the tokio thread.
 - **Persistent dtach teardown**: `SIGTERM` to the dtach master does not propagate to its PTY child tree. Teardown must keep the socket discoverable, revalidate PID birth markers, quiesce/reap descendants before the master, and unlink only after socket death is verified.
+- **The dtach pool is shared by every daemon of the user.** It is keyed only by `XDG_RUNTIME_DIR` (else `/tmp/okena-<uid>`) and the profile id, so a daemon started with a scratch `HOME`, `TMPDIR` or config dir still sees the panes of the daemon the user works in, also while that Okena is closed. Start-up reconciliation (`reconcile_dtach_sessions`) first tags the untagged sessions each workspace in the pool holds with that workspace's profile, but only while no other daemon is live (panes spawn lazily, so reattaching alone would leave some untagged; a sandbox seeded with a copied workspace must not claim the user's), then kills unknown sessions only when they are its own: tagged with its profile dir, or untagged while no other daemon is live (no `DtachPoolLease`, no control socket in the pool, no `okena --headless` / `okena-daemon` process). A session with a live `dtach` client attached is never killed, and a live session's tag is never overwritten. "Its daemon is not running" never makes a session ours. Anything that tears down pool sessions it does not own by id needs the same guards (`reap_dtach_profile_sessions` skips other config dirs' sessions).
+- **Teardown waits are time-bounded, not attempt-bounded**: both process-tree teardowns (`freeze_process_tree`, `await_killed_exit` in `session_backend.rs`) poll with backoff (10 ms doubling to 200 ms) for up to 500 ms to quiesce and 2 s for SIGKILLed processes to leave, re-SIGKILLing survivors each round. A large tree (an agent with its tools) takes far longer than a few short sleeps. An unverified teardown's error contains `okena_core::api::TEARDOWN_UNVERIFIED`, which the CLI maps to exit 75.
 - **Teardown fixtures must be bounded**: process-tree teardown tests spawn real
   descendants. Keep the fixture to a handful of processes that die on `SIGKILL` —
   never one that re-forks or ignores signals. Exhausting the PID table makes every

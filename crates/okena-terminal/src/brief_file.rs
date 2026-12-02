@@ -103,6 +103,7 @@ pub fn resolve_plan(plan: &TerminalLaunchPlan) -> Option<TerminalLaunchPlan> {
         route: route.unwrap_or_else(|| plan.route.clone()),
         initial_command: command.or_else(|| plan.initial_command.clone()),
         environment: plan.environment.clone(),
+        project_id: plan.project_id.clone(),
     })
 }
 

@@ -8,7 +8,10 @@ use crate::views::layout::layout_container::LayoutContainer;
 use crate::views::layout::pane_drag::PaneMoveState;
 use crate::views::layout::split_pane::{ActiveDrag, DragState};
 use crate::workspace::request_broker::RequestBroker;
-use crate::workspace::state::{FocusedTerminalState, LayoutNode, ProjectData, WindowId, Workspace};
+use crate::workspace::settings::HeaderDensity;
+use crate::workspace::state::{
+    FocusedTerminalState, LayoutNode, ProjectData, ProjectLayoutMode, WindowId, Workspace,
+};
 use gpui::prelude::*;
 use gpui::*;
 use gpui_component::tooltip::Tooltip;
@@ -18,9 +21,14 @@ use std::sync::Arc;
 
 use crate::views::panels::hook_panel::HookPanel;
 use crate::views::window::TerminalsRegistry;
-use okena_core::api::ActionRequest;
 use okena_views_services::service_panel::ServicePanel;
 use okena_workspace::requests::{OverlayRequest, ProjectOverlay, ProjectOverlayKind};
+
+/// Whether the project header uses the two-row comfortable layout. Rows are
+/// short, so they always collapse it to a single row (git info goes inline).
+fn uses_comfortable_header(density: HeaderDensity, mode: ProjectLayoutMode) -> bool {
+    density == HeaderDensity::Comfortable && mode != ProjectLayoutMode::Rows
+}
 
 fn project_header_display_name(project: &ProjectData) -> String {
     project.name.clone()
@@ -152,7 +160,6 @@ pub struct ProjectColumn {
     project_id: String,
     #[allow(dead_code)]
     backend: Arc<dyn TerminalBackend>,
-    #[allow(dead_code)]
     terminals: TerminalsRegistry,
     /// Stored layout container entity (must be created in new(), not render())
     layout_container: Option<Entity<LayoutContainer<ActionDispatcher>>>,
@@ -167,10 +174,7 @@ pub struct ProjectColumn {
     service_panel: Entity<ServicePanel<ActionDispatcher>>,
     /// Self-contained hook panel entity
     hook_panel: Entity<HookPanel>,
-    /// Index into the discoverability tip pool shown on the empty state.
-    /// Advanced by the "Another tip" control; seeded per column so different
-    /// empty columns don't all open on the same tip.
-    tip_index: usize,
+    tip_card: AnyView,
     /// Whether the pointer is over the header. Drives revealing the hide/focus
     /// controls. Tracked in state (not `group_hover`) because the reveal frees
     /// layout space, and toggling `display` via hover styles crashes GPUI
@@ -300,6 +304,29 @@ fn reconcile_info(
 }
 
 impl ProjectColumn {
+    /// Whether this column's layout holds `terminal_id`.
+    pub(crate) fn shows_terminal(&self, terminal_id: &str, cx: &App) -> bool {
+        self.workspace
+            .read(cx)
+            .project(&self.project_id)
+            .and_then(|project| project.layout.as_ref())
+            .is_some_and(|layout| layout.find_terminal_node(terminal_id).is_some())
+    }
+
+    /// Titles are runtime terminal state, not workspace snapshots. Invalidate
+    /// the cached column and its nested tab/pane headers when a title changes.
+    pub(crate) fn refresh_terminal_titles(&mut self, ids: &[String], cx: &mut Context<Self>) {
+        if !ids.iter().any(|id| self.shows_terminal(id, cx)) {
+            return;
+        }
+        if let Some(container) = &self.layout_container {
+            container.update(cx, |container, cx| {
+                container.refresh_terminal_titles(ids, cx)
+            });
+        }
+        cx.notify();
+    }
+
     // GPUI view constructor: each param is a distinct injected dependency.
     #[allow(clippy::too_many_arguments)]
     pub fn new(
@@ -416,7 +443,7 @@ impl ProjectColumn {
             git_header,
             service_panel,
             hook_panel,
-            tip_index: crate::views::tips::next_start_index(),
+            tip_card: crate::views::tips::new_tip_card(cx),
             header_hovered: false,
             info_panel_ctx: None,
             info_panel: None,
@@ -730,6 +757,7 @@ impl ProjectColumn {
                     active_drag,
                     pane_move,
                     action_dispatcher,
+                    crate::views::tips::new_tip_card,
                     cx,
                 )
             }));
@@ -902,6 +930,83 @@ impl ProjectColumn {
             })
     }
 
+    /// The status pill after the project name: the column's name in its
+    /// colour when a status is set, a muted "Status" affordance while the
+    /// header is hovered otherwise. Click opens the status picker. Nothing
+    /// while the status board is off in settings.
+    fn render_status_pill(
+        &self,
+        project: &ProjectData,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        if !okena_ui::board::status_board_enabled(cx) {
+            return None;
+        }
+        let t = theme(cx);
+        let columns = okena_ui::board::board_columns(cx);
+        let column = project
+            .status
+            .as_deref()
+            .and_then(|id| columns.iter().find(|c| c.id == id));
+        let (label, color) = match column {
+            Some(column) => (
+                column.name.clone(),
+                match column.color {
+                    okena_core::theme::FolderColor::Default => t.text_secondary,
+                    color => t.get_folder_color(color),
+                },
+            ),
+            None if self.header_hovered => ("Status".to_string(), t.text_muted),
+            None => return None,
+        };
+        let project_id = self.project_id.clone();
+        let request_broker = self.request_broker.clone();
+        Some(
+            div()
+                .id("project-status-pill")
+                .flex_shrink_0()
+                .h(px(16.0))
+                .px(px(6.0))
+                .rounded(px(8.0))
+                .bg(rgb(t.bg_hover))
+                .flex()
+                .items_center()
+                .gap(px(4.0))
+                .cursor_pointer()
+                .hover(|s| s.bg(rgb(t.border)))
+                .child(
+                    div()
+                        .size(px(6.0))
+                        .rounded_full()
+                        .bg(rgb(color))
+                        .flex_shrink_0(),
+                )
+                .child(
+                    div()
+                        .text_size(ui_text_sm(cx))
+                        .text_color(rgb(color))
+                        .whitespace_nowrap()
+                        .child(label),
+                )
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(move |_, window, cx| {
+                    request_broker.update(cx, |broker, cx| {
+                        broker.push_overlay_request(
+                            OverlayRequest::Project(ProjectOverlay {
+                                project_id: project_id.clone(),
+                                kind: ProjectOverlayKind::StatusPicker {
+                                    position: window.mouse_position(),
+                                },
+                            }),
+                            cx,
+                        );
+                    });
+                    cx.stop_propagation();
+                })
+                .into_any_element(),
+        )
+    }
+
     /// `info` is whether the column is showing its info, or `None` when it
     /// cannot show any — the toggle only exists where it would do something.
     fn render_header(
@@ -922,21 +1027,23 @@ impl ProjectColumn {
         let folder_color = t.get_folder_color(effective_color);
         let app_settings = crate::settings::settings(cx);
         let density = app_settings.header_density;
+        let (layout_mode, is_compact_tile) = {
+            let ws = self.workspace.read(cx);
+            (
+                ws.grid_layout_mode(self.window_id),
+                ws.is_compact_tile(self.window_id, &self.project_id),
+            )
+        };
         // In the rows layout each project is short, so vertical space is
         // precious: collapse the comfortable two-row header back to a single
         // row (git info still shows, just inline) when the grid is stacked.
-        let is_rows = self
-            .workspace
-            .read(cx)
-            .grid_layout_mode(self.window_id)
-            .is_rows();
-        let is_comfortable =
-            density == crate::workspace::settings::HeaderDensity::Comfortable && !is_rows;
+        let is_comfortable = uses_comfortable_header(density, layout_mode);
 
         // Reading the focus state clones a String + Vec, so stay behind the
-        // opt-in rather than paying for it on every repaint by default.
-        let focused_terminal_target = app_settings
-            .auto_hide_single_terminal_header
+        // opt-in (or a compact tile, whose terminal has no title bar of its
+        // own) rather than paying for it on every repaint by default.
+        let focused_terminal_target = (app_settings.auto_hide_single_terminal_header
+            || is_compact_tile)
             .then(|| {
                 let focus_manager = self.focus_manager.read(cx);
                 let focused = focus_manager.focused_terminal_state();
@@ -974,6 +1081,15 @@ impl ProjectColumn {
                 .bg(rgb(folder_color))
                 .into_any_element()
         };
+
+        let status_pill = self.render_status_pill(project, cx);
+
+        // A compact tile folds the terminal's title bar into this row: its
+        // status icon (bell, agent lifecycle, idle) and its name.
+        let terminal_title_el = focused_terminal_target
+            .as_ref()
+            .filter(|_| is_compact_tile)
+            .map(|target| self.render_terminal_title(project, &target.terminal_id, cx));
 
         let project_name_el = {
             let display_name = project_header_display_name(project);
@@ -1091,7 +1207,27 @@ impl ProjectColumn {
                                 .size(px(14.0))
                                 .text_color(rgb(t.text_secondary)),
                         )
-                        .tooltip(move |_window, cx| Tooltip::new(vis_tooltip).build(_window, cx)),
+                        .tooltip({
+                            let focus_manager = self.focus_manager.clone();
+                            let project_id = self.project_id.clone();
+                            move |window, cx| {
+                                let fm = focus_manager.read(cx);
+                                let matches = fm
+                                    .focused_terminal_state()
+                                    .map(|state| state.project_id)
+                                    .or_else(|| fm.focused_project_id().cloned())
+                                    .as_ref()
+                                    == Some(&project_id);
+                                okena_ui::shortcuts::action_tooltip(
+                                    vis_tooltip,
+                                    matches.then_some(
+                                        &crate::keybindings::ToggleProjectVisibility as &dyn Action,
+                                    ),
+                                    window,
+                                    cx,
+                                )
+                            }
+                        }),
                 )
                 .child(
                     div()
@@ -1115,7 +1251,7 @@ impl ProjectColumn {
                                     // Toggle: when already focused, clear
                                     // focus to return to the overview.
                                     let target = if is_focused_view { None } else { Some(pid) };
-                                    ws.set_focused_project(fm, target, cx);
+                                    ws.set_focused_project(fm, window_id_for_hide, target, cx);
                                 });
                                 cx.notify();
                             });
@@ -1126,7 +1262,37 @@ impl ProjectColumn {
                                 .size(px(14.0))
                                 .text_color(rgb(t.text_secondary)),
                         )
-                        .tooltip(move |_window, cx| Tooltip::new(focus_tooltip).build(_window, cx)),
+                        .tooltip({
+                            let focus_manager = self.focus_manager.clone();
+                            let workspace = self.workspace.clone();
+                            let project_id = self.project_id.clone();
+                            let window_id = self.window_id;
+                            move |window, cx| {
+                                let fm = focus_manager.read(cx);
+                                // The keyboard exit also clears the folder filter;
+                                // the button does not. Show it only for an equal result.
+                                let matches = if is_focused_view {
+                                    fm.focused_project_id() == Some(&project_id)
+                                        && workspace
+                                            .read(cx)
+                                            .active_folder_filter(window_id)
+                                            .is_none()
+                                } else {
+                                    fm.focused_project_id().is_none()
+                                        && fm
+                                            .focused_terminal_state()
+                                            .is_some_and(|state| state.project_id == project_id)
+                                };
+                                okena_ui::shortcuts::action_tooltip(
+                                    focus_tooltip,
+                                    matches.then_some(
+                                        &crate::keybindings::FocusActiveProject as &dyn Action,
+                                    ),
+                                    window,
+                                    cx,
+                                )
+                            }
+                        }),
                 )
                 .into_any_element()
         });
@@ -1157,6 +1323,7 @@ impl ProjectColumn {
                 Some(target.terminal_id),
                 self.backend.supports_buffer_capture(),
                 true,
+                None,
                 cx,
             )
             .into_any_element()
@@ -1285,10 +1452,16 @@ impl ProjectColumn {
                         .justify_between()
                         .child(
                             h_flex()
+                                // Shrink so a long compact-tile title truncates
+                                // instead of pushing the right controls out.
+                                .flex_1()
+                                .min_w_0()
                                 .gap(px(6.0))
                                 .overflow_hidden()
                                 .child(worktree_dot)
-                                .child(project_name_el),
+                                .child(project_name_el)
+                                .children(terminal_title_el)
+                                .children(status_pill),
                         )
                         .child(right_controls),
                 )
@@ -1331,6 +1504,8 @@ impl ProjectColumn {
                         .overflow_hidden()
                         .child(worktree_dot)
                         .child(project_name_el)
+                        .children(terminal_title_el)
+                        .children(status_pill)
                         .child(git_status_el),
                 )
                 .child(right_controls)
@@ -1347,6 +1522,58 @@ impl ProjectColumn {
                     .bg(rgb(folder_color)),
             )
             .child(header_body)
+    }
+
+    /// The terminal's status icon and name, as its own title bar shows them.
+    fn render_terminal_title(
+        &self,
+        project: &ProjectData,
+        terminal_id: &str,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let t = theme(cx);
+        let (label, has_bell, agent_status, is_waiting) = {
+            let guard = self.terminals.lock();
+            let terminal = guard.get(terminal_id);
+            let title = terminal.and_then(|term| term.title());
+            (
+                project.terminal_display_name(terminal_id, title),
+                terminal.is_some_and(|term| term.has_bell() || term.has_notification()),
+                terminal.and_then(|term| term.agent_status()),
+                terminal.is_some_and(|term| term.is_waiting_for_input()),
+            )
+        };
+        let is_hook = project.hook_terminals.contains_key(terminal_id);
+        let (icon, color) = okena_views_terminal::layout::layout_container::terminal_status_icon(
+            has_bell,
+            agent_status.as_ref(),
+            is_hook,
+            is_waiting,
+            true,
+            &t,
+        );
+        h_flex()
+            .min_w_0()
+            .gap(px(4.0))
+            .overflow_hidden()
+            .child(
+                svg()
+                    .path(icon)
+                    .size(px(12.0))
+                    .flex_shrink_0()
+                    .text_color(rgb(color)),
+            )
+            .child(
+                div()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .text_ellipsis()
+                    .text_size(ui_text_md(cx))
+                    .text_color(rgb(t.text_secondary))
+                    .child(label),
+            )
+            .into_any_element()
     }
 
     /// Render the closing state shown while a worktree is being torn down.
@@ -1591,148 +1818,29 @@ impl ProjectColumn {
 
     fn render_empty_state(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let t = theme(cx);
-        let project_id = self.project_id.clone();
+        let settings = crate::settings::settings_entity(cx).read(cx);
+        let show_start_page = settings.settings.show_start_page
+            && self
+                .action_dispatcher
+                .as_ref()
+                .is_some_and(|dispatcher| dispatcher.supports_start_page(cx));
+        let buttons = show_start_page.then_some(settings.settings.start_page_buttons.as_slice());
 
-        v_flex()
-            .items_center()
-            .justify_center()
+        let content = okena_views_terminal::layout::start_page::render_start_page_content(
+            &self.project_id,
+            None,
+            buttons,
+            self.action_dispatcher.as_ref(),
+            self.tip_card.clone(),
+            cx,
+        );
+
+        div()
+            .id("empty-project-start-page")
             .size_full()
-            .gap(px(16.0))
+            .overflow_y_scroll()
             .bg(rgb(t.bg_primary))
-            .child(
-                svg()
-                    .path("icons/folder.svg")
-                    .size(px(48.0))
-                    .text_color(rgb(t.text_muted)),
-            )
-            .child(
-                div()
-                    .text_size(ui_text_xl(cx))
-                    .text_color(rgb(t.text_muted))
-                    .child("No terminal attached"),
-            )
-            .child(
-                div()
-                    .id("start-terminal-btn")
-                    .cursor_pointer()
-                    .px(px(16.0))
-                    .py(px(8.0))
-                    .rounded(px(6.0))
-                    .bg(rgb(t.button_primary_bg))
-                    .hover(|s| s.bg(rgb(t.button_primary_hover)))
-                    .flex()
-                    .items_center()
-                    .gap(px(8.0))
-                    .child(
-                        svg()
-                            .path("icons/terminal.svg")
-                            .size(px(14.0))
-                            .text_color(rgb(t.button_primary_fg)),
-                    )
-                    .child(
-                        div()
-                            .text_size(ui_text_md(cx))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(rgb(t.button_primary_fg))
-                            .child("Start Terminal"),
-                    )
-                    .on_click({
-                        let dispatcher = self.action_dispatcher.clone();
-                        move |_, _window, cx| {
-                            if let Some(ref dispatcher) = dispatcher {
-                                dispatcher.dispatch(
-                                    ActionRequest::CreateTerminal {
-                                        project_id: project_id.clone(),
-                                    },
-                                    cx,
-                                );
-                            }
-                        }
-                    }),
-            )
-            .child(self.render_tip(cx))
-    }
-
-    /// Render a single rotating discoverability tip below the empty-state CTA.
-    fn render_tip(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let t = theme(cx);
-        let tip = crate::views::tips::tip_at(self.tip_index);
-        // Live keybinding chip when the tip maps to an action; otherwise the
-        // static trigger hint. `None` => no chip at all.
-        let chip = tip
-            .action
-            .and_then(crate::views::tips::shortcut_for_action)
-            .or_else(|| tip.hint.map(str::to_string));
-
-        v_flex()
-            .items_center()
-            .gap(px(10.0))
-            .mt(px(20.0))
-            .max_w(px(340.0))
-            .px(px(20.0))
-            .py(px(16.0))
-            .rounded(px(10.0))
-            .bg(rgb(t.bg_secondary))
-            .border_1()
-            .border_color(rgb(t.border))
-            .child(
-                h_flex()
-                    .items_center()
-                    .gap(px(6.0))
-                    .child(
-                        svg()
-                            .path("icons/lightbulb.svg")
-                            .size(px(13.0))
-                            .text_color(rgb(t.button_primary_bg)),
-                    )
-                    .child(
-                        div()
-                            .text_size(ui_text_sm(cx))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(t.button_primary_bg))
-                            .child("TIP"),
-                    ),
-            )
-            .child(
-                div()
-                    .text_size(ui_text_ms(cx))
-                    .text_color(rgb(t.text_secondary))
-                    .text_center()
-                    .child(tip.text),
-            )
-            .children(chip.map(|c| {
-                div()
-                    .px(px(8.0))
-                    .py(px(3.0))
-                    .rounded(px(5.0))
-                    .bg(rgb(t.bg_primary))
-                    .border_1()
-                    .border_color(rgb(t.border))
-                    .text_size(ui_text_sm(cx))
-                    .text_color(rgb(t.text_secondary))
-                    .child(c)
-            }))
-            .child(
-                h_flex()
-                    .id("next-tip-btn")
-                    .cursor_pointer()
-                    .items_center()
-                    .gap(px(4.0))
-                    .mt(px(2.0))
-                    .text_color(rgb(t.text_muted))
-                    .hover(|s| s.text_color(rgb(t.text_secondary)))
-                    .child(
-                        svg()
-                            .path("icons/refresh.svg")
-                            .size(px(11.0))
-                            .text_color(rgb(t.text_muted)),
-                    )
-                    .child(div().text_size(ui_text_sm(cx)).child("Another tip"))
-                    .on_click(cx.listener(|this, _ev, _window, cx| {
-                        this.tip_index = this.tip_index.wrapping_add(1);
-                        cx.notify();
-                    })),
-            )
+            .child(content)
     }
 }
 
@@ -1759,7 +1867,8 @@ impl Render for ProjectColumn {
 
                 // Soft tinted background based on folder color (when enabled)
                 let bg_color = if crate::settings::settings(cx).color_tinted_background {
-                    let color = workspace.effective_folder_color(&project);
+                    let color = okena_ui::board::status_color(project.status.as_deref(), cx)
+                        .unwrap_or_else(|| workspace.effective_folder_color(&project));
                     if color != crate::theme::FolderColor::Default {
                         rgb(crate::ui::tint_color(
                             t.bg_primary,
@@ -1924,9 +2033,11 @@ impl Render for ProjectColumn {
 mod tests {
     use super::{
         ColumnContent, FocusedTerminalHeaderTarget, column_content, focused_terminal_header_target,
-        project_header_display_name,
+        project_header_display_name, uses_comfortable_header,
     };
+    use crate::workspace::settings::HeaderDensity;
     use crate::workspace::settings::HooksConfig;
+    use crate::workspace::state::ProjectLayoutMode;
     use crate::workspace::state::{
         FocusedTerminalState, LayoutNode, ProjectData, SplitDirection, WorktreeMetadata,
     };
@@ -1941,6 +2052,7 @@ mod tests {
             path: "/tmp/repo-worktree".to_string(),
             layout: None,
             terminal_names: HashMap::new(),
+            status: None,
             hidden_terminals: HashMap::new(),
             worktree_info: None,
             worktree_ids: Vec::new(),
@@ -2191,12 +2303,25 @@ mod tests {
         project.worktree_info = Some(WorktreeMetadata {
             parent_project_id: "parent".to_string(),
             color_override: None,
+            custom_name: false,
             main_repo_path: "/tmp/repo".to_string(),
             worktree_path: "/tmp/repo-worktree".to_string(),
             branch_name: "feature/login".to_string(),
         });
 
         assert_eq!(project_header_display_name(&project), "feature-login");
+    }
+
+    #[test]
+    fn comfortable_header_follows_density_except_in_rows() {
+        use HeaderDensity::{Comfortable, Compact};
+        use ProjectLayoutMode::{Columns, Grid, Rows};
+        assert!(uses_comfortable_header(Comfortable, Columns));
+        assert!(uses_comfortable_header(Comfortable, Grid));
+        assert!(!uses_comfortable_header(Comfortable, Rows));
+        for mode in [Columns, Rows, Grid] {
+            assert!(!uses_comfortable_header(Compact, mode));
+        }
     }
 }
 

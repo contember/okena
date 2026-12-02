@@ -23,6 +23,8 @@ fn default_zoom_level() -> f32 {
 pub enum LayoutNode {
     Terminal {
         terminal_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        start_page: Option<okena_core::api::StartPage>,
         /// A restored session awaiting successful PTY creation. Travels with this leaf.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pending_agent_resume: Option<okena_core::agent_session::AgentSession>,
@@ -43,8 +45,6 @@ pub enum LayoutNode {
         /// back.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         agent: bool,
-        #[serde(default)]
-        show_name_when_inactive: bool,
     },
     Split {
         direction: SplitDirection,
@@ -59,6 +59,35 @@ pub enum LayoutNode {
 }
 
 impl LayoutNode {
+    pub fn new_start_page(page: okena_core::api::StartPage) -> Self {
+        let mut node = Self::new_terminal();
+        if let Self::Terminal { start_page, .. } = &mut node {
+            *start_page = Some(page);
+        }
+        node
+    }
+
+    /// Identity of a visible layout pane, including a deferred Start Page.
+    pub fn pane_id(&self) -> Option<&str> {
+        match self {
+            Self::Terminal {
+                terminal_id,
+                start_page,
+                ..
+            } => terminal_id
+                .as_deref()
+                .or_else(|| start_page.as_ref().map(|page| page.id.as_str())),
+            _ => None,
+        }
+    }
+
+    pub fn start_page(&self) -> Option<&okena_core::api::StartPage> {
+        match self {
+            Self::Terminal { start_page, .. } => start_page.as_ref(),
+            _ => None,
+        }
+    }
+
     pub fn pending_agent_resume(&self) -> Option<&okena_core::agent_session::AgentSession> {
         match self {
             Self::Terminal {
@@ -153,13 +182,13 @@ impl LayoutNode {
     pub fn new_terminal() -> Self {
         LayoutNode::Terminal {
             terminal_id: None,
+            start_page: None,
             pending_agent_resume: None,
             minimized: false,
             detached: false,
             shell_type: ShellType::Default,
             zoom_level: 1.0,
             agent: false,
-            show_name_when_inactive: false,
         }
     }
 
@@ -181,13 +210,13 @@ impl LayoutNode {
 
         LayoutNode::Terminal {
             terminal_id: None,
+            start_page: None,
             pending_agent_resume: None,
             minimized: false,
             detached: false,
             shell_type: ShellType::for_command(full_cmd),
             zoom_level: 1.0,
             agent: false,
-            show_name_when_inactive: false,
         }
     }
 
@@ -219,23 +248,36 @@ impl LayoutNode {
         }
     }
 
-    /// Collect all terminal IDs in this layout tree
-    pub fn collect_terminal_ids(&self) -> Vec<String> {
+    /// Collect the ID of every pane: terminal IDs, and Start Page IDs for
+    /// panes still waiting on a Start Page.
+    pub fn collect_pane_ids(&self) -> Vec<String> {
         let mut ids = Vec::new();
-        self.collect_terminal_ids_recursive(&mut ids);
+        self.collect_ids_recursive(&mut ids, true);
         ids
     }
 
-    fn collect_terminal_ids_recursive(&self, ids: &mut Vec<String>) {
+    /// Collect all terminal IDs in this layout tree
+    pub fn collect_terminal_ids(&self) -> Vec<String> {
+        let mut ids = Vec::new();
+        self.collect_ids_recursive(&mut ids, false);
+        ids
+    }
+
+    fn collect_ids_recursive(&self, ids: &mut Vec<String>, include_pages: bool) {
         match self {
             LayoutNode::Terminal { terminal_id, .. } => {
-                if let Some(id) = terminal_id {
-                    ids.push(id.clone());
+                let id = if include_pages {
+                    self.pane_id()
+                } else {
+                    terminal_id.as_deref()
+                };
+                if let Some(id) = id {
+                    ids.push(id.to_owned());
                 }
             }
             LayoutNode::Split { children, .. } | LayoutNode::Tabs { children, .. } => {
                 for child in children {
-                    child.collect_terminal_ids_recursive(ids);
+                    child.collect_ids_recursive(ids, include_pages);
                 }
             }
         }
@@ -336,8 +378,14 @@ impl LayoutNode {
         current_path: Vec<usize>,
     ) -> Option<Vec<usize>> {
         match self {
-            LayoutNode::Terminal { terminal_id, .. } => {
-                if terminal_id.as_deref() == Some(target_id) {
+            LayoutNode::Terminal {
+                terminal_id,
+                start_page,
+                ..
+            } => {
+                if terminal_id.as_deref() == Some(target_id)
+                    || start_page.as_ref().is_some_and(|page| page.id == target_id)
+                {
                     Some(current_path)
                 } else {
                     None
@@ -478,9 +526,9 @@ impl LayoutNode {
         }
     }
 
-    /// Collect terminal IDs that are behind a non-active tab.
+    /// Collect pane IDs that are behind a non-active tab.
     /// A terminal is "inactive" if any ancestor Tabs node has it in a non-active child.
-    pub fn collect_inactive_tab_terminal_ids(&self) -> HashSet<String> {
+    pub fn collect_inactive_tab_pane_ids(&self) -> HashSet<String> {
         let mut result = HashSet::new();
         self.collect_inactive_tabs_recursive(&mut result, false);
         result
@@ -492,9 +540,9 @@ impl LayoutNode {
         is_behind_inactive_tab: bool,
     ) {
         match self {
-            LayoutNode::Terminal { terminal_id, .. } => {
-                if is_behind_inactive_tab && let Some(id) = terminal_id {
-                    result.insert(id.clone());
+            LayoutNode::Terminal { .. } => {
+                if is_behind_inactive_tab && let Some(id) = self.pane_id() {
+                    result.insert(id.to_owned());
                 }
             }
             LayoutNode::Split { children, .. } => {
@@ -514,9 +562,9 @@ impl LayoutNode {
         }
     }
 
-    /// Collect terminal IDs that belong to a Tabs node with 2+ children.
+    /// Collect pane IDs that belong to a Tabs node with 2+ children.
     /// These terminals are visually grouped in the sidebar with a vertical line.
-    pub fn collect_tab_group_terminal_ids(&self) -> HashSet<String> {
+    pub fn collect_tab_group_pane_ids(&self) -> HashSet<String> {
         let mut result = HashSet::new();
         self.collect_tab_group_recursive(&mut result, false);
         result
@@ -524,9 +572,9 @@ impl LayoutNode {
 
     fn collect_tab_group_recursive(&self, result: &mut HashSet<String>, inside_tab_group: bool) {
         match self {
-            LayoutNode::Terminal { terminal_id, .. } => {
-                if inside_tab_group && let Some(id) = terminal_id {
-                    result.insert(id.clone());
+            LayoutNode::Terminal { .. } => {
+                if inside_tab_group && let Some(id) = self.pane_id() {
+                    result.insert(id.to_owned());
                 }
             }
             LayoutNode::Split { children, .. } => {
@@ -685,6 +733,7 @@ impl LayoutNode {
             LayoutNode::Terminal {
                 terminal_id: None,
                 agent: false,
+                start_page: None,
                 ..
             } => Some(current_path),
             LayoutNode::Terminal { .. } => None,
@@ -934,17 +983,20 @@ impl LayoutNode {
             LayoutNode::Terminal {
                 shell_type,
                 zoom_level,
-                show_name_when_inactive,
                 ..
             } => LayoutNode::Terminal {
                 terminal_id: None,
+                start_page: None,
                 pending_agent_resume: None,
                 minimized: false,
                 detached: false,
-                shell_type: shell_type.clone(),
+                // A fresh pane in a cloned project should open a shell.
+                shell_type: match shell_type {
+                    ShellType::Program { .. } => ShellType::Default,
+                    shell => shell.clone(),
+                },
                 zoom_level: *zoom_level,
                 agent: false,
-                show_name_when_inactive: *show_name_when_inactive,
             },
             LayoutNode::Split {
                 direction,
@@ -1173,22 +1225,22 @@ impl LayoutNode {
     pub fn from_api(api: &okena_core::api::ApiLayoutNode) -> Self {
         match api {
             okena_core::api::ApiLayoutNode::Terminal {
+                start_page,
                 terminal_id,
                 minimized,
                 detached,
                 shell_type,
                 agent,
-                show_name_when_inactive,
                 ..
             } => LayoutNode::Terminal {
                 terminal_id: terminal_id.clone(),
+                start_page: start_page.clone(),
                 pending_agent_resume: None,
                 minimized: *minimized,
                 detached: *detached,
                 shell_type: shell_type.clone(),
                 zoom_level: 1.0,
                 agent: *agent,
-                show_name_when_inactive: *show_name_when_inactive,
             },
             okena_core::api::ApiLayoutNode::Split {
                 direction,
@@ -1214,22 +1266,25 @@ impl LayoutNode {
     pub fn from_api_prefixed(api: &okena_core::api::ApiLayoutNode, prefix: &str) -> Self {
         match api {
             okena_core::api::ApiLayoutNode::Terminal {
+                start_page,
                 terminal_id,
                 minimized,
                 detached,
                 shell_type,
                 agent,
-                show_name_when_inactive,
                 ..
             } => LayoutNode::Terminal {
                 terminal_id: terminal_id.as_ref().map(|id| format!("{}:{}", prefix, id)),
+                start_page: start_page.clone().map(|mut page| {
+                    page.id = format!("{prefix}:{}", page.id);
+                    page
+                }),
                 pending_agent_resume: None,
                 minimized: *minimized,
                 detached: *detached,
                 shell_type: shell_type.clone(),
                 zoom_level: 1.0,
                 agent: *agent,
-                show_name_when_inactive: *show_name_when_inactive,
             },
             okena_core::api::ApiLayoutNode::Split {
                 direction,
@@ -1268,12 +1323,12 @@ impl LayoutNode {
     ) -> okena_core::api::ApiLayoutNode {
         match self {
             LayoutNode::Terminal {
+                start_page,
                 terminal_id,
                 minimized,
                 detached,
                 shell_type,
                 agent,
-                show_name_when_inactive,
                 ..
             } => {
                 let (cols, rows) = terminal_id
@@ -1281,12 +1336,21 @@ impl LayoutNode {
                     .and_then(|id| sizes.get(id))
                     .map(|&(c, r)| (Some(c), Some(r)))
                     .unwrap_or((None, None));
+                // The daemon keeps the launch mode. Clients only need the
+                // program identity to display the pane and quote pasted paths.
+                let shell_type = match shell_type {
+                    ShellType::Program { path, args } => ShellType::Custom {
+                        path: path.clone(),
+                        args: args.clone(),
+                    },
+                    shell => shell.clone(),
+                };
                 okena_core::api::ApiLayoutNode::Terminal {
+                    start_page: start_page.clone(),
                     terminal_id: terminal_id.clone(),
                     minimized: *minimized,
                     detached: *detached,
-                    shell_type: shell_type.clone(),
-                    show_name_when_inactive: *show_name_when_inactive,
+                    shell_type,
                     cols,
                     rows,
                     agent: *agent,
@@ -1326,6 +1390,7 @@ mod tests {
     fn fresh_layouts_and_api_mirrors_do_not_inherit_pending_resumes() {
         let node = LayoutNode::Terminal {
             terminal_id: None,
+            start_page: None,
             pending_agent_resume: Some(okena_core::agent_session::AgentSession {
                 agent: "claude-code".into(),
                 session_id: "11111111-2222-3333-4444-555555555555".into(),
@@ -1336,7 +1401,6 @@ mod tests {
             shell_type: Default::default(),
             zoom_level: 1.0,
             agent: false,
-            show_name_when_inactive: false,
         };
         assert!(node.clone_structure().pending_agent_resume().is_none());
         assert!(
@@ -1351,86 +1415,48 @@ mod tests {
     fn terminal(id: &str) -> LayoutNode {
         LayoutNode::Terminal {
             terminal_id: Some(id.to_string()),
+            start_page: None,
             pending_agent_resume: None,
             minimized: false,
             detached: false,
             shell_type: ShellType::Default,
             zoom_level: 1.0,
             agent: false,
-            show_name_when_inactive: false,
         }
     }
 
     fn terminal_minimized(id: &str) -> LayoutNode {
         LayoutNode::Terminal {
             terminal_id: Some(id.to_string()),
+            start_page: None,
             pending_agent_resume: None,
             minimized: true,
             detached: false,
             shell_type: ShellType::Default,
             zoom_level: 1.0,
             agent: false,
-            show_name_when_inactive: false,
         }
     }
 
     #[test]
-    fn name_overlay_defaults_off_in_older_layouts_and_snapshots() {
-        let json = r#"{"type":"terminal","terminal_id":"t1","minimized":false,"detached":false}"#;
+    fn layouts_with_the_retired_name_overlay_flag_still_load() {
+        let json = r#"{"type":"terminal","terminal_id":"t1","minimized":false,"detached":false,"show_name_when_inactive":true}"#;
         let stored: LayoutNode = serde_json::from_str(json).unwrap();
         let api: okena_core::api::ApiLayoutNode = serde_json::from_str(json).unwrap();
         assert_eq!(stored, terminal("t1"));
         assert_eq!(LayoutNode::from_api(&api), terminal("t1"));
     }
 
-    #[test]
-    fn name_overlay_survives_persistence_and_remote_snapshots() {
-        let mut enabled = terminal("t1");
-        if let LayoutNode::Terminal {
-            show_name_when_inactive,
-            ..
-        } = &mut enabled
-        {
-            *show_name_when_inactive = true;
-        }
-        let stored = serde_json::to_string(&enabled).unwrap();
-        assert_eq!(
-            serde_json::from_str::<LayoutNode>(&stored).unwrap(),
-            enabled
-        );
-
-        let api = enabled.to_api();
-        assert_eq!(LayoutNode::from_api(&api), enabled);
-        let mut prefixed = enabled.clone();
-        prefixed.replace_terminal_id("t1", "remote:c1:t1");
-        assert_eq!(LayoutNode::from_api_prefixed(&api, "remote:c1"), prefixed);
-
-        let disabled = terminal("t1");
-        assert_eq!(LayoutNode::merge_visual_state(&enabled, &disabled), enabled);
-        assert_eq!(
-            LayoutNode::merge_visual_state(&disabled, &enabled),
-            disabled
-        );
-        assert!(matches!(
-            enabled.clone_structure(),
-            LayoutNode::Terminal {
-                terminal_id: None,
-                show_name_when_inactive: true,
-                ..
-            }
-        ));
-    }
-
     fn terminal_detached(id: &str) -> LayoutNode {
         LayoutNode::Terminal {
             terminal_id: Some(id.to_string()),
+            start_page: None,
             pending_agent_resume: None,
             minimized: false,
             detached: true,
             shell_type: ShellType::Default,
             zoom_level: 1.0,
             agent: false,
-            show_name_when_inactive: false,
         }
     }
 
@@ -1479,13 +1505,13 @@ mod tests {
             terminal("a"),
             LayoutNode::Terminal {
                 terminal_id: Some("b".to_string()),
+                start_page: None,
                 pending_agent_resume: None,
                 minimized: false,
                 detached: false,
                 shell_type: ShellType::Default,
                 zoom_level: 2.5,
                 agent: false,
-                show_name_when_inactive: false,
             },
         ]);
         let node = tree.find_terminal_node("b").expect("b present");
@@ -2329,6 +2355,7 @@ mod tests {
     fn merge_matching_terminals_preserves_visual_flags() {
         let server = LayoutNode::Terminal {
             terminal_id: Some("t1".to_string()),
+            start_page: None,
             pending_agent_resume: None,
             minimized: false,
             detached: false,
@@ -2338,17 +2365,16 @@ mod tests {
             },
             zoom_level: 1.0,
             agent: false,
-            show_name_when_inactive: false,
         };
         let local = LayoutNode::Terminal {
             terminal_id: Some("t1".to_string()),
+            start_page: None,
             pending_agent_resume: None,
             minimized: true,
             detached: true,
             shell_type: ShellType::Default,
             zoom_level: 1.75,
             agent: false,
-            show_name_when_inactive: false,
         };
         let merged = LayoutNode::merge_visual_state(&server, &local);
         match merged {
@@ -2381,6 +2407,7 @@ mod tests {
     fn api_layout_preserves_daemon_shell_type() {
         let node = LayoutNode::Terminal {
             terminal_id: Some("t1".to_string()),
+            start_page: None,
             pending_agent_resume: None,
             minimized: false,
             detached: false,
@@ -2390,7 +2417,6 @@ mod tests {
             },
             zoom_level: 2.0,
             agent: false,
-            show_name_when_inactive: false,
         };
 
         let restored = LayoutNode::from_api(&node.to_api());
@@ -2514,13 +2540,13 @@ mod tests {
             children: vec![
                 LayoutNode::Terminal {
                     terminal_id: Some("t1".to_string()),
+                    start_page: None,
                     pending_agent_resume: None,
                     minimized: false,
                     detached: false,
                     shell_type: ShellType::Default,
                     zoom_level: 1.75,
                     agent: false,
-                    show_name_when_inactive: false,
                 },
                 terminal_minimized("t2"),
             ],
@@ -2624,13 +2650,13 @@ mod tests {
             children: vec![
                 LayoutNode::Terminal {
                     terminal_id: Some("t1".to_string()),
+                    start_page: None,
                     pending_agent_resume: None,
                     minimized: true,
                     detached: false,
                     shell_type: ShellType::Default,
                     zoom_level: 1.0,
                     agent: false,
-                    show_name_when_inactive: false,
                 },
                 LayoutNode::Tabs {
                     children: vec![terminal("t2"), terminal("t3")],
@@ -2663,13 +2689,13 @@ mod tests {
         let server = hsplit(vec![terminal("t1"), terminal("t2")]);
         let local = LayoutNode::Terminal {
             terminal_id: Some("t1".to_string()),
+            start_page: None,
             pending_agent_resume: None,
             minimized: true,
             detached: false,
             shell_type: ShellType::Default,
             zoom_level: 1.5,
             agent: false,
-            show_name_when_inactive: false,
         };
         let merged = LayoutNode::merge_visual_state(&server, &local);
         match &merged {
@@ -2765,13 +2791,13 @@ mod tests {
     fn single_terminal_is_none_for_zero_or_several() {
         let empty = LayoutNode::Terminal {
             terminal_id: None,
+            start_page: None,
             pending_agent_resume: None,
             minimized: false,
             detached: false,
             shell_type: ShellType::Default,
             zoom_level: 1.0,
             agent: false,
-            show_name_when_inactive: false,
         };
         assert_eq!(empty.single_terminal(), None);
 
@@ -2804,13 +2830,13 @@ mod tests {
     fn agent(id: Option<&str>) -> LayoutNode {
         LayoutNode::Terminal {
             terminal_id: id.map(str::to_string),
+            start_page: None,
             pending_agent_resume: None,
             minimized: false,
             detached: false,
             shell_type: ShellType::Default,
             zoom_level: 1.0,
             agent: true,
-            show_name_when_inactive: false,
         }
     }
 
@@ -2854,5 +2880,28 @@ mod tests {
         assert_eq!(layout.find_uninitialized_terminal_path(), Some(vec![1]));
         assert_eq!(layout.agent_terminal_path(), Some(vec![0]));
         assert_eq!(layout.agent_terminal_id(), None);
+    }
+}
+
+#[cfg(test)]
+mod start_page_tests {
+    use super::*;
+
+    #[test]
+    fn waiting_page_survives_round_trip_without_becoming_a_terminal_to_spawn() {
+        let page = okena_core::api::StartPage {
+            id: "page-one".into(),
+            cwd: "/project/subdir".into(),
+        };
+        let layout = LayoutNode::new_start_page(page);
+        let restored: LayoutNode =
+            serde_json::from_str(&serde_json::to_string(&layout).unwrap()).unwrap();
+        assert_eq!(restored, layout);
+        assert_eq!(LayoutNode::from_api(&layout.to_api()), layout);
+        let mirror = LayoutNode::from_api_prefixed(&layout.to_api(), "remote:server");
+        assert_eq!(mirror.start_page().unwrap().id, "remote:server:page-one");
+        assert!(restored.collect_terminal_ids().is_empty());
+        assert!(restored.find_uninitialized_terminal_path().is_none());
+        assert_eq!(restored.find_terminal_path("page-one"), Some(vec![]));
     }
 }

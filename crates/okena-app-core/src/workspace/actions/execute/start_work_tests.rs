@@ -251,6 +251,7 @@ impl Fixture {
 
         let project_order = projects.iter().map(|p| p.id.clone()).collect();
         let ws = Workspace::new(WorkspaceData {
+            dismissed_worktree_paths: Vec::new(),
             version: 1,
             projects,
             project_order,

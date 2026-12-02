@@ -134,7 +134,9 @@ impl ProfileIndex {
         std::fs::create_dir_all(config_root)?;
         let path = config_root.join("profiles.json");
         let content = serde_json::to_string_pretty(self)?;
-        let tmp = path.with_extension("json.tmp");
+        // Per-process temp name: concurrent `okena` processes saving at once
+        // must not truncate each other's temp file before the rename.
+        let tmp = path.with_extension(format!("json.{}.tmp", std::process::id()));
         std::fs::write(&tmp, &content)?;
         #[cfg(unix)]
         {
@@ -159,6 +161,31 @@ pub fn config_root() -> PathBuf {
     dirs::config_dir()
         .unwrap_or_else(|| PathBuf::from("."))
         .join("okena")
+}
+
+/// `~/Library/Caches/okena` on macOS; `~/.cache/okena` on Linux.
+pub fn cache_root() -> Option<PathBuf> {
+    dirs::cache_dir().map(|dir| dir.join("okena"))
+}
+
+/// `args` with every `--profile`/`--new-profile` flag replaced by `--profile <id>`.
+///
+/// A relaunch pins the profile it runs in by id: the environment does not reach
+/// an app started through LaunchServices, and repeating `--new-profile` would
+/// try to create the profile again.
+pub fn relaunch_args(args: impl IntoIterator<Item = String>, profile_id: &str) -> Vec<String> {
+    let mut args = args.into_iter();
+    let mut kept = Vec::new();
+    while let Some(arg) = args.next() {
+        if arg == "--profile" || arg == "--new-profile" {
+            args.next();
+        } else if !(arg.starts_with("--profile=") || arg.starts_with("--new-profile=")) {
+            kept.push(arg);
+        }
+    }
+    kept.push("--profile".to_string());
+    kept.push(profile_id.to_string());
+    kept
 }
 
 // ─── Startup resolution ───────────────────────────────────────────────────────
@@ -212,6 +239,24 @@ pub fn resolve_active_profile(flag_id: Option<String>) -> Result<ProfilePaths> {
     #[allow(clippy::unwrap_used)]
     let entry = index.profiles.iter().find(|p| p.id == id).unwrap().clone();
     make_profile_paths(&entry, &root)
+}
+
+/// Resolve the profile like [`resolve_active_profile`] but without writing
+/// anything: no bootstrap of a missing index and no `last_used` update. For
+/// short-lived helper processes that run many times concurrently.
+pub fn resolve_existing_profile(flag_id: Option<String>) -> Result<ProfilePaths> {
+    let root = config_root();
+    let index = ProfileIndex::load(&root)?;
+    let id = match flag_id.or_else(|| std::env::var("OKENA_PROFILE").ok()) {
+        Some(requested) => requested,
+        None => pick_profile_id(&index)?,
+    };
+    let entry = index
+        .profiles
+        .iter()
+        .find(|p| p.id == id)
+        .with_context(|| format!("Profile '{id}' not found"))?;
+    make_profile_paths(entry, &root)
 }
 
 fn pick_profile_id(index: &ProfileIndex) -> Result<String> {
@@ -527,6 +572,7 @@ pub fn migrate_legacy_layout_if_needed(paths: &ProfilePaths) -> Result<()> {
     eprintln!("Migrating legacy Okena state into profile 'default'…");
     std::fs::create_dir_all(dst)?;
 
+    #[cfg(unix)]
     const SENSITIVE: &[&str] = &["remote_secret", "remote_tokens.json", "pair_code"];
 
     for name in &candidates {
@@ -1131,6 +1177,23 @@ mod tests {
 
     fn temp_root() -> TempDir {
         tempfile::tempdir().unwrap()
+    }
+
+    #[test]
+    fn relaunch_args_pin_the_profile_by_id() {
+        let args = [
+            "--new-profile",
+            "Work",
+            "--remote",
+            "--profile=old",
+            "--profile",
+            "older",
+        ]
+        .map(String::from);
+        assert_eq!(
+            relaunch_args(args, "work-id"),
+            ["--remote", "--profile", "work-id"].map(String::from)
+        );
     }
 
     #[test]

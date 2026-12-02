@@ -7,6 +7,8 @@
  * `color` props want `#RRGGBBAA`, NOT `#AARRGGBB`).
  */
 
+import { Platform } from 'react-native';
+
 // ── helpers ──────────────────────────────────────────────────────────────
 
 /** `0xAARRGGBB` (Flutter order) → `#RRGGBBAA` (RN/CSS order). */
@@ -42,14 +44,18 @@ const OkenaColorsArgb = {
   success: 0xff4ade80,
   warning: 0xfffbbf24,
   error: 0xfff87171,
+  warningBorder: 0x55fbbf24,
+  errorBorder: 0x88f87171,
   // Glass
   glassBg: 0xcc0a0a0a,
   glassStroke: 0x18ffffff,
   backdrop: 0x8f000000,
   // Key toolbar
-  keyBg: 0xff161616,
+  keyBg: 0xff1e1e21,
+  keyBgPressed: 0xff38383d,
   keyBorder: 0xff2a2a2a,
-  keyText: 0xffb0b0b8,
+  keyText: 0xffe8e8ec,
+  keyTextMuted: 0xff8e8e96,
 } as const;
 
 type ColorName = keyof typeof OkenaColorsArgb;
@@ -65,13 +71,15 @@ export const OkenaColors: Readonly<Record<ColorName, string>> = Object.fromEntri
 // ── Terminal theme (mirrors TerminalTheme in app_theme.dart) ───────────────
 
 export const TerminalTheme = {
-  /** Must match the loaded font family name (see README font-linking step). */
-  fontFamily: 'JetBrainsMono',
+  /** iOS resolves the font's family name; Android resolves the bundled file name. */
+  fontFamily: Platform.select({ ios: 'JetBrains Mono', default: 'JetBrainsMono' }),
   fontFamilyFallback: ['Menlo', 'Consolas', 'DejaVu Sans Mono', 'monospace'] as const,
 
-  defaultFontSize: 13,
-  minFontSize: 6,
-  maxFontSize: 24,
+  /** Default terminal font size (pt); user-adjustable in Settings. */
+  defaultFontSize: 10.5,
+  minFontSize: 8,
+  maxFontSize: 20,
+  fontSizeStep: 0.5,
   defaultColumns: 80,
   lineHeightFactor: 1.2,
 

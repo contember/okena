@@ -91,6 +91,7 @@ impl Drop for AutosaveJob {
 #[derive(Clone)]
 struct ProjectSnapshot {
     id: String,
+    root_project_id: String,
     path: String,
     is_creating: bool,
     is_closing: bool,
@@ -526,6 +527,7 @@ async fn run_services_sync_with_preparer<Prepare>(
                 .iter()
                 .map(|p| ProjectSnapshot {
                     id: p.id.clone(),
+                    root_project_id: p.root_project_id().to_owned(),
                     path: p.path.clone(),
                     is_creating: p.is_creating,
                     is_closing: p.is_closing,
@@ -722,8 +724,14 @@ fn sync_prepared_services(
         }
 
         sm.set_project_writeback_owner(&p.id, &p.path, p.data_replacement_epoch);
-        let load_status =
-            sm.load_project_services_prepared(&p.id, &p.path, &saved_for_attempt, config, cx);
+        let load_status = sm.load_project_services_prepared(
+            &p.id,
+            &p.root_project_id,
+            &p.path,
+            &saved_for_attempt,
+            config,
+            cx,
+        );
         let claimed: HashSet<String> = sm.service_terminal_ids(&p.id).into_values().collect();
         let unclaimed: HashSet<String> = saved_ids_for_attempt
             .difference(&claimed)
@@ -932,6 +940,7 @@ mod tests {
     fn project(id: &str, path: &str) -> ProjectSnapshot {
         ProjectSnapshot {
             id: id.to_string(),
+            root_project_id: id.to_string(),
             path: path.to_string(),
             is_creating: false,
             is_closing: false,
@@ -969,6 +978,7 @@ mod tests {
             path: project_path.to_string(),
             layout: None,
             terminal_names: Default::default(),
+            status: None,
             hidden_terminals: Default::default(),
             worktree_info: None,
             worktree_ids: Vec::new(),
@@ -1036,6 +1046,28 @@ mod tests {
         })
         .await
         .expect("service task condition timed out");
+    }
+
+    /// Wait until a service's launch task has fully landed, not merely reached
+    /// the backend. `reconnect_terminal` records the call on the blocking pool
+    /// before the launch applies its result on the `LocalSet`; a replacement
+    /// started in that gap leaves the launch stale, and its late cleanup kills
+    /// the reserved ID a second time once the successor's failure released it.
+    async fn wait_for_service_running(
+        sm: &Arc<parking_lot::Mutex<ServiceManager>>,
+        project_id: &str,
+        service_name: &str,
+    ) {
+        wait_for_test_condition(|| {
+            sm.lock()
+                .services_for_project(project_id)
+                .iter()
+                .any(|service| {
+                    service.definition.name == service_name
+                        && service.status == okena_services::manager::ServiceStatus::Running
+                })
+        })
+        .await;
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1686,6 +1718,7 @@ mod tests {
                     assert_eq!(
                         manager.load_project_services_prepared(
                             "project",
+                            "project",
                             &new_path,
                             &renamed.service_terminals,
                             prepare_project_config(&new_path),
@@ -1827,14 +1860,7 @@ mod tests {
                     let mut cx = rr.cx();
                     sync_services(&[initial], &mut sync_state, &mut manager, &mut cx);
                 }
-                wait_for_test_condition(|| {
-                    !backend
-                        .reconnected
-                        .lock()
-                        .expect("reconnect lock")
-                        .is_empty()
-                })
-                .await;
+                wait_for_service_running(&sm, "project", "web").await;
 
                 let mut replacement = project("project", &project_path);
                 replacement.data_replacement_epoch = 1;
@@ -1906,14 +1932,7 @@ mod tests {
                     let mut cx = rr.cx();
                     sync_services(&[initial], &mut sync_state, &mut manager, &mut cx);
                 }
-                wait_for_test_condition(|| {
-                    !backend
-                        .reconnected
-                        .lock()
-                        .expect("reconnect lock")
-                        .is_empty()
-                })
-                .await;
+                wait_for_service_running(&sm, "project", "web").await;
 
                 std::fs::write(
                     &config_path,
@@ -1991,14 +2010,7 @@ mod tests {
                     let mut cx = rr.cx();
                     sync_services(&[initial], &mut sync_state, &mut manager, &mut cx);
                 }
-                wait_for_test_condition(|| {
-                    !backend
-                        .reconnected
-                        .lock()
-                        .expect("reconnect lock")
-                        .is_empty()
-                })
-                .await;
+                wait_for_service_running(&sm, "project", "web").await;
 
                 let mut replacement = project("project", &project_path);
                 replacement.data_replacement_epoch = 1;
@@ -2157,14 +2169,7 @@ mod tests {
                     let mut cx = rr.cx();
                     sync_services(&[initial], &mut sync_state, &mut manager, &mut cx);
                 }
-                wait_for_test_condition(|| {
-                    !backend
-                        .reconnected
-                        .lock()
-                        .expect("reconnect lock")
-                        .is_empty()
-                })
-                .await;
+                wait_for_service_running(&sm, "project", "web").await;
 
                 let mut replacement = project("project", &recovered_path);
                 replacement.data_replacement_epoch = 1;

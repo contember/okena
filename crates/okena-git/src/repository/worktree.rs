@@ -101,6 +101,7 @@ fn unsafe_worktree(path: &Path, reason: impl Into<String>) -> GitError {
 }
 
 fn fresh_repo(path: &Path) -> GitResult<gix::Repository> {
+    // No status walk on this handle: one needs `gix_helpers::open`'s filter config.
     gix::ThreadSafeRepository::discover(path)
         .map(|repository| repository.to_thread_local())
         .map_err(|error| unsafe_worktree(path, format!("repository discovery failed: {error}")))
@@ -403,6 +404,43 @@ fn fetch_and_resolve_start_ref(repo_path: &Path, repo_str: &str) -> Option<Strin
     resolve_start_ref(repo_path, &default_branch)
 }
 
+/// The branch `--new-branch <branch>` should attach instead of creating one:
+/// the local branch when it exists, else a new local branch tracking
+/// `origin/<branch>` when only that exists. `None` when neither exists.
+fn existing_branch_for_new(
+    repo_path: &Path,
+    branch: &str,
+) -> Option<(BranchAttachment, WorktreeBranch)> {
+    let repo = crate::gix_helpers::open(repo_path)?;
+    let is_ref = |full: String| repo.find_reference(&full).is_ok();
+    if is_ref(format!("refs/heads/{branch}")) {
+        return Some((
+            BranchAttachment::Existing(branch.to_string()),
+            WorktreeBranch::Existing,
+        ));
+    }
+    is_ref(format!("refs/remotes/origin/{branch}")).then(|| {
+        (
+            BranchAttachment::TrackRemote {
+                local: branch.to_string(),
+                remote: format!("origin/{branch}"),
+            },
+            WorktreeBranch::TrackingRemote,
+        )
+    })
+}
+
+/// How a new worktree's branch was obtained.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WorktreeBranch {
+    /// A new branch from the start point.
+    Created,
+    /// The existing local branch, as it is.
+    Existing,
+    /// A new local branch tracking the existing `origin/<branch>`.
+    TrackingRemote,
+}
+
 /// How `git worktree add` attaches the new checkout.
 enum BranchAttachment {
     /// Create `-b <branch>`, optionally from a resolved start ref.
@@ -442,7 +480,9 @@ fn resolve_existing_branch(repo_path: &Path, branch: &str) -> GitResult<BranchAt
     })
 }
 
-/// Create a new worktree.
+/// Create a new worktree. `create_branch` creates the branch only when it
+/// does not exist: an existing local branch is checked out as is, and a branch
+/// that exists only as `origin/<branch>` becomes a local branch tracking it.
 pub fn create_worktree(
     repo_path: &Path,
     branch: &str,
@@ -456,16 +496,28 @@ pub fn create_worktree(
     let target_str = path_str(target_path)?;
 
     let attachment = if create_branch {
-        BranchAttachment::NewBranch(fetch_and_resolve_start_ref(repo_path, repo_str))
+        existing_branch_for_new(repo_path, branch).map_or_else(
+            || BranchAttachment::NewBranch(fetch_and_resolve_start_ref(repo_path, repo_str)),
+            |(attachment, _)| attachment,
+        )
     } else {
         resolve_existing_branch(repo_path, branch)?
     };
+    add_worktree(repo_str, branch, target_str, &attachment)
+}
 
+/// Run `git worktree add` for `branch` resolved to `attachment`.
+fn add_worktree(
+    repo_str: &str,
+    branch: &str,
+    target_str: &str,
+    attachment: &BranchAttachment,
+) -> GitResult<()> {
     let mut args = vec!["-C", repo_str, "worktree", "add"];
-    match &attachment {
+    match attachment {
         BranchAttachment::NewBranch(start_point) => {
-            // The start point is `origin/<default>`, and git records a
-            // remote-tracking start point as the new branch's upstream
+            // The start point is usually `origin/<default>`, and git records
+            // a remote-tracking start point as the new branch's upstream
             // (`branch.autoSetupMerge`). Nothing has been pushed yet, so that
             // upstream would be the default branch: every lookup for "this
             // branch's pushed commit" would answer with the default branch's,
@@ -495,20 +547,110 @@ pub fn create_worktree(
         }
     }
 
+    if let BranchAttachment::Existing(name) = attachment
+        && let Some(in_use) = branch_checkout(Path::new(repo_str), name)
+    {
+        return Err(GitError::BranchCheckedOut {
+            branch: in_use.branch,
+            path: in_use.checkout,
+        });
+    }
+
     let output = safe_output(command("git").args(&args))?;
     require_success(output)
+}
+
+/// A local branch checked out in one of a repository's worktrees.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BranchInUse {
+    pub branch: String,
+    pub checkout: PathBuf,
+    /// The checkout is the repository's main one, not a linked worktree.
+    pub main_checkout: bool,
+}
+
+/// The checkout (main or linked) that has the local `branch` checked out.
+fn branch_checkout(repo_path: &Path, branch: &str) -> Option<BranchInUse> {
+    let repo = crate::gix_helpers::open(repo_path)?;
+    let in_use = |checkout: PathBuf, main_checkout| BranchInUse {
+        branch: branch.to_string(),
+        checkout,
+        main_checkout,
+    };
+    if let Ok(main) = gix::open(repo.common_dir())
+        && head_branch_short(&main).as_deref() == Some(branch)
+        && let Some(workdir) = main.workdir()
+    {
+        return Some(in_use(workdir.to_path_buf(), true));
+    }
+    linked_worktrees_with_branch(&repo)
+        .into_iter()
+        .find(|(_, checked_out)| checked_out == branch)
+        .map(|(path, _)| in_use(PathBuf::from(path), false))
+}
+
+/// The local branch a worktree add for `branch` would check out, when a
+/// checkout has it already, resolved the way [`create_worktree`]
+/// (`create_branch`) resolves it. `None` when the add would not collide.
+pub fn branch_in_use(repo_path: &Path, branch: &str, create_branch: bool) -> Option<BranchInUse> {
+    let attachment = if create_branch {
+        existing_branch_for_new(repo_path, branch)?.0
+    } else {
+        resolve_existing_branch(repo_path, branch).ok()?
+    };
+    let BranchAttachment::Existing(name) = attachment else {
+        return None;
+    };
+    branch_checkout(repo_path, &name)
+}
+
+/// A linked worktree's checkout, seen from a path inside it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LinkedWorktreeCheckout {
+    /// The checkout's root directory.
+    pub root: PathBuf,
+    /// The repository's shared Git directory, canonical.
+    pub common_dir: PathBuf,
+    /// `None` on a detached HEAD.
+    pub branch: Option<String>,
+    /// The repository's main checkout; `None` for a bare repository.
+    pub main_checkout: Option<PathBuf>,
+}
+
+/// The linked worktree `path` lies in, or `None` for a path outside Git, in
+/// a main checkout or in a submodule (whose `.git` file points at its own
+/// repository, not at a worktree of another one).
+pub fn linked_worktree_checkout(path: &Path) -> Option<LinkedWorktreeCheckout> {
+    let repo = crate::gix_helpers::open(path)?;
+    let root = repo.workdir()?.to_path_buf();
+    let canonical = |dir: &Path| std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+    let common_dir = canonical(repo.common_dir());
+    if canonical(repo.git_dir()) == common_dir {
+        return None;
+    }
+    let main_checkout = gix::open(repo.common_dir())
+        .ok()
+        .and_then(|main| main.workdir().map(Path::to_path_buf));
+    Some(LinkedWorktreeCheckout {
+        root,
+        common_dir,
+        branch: head_branch_short(&repo),
+        main_checkout,
+    })
 }
 
 /// Create a new worktree with an optional pre-fetched start point.
 /// If `start_branch` is Some, creates `-b <branch> <target> <resolved start>`
 /// without re-fetching (caller is expected to have fetched already); the start
 /// ref resolves to `origin/<start_branch>` or, failing that, the local branch.
+/// An existing `branch` ignores the start point: a local one is checked out as
+/// is, one only on `origin` becomes a local branch tracking it.
 pub fn create_worktree_with_start_point(
     repo_path: &Path,
     branch: &str,
     target_path: &Path,
     start_branch: Option<&str>,
-) -> GitResult<()> {
+) -> GitResult<WorktreeBranch> {
     crate::validate_git_ref(branch)?;
     if let Some(sb) = start_branch {
         crate::validate_git_ref(sb)?;
@@ -518,21 +660,15 @@ pub fn create_worktree_with_start_point(
     let repo_str = path_str(repo_path)?;
     let target_str = path_str(target_path)?;
 
-    let start_point = start_branch.and_then(|sb| resolve_start_ref(repo_path, sb));
-
-    let mut args = vec!["-C", repo_str, "worktree", "add"];
-    // See `create_worktree`: a branch that has never been pushed must not claim
-    // the branch it started from as its upstream.
-    if start_point.is_some() {
-        args.push("--no-track");
-    }
-    args.extend(["-b", branch, target_str]);
-    if let Some(start_point) = &start_point {
-        args.push(start_point);
-    }
-
-    let output = safe_output(command("git").args(&args))?;
-    require_success(output)
+    let (attachment, kind) = existing_branch_for_new(repo_path, branch).unwrap_or_else(|| {
+        (
+            BranchAttachment::NewBranch(
+                start_branch.and_then(|sb| resolve_start_ref(repo_path, sb)),
+            ),
+            WorktreeBranch::Created,
+        )
+    });
+    add_worktree(repo_str, branch, target_str, &attachment).map(|()| kind)
 }
 
 /// Best-effort freshen a just-created worktree to the latest remote default:
@@ -826,28 +962,43 @@ pub fn list_git_worktrees(repo_path: &Path) -> Vec<(String, String)> {
     let mut result = Vec::new();
 
     // Main worktree: open via common_dir, which always resolves to the main
-    // repository even when `repo_path` lives in a linked worktree.
+    // repository even when `repo_path` lives in a linked worktree. No status
+    // walk on this handle: one needs `gix_helpers::open`'s filter config.
     if let Ok(main_repo) = gix::open(repo.common_dir())
         && let (Some(workdir), Some(branch)) = (main_repo.workdir(), head_branch_short(&main_repo))
     {
         result.push((workdir.to_string_lossy().into_owned(), branch));
     }
 
-    // Linked worktrees from .git/worktrees/*.
-    if let Ok(worktrees) = repo.worktrees() {
-        for proxy in worktrees {
-            let Some(workdir) = proxy.base().ok() else {
-                continue;
-            };
-            let Ok(wt_repo) = proxy.into_repo_with_possibly_inaccessible_worktree() else {
-                continue;
-            };
-            if let Some(branch) = head_branch_short(&wt_repo) {
-                result.push((workdir.to_string_lossy().into_owned(), branch));
-            }
+    result.extend(linked_worktrees_with_branch(&repo));
+    result
+}
+
+/// Linked worktrees of a repository with their branch, the main worktree
+/// excluded. Detached worktrees are skipped.
+pub fn list_linked_git_worktrees(repo_path: &Path) -> Vec<(String, String)> {
+    crate::gix_helpers::open(repo_path)
+        .map(|repo| linked_worktrees_with_branch(&repo))
+        .unwrap_or_default()
+}
+
+/// Linked worktrees from .git/worktrees/*.
+fn linked_worktrees_with_branch(repo: &gix::Repository) -> Vec<(String, String)> {
+    let Ok(worktrees) = repo.worktrees() else {
+        return Vec::new();
+    };
+    let mut result = Vec::new();
+    for proxy in worktrees {
+        let Some(workdir) = proxy.base().ok() else {
+            continue;
+        };
+        let Ok(wt_repo) = proxy.into_repo_with_possibly_inaccessible_worktree() else {
+            continue;
+        };
+        if let Some(branch) = head_branch_short(&wt_repo) {
+            result.push((workdir.to_string_lossy().into_owned(), branch));
         }
     }
-
     result
 }
 
@@ -941,6 +1092,157 @@ mod tests {
             Vec::<PathBuf>::new(),
             "a repo with no linked worktrees reads as empty, not as a failure"
         );
+    }
+
+    #[test]
+    fn list_linked_git_worktrees_leaves_out_the_main_checkout() {
+        let (_tmp, repo) = init_temp_repo();
+        let wt_tmp = tempfile::tempdir().expect("create worktree tempdir");
+        let wt_path = wt_tmp.path().join("wt-feat");
+        git_in(
+            &repo,
+            &["worktree", "add", wt_path.to_str().unwrap(), "-b", "feat"],
+        );
+
+        let entries = list_linked_git_worktrees(&repo);
+        let branches: Vec<&str> = entries.iter().map(|(_, b)| b.as_str()).collect();
+        assert_eq!(branches, vec!["feat"]);
+        // Asked from inside the linked worktree, the answer is the same.
+        assert_eq!(list_linked_git_worktrees(&wt_path), entries);
+    }
+
+    fn canonical(path: &Path) -> PathBuf {
+        std::fs::canonicalize(path).expect("canonicalize test path")
+    }
+
+    #[test]
+    fn linked_worktree_checkout_answers_only_inside_a_linked_worktree() {
+        let (_tmp, repo) = init_temp_repo();
+        let wt_tmp = tempfile::tempdir().expect("create worktree tempdir");
+        let wt_path = wt_tmp.path().join("wt-feat");
+        git_in(
+            &repo,
+            &["worktree", "add", wt_path.to_str().unwrap(), "-b", "feat"],
+        );
+        std::fs::create_dir(wt_path.join("sub")).unwrap();
+
+        assert_eq!(linked_worktree_checkout(&repo), None, "main checkout");
+        assert_eq!(linked_worktree_checkout(wt_tmp.path()), None, "outside git");
+
+        let linked = linked_worktree_checkout(&wt_path).expect("linked worktree");
+        assert_eq!(canonical(&linked.root), canonical(&wt_path));
+        assert_eq!(linked.common_dir, canonical(&repo.join(".git")));
+        assert_eq!(linked.branch.as_deref(), Some("feat"));
+        assert_eq!(
+            linked.main_checkout.as_deref().map(canonical),
+            Some(canonical(&repo))
+        );
+        // A directory inside the checkout resolves to the same checkout.
+        assert_eq!(linked_worktree_checkout(&wt_path.join("sub")), Some(linked));
+    }
+
+    #[test]
+    fn linked_worktree_checkout_reports_a_detached_head_and_a_bare_repository() {
+        let (_tmp, repo) = init_temp_repo();
+        let bare_tmp = tempfile::tempdir().expect("create bare tempdir");
+        let bare = bare_tmp.path().join("repo.git");
+        git_in(
+            &repo,
+            &[
+                "clone",
+                "--bare",
+                repo.to_str().unwrap(),
+                bare.to_str().unwrap(),
+            ],
+        );
+        let wt_path = bare_tmp.path().join("main");
+        git_in(
+            &bare,
+            &["worktree", "add", wt_path.to_str().unwrap(), "main"],
+        );
+        let detached = bare_tmp.path().join("detached");
+        git_in(
+            &bare,
+            &[
+                "worktree",
+                "add",
+                "--detach",
+                detached.to_str().unwrap(),
+                "main",
+            ],
+        );
+
+        let linked = linked_worktree_checkout(&wt_path).expect("worktree of a bare repo");
+        assert_eq!(linked.common_dir, canonical(&bare));
+        assert_eq!(linked.main_checkout, None, "a bare repository has none");
+        assert_eq!(linked.branch.as_deref(), Some("main"));
+
+        let detached = linked_worktree_checkout(&detached).expect("detached worktree");
+        assert_eq!(detached.branch, None);
+    }
+
+    #[test]
+    fn linked_worktree_checkout_ignores_a_submodule() {
+        let (_tmp, repo) = init_temp_repo();
+        let (_sub_tmp, sub_source) = init_temp_repo();
+        git_in(
+            &repo,
+            &[
+                "-c",
+                "protocol.file.allow=always",
+                "submodule",
+                "add",
+                sub_source.to_str().unwrap(),
+                "sub",
+            ],
+        );
+        assert!(repo.join("sub/.git").is_file(), "submodule has a .git file");
+        assert_eq!(linked_worktree_checkout(&repo.join("sub")), None);
+    }
+
+    #[test]
+    fn create_worktree_refuses_a_branch_checked_out_elsewhere() {
+        let (_tmp, repo) = init_temp_repo();
+        let wt_tmp = tempfile::tempdir().expect("create worktree tempdir");
+        let feat = wt_tmp.path().join("wt-feat");
+        git_in(
+            &repo,
+            &["worktree", "add", feat.to_str().unwrap(), "-b", "feat"],
+        );
+        git_in(&repo, &["branch", "free"]);
+
+        let target = wt_tmp.path().join("again");
+        match create_worktree(&repo, "main", &target, false) {
+            Err(GitError::BranchCheckedOut { branch, path }) => {
+                assert_eq!(branch, "main");
+                assert_eq!(canonical(&path), canonical(&repo));
+            }
+            other => panic!("expected BranchCheckedOut, got {other:?}"),
+        }
+        // `--new-branch` on an existing local branch attaches it, so it collides too.
+        match create_worktree(&repo, "feat", &target, true) {
+            Err(GitError::BranchCheckedOut { branch, path }) => {
+                assert_eq!(branch, "feat");
+                assert_eq!(canonical(&path), canonical(&feat));
+            }
+            other => panic!("expected BranchCheckedOut, got {other:?}"),
+        }
+        assert!(!target.exists(), "nothing is checked out on refusal");
+
+        let in_use = branch_in_use(&repo, "feat", false).expect("feat is checked out");
+        assert_eq!(in_use.branch, "feat");
+        assert_eq!(canonical(&in_use.checkout), canonical(&feat));
+        assert!(!in_use.main_checkout);
+        let main = branch_in_use(&repo, "main", false).expect("main is checked out");
+        assert!(main.main_checkout);
+        assert_eq!(canonical(&main.checkout), canonical(&repo));
+        // A linked checkout whose directory is gone is still no main checkout.
+        std::fs::remove_dir_all(&feat).unwrap();
+        let gone = branch_in_use(&repo, "feat", false).expect("still registered");
+        assert!(!gone.main_checkout);
+        assert_eq!(branch_in_use(&repo, "free", false), None);
+        assert_eq!(branch_in_use(&repo, "brand-new", true), None);
+        create_worktree(&repo, "free", &target, false).expect("a free branch still works");
     }
 
     #[test]
@@ -1096,8 +1398,11 @@ mod tests {
         let target_parent = tempfile::tempdir().expect("create target parent");
         let target = target_parent.path().join("wt-feat");
 
-        create_worktree_with_start_point(&repo, "feat/y", &target, Some("main"))
-            .expect("create worktree");
+        assert_eq!(
+            create_worktree_with_start_point(&repo, "feat/y", &target, Some("main"))
+                .expect("create worktree"),
+            WorktreeBranch::Created
+        );
 
         assert_eq!(
             git_out(&target, &["symbolic-ref", "--short", "HEAD"]),
@@ -1475,6 +1780,128 @@ mod tests {
             git_out(&target, &["rev-parse", "HEAD"]),
             git_out(&repo, &["rev-parse", "main"])
         );
+    }
+
+    /// `--new-branch` on a branch that already exists checks it out where it
+    /// is instead of failing on `-b`, through both entry points.
+    #[test]
+    fn creating_an_existing_local_branch_checks_it_out() {
+        let (_tmp, repo, _remote) = repo_with_origin();
+        git_in(&repo, &["checkout", "-q", "-b", "feature"]);
+        commit_in(&repo, "feature.txt");
+        git_in(&repo, &["checkout", "-q", "main"]);
+        let feature_tip = git_out(&repo, &["rev-parse", "feature"]);
+        let target_parent = tempfile::tempdir().expect("create target parent");
+
+        let daemon_target = target_parent.path().join("wt-daemon");
+        assert_eq!(
+            create_worktree_with_start_point(&repo, "feature", &daemon_target, Some("main"))
+                .expect("attach the existing branch"),
+            WorktreeBranch::Existing
+        );
+        assert_eq!(
+            git_out(&daemon_target, &["symbolic-ref", "--short", "HEAD"]),
+            "feature"
+        );
+        assert_eq!(git_out(&daemon_target, &["rev-parse", "HEAD"]), feature_tip);
+        git_in(
+            &repo,
+            &[
+                "worktree",
+                "remove",
+                daemon_target.to_str().expect("utf-8 path"),
+            ],
+        );
+
+        let workspace_target = target_parent.path().join("wt-workspace");
+        create_worktree(&repo, "feature", &workspace_target, true)
+            .expect("attach the existing branch");
+        assert_eq!(
+            git_out(&workspace_target, &["symbolic-ref", "--short", "HEAD"]),
+            "feature"
+        );
+        assert_eq!(
+            git_out(&workspace_target, &["rev-parse", "HEAD"]),
+            feature_tip
+        );
+    }
+
+    /// `--new-branch` on a branch that exists only as `origin/feature` makes a
+    /// local branch tracking it at the remote tip, through both entry points.
+    #[test]
+    fn creating_a_remote_only_branch_tracks_it() {
+        let (_tmp, repo, _remote) = repo_with_origin();
+        git_in(&repo, &["checkout", "-q", "-b", "feature"]);
+        commit_in(&repo, "feature.txt");
+        git_in(&repo, &["checkout", "-q", "main"]);
+        git_in(&repo, &["push", "-q", "origin", "feature"]);
+        git_in(&repo, &["branch", "-D", "feature"]);
+        let remote_tip = git_out(&repo, &["rev-parse", "origin/feature"]);
+        assert_ne!(remote_tip, git_out(&repo, &["rev-parse", "main"]));
+        let target_parent = tempfile::tempdir().expect("create target parent");
+        let assert_tracks = |target: &Path| {
+            assert_eq!(
+                git_out(target, &["symbolic-ref", "--short", "HEAD"]),
+                "feature"
+            );
+            assert_eq!(git_out(target, &["rev-parse", "HEAD"]), remote_tip);
+            assert_eq!(
+                git_out(target, &["rev-parse", "--abbrev-ref", "@{upstream}"]),
+                "origin/feature"
+            );
+        };
+
+        let daemon_target = target_parent.path().join("wt-daemon");
+        assert_eq!(
+            create_worktree_with_start_point(&repo, "feature", &daemon_target, Some("main"))
+                .expect("track the remote branch"),
+            WorktreeBranch::TrackingRemote
+        );
+        assert_tracks(&daemon_target);
+        git_in(
+            &repo,
+            &[
+                "worktree",
+                "remove",
+                daemon_target.to_str().expect("utf-8 path"),
+            ],
+        );
+        git_in(&repo, &["branch", "-D", "feature"]);
+
+        let workspace_target = target_parent.path().join("wt-workspace");
+        create_worktree(&repo, "feature", &workspace_target, true)
+            .expect("track the remote branch");
+        assert_tracks(&workspace_target);
+    }
+
+    /// With both a local `feature` and `origin/feature`, `--new-branch` takes
+    /// the local branch as it is and adds no upstream.
+    #[test]
+    fn creating_a_branch_that_is_local_and_on_origin_keeps_the_local_one() {
+        let (_tmp, repo, _remote) = repo_with_origin();
+        git_in(&repo, &["checkout", "-q", "-b", "feature"]);
+        commit_in(&repo, "remote.txt");
+        git_in(&repo, &["push", "-q", "origin", "feature"]);
+        git_in(&repo, &["reset", "-q", "--hard", "main"]);
+        commit_in(&repo, "local.txt");
+        git_in(&repo, &["checkout", "-q", "main"]);
+        let local_tip = git_out(&repo, &["rev-parse", "feature"]);
+        assert_ne!(local_tip, git_out(&repo, &["rev-parse", "origin/feature"]));
+        let target_parent = tempfile::tempdir().expect("create target parent");
+
+        let target = target_parent.path().join("wt-feature");
+        assert_eq!(
+            create_worktree_with_start_point(&repo, "feature", &target, Some("main"))
+                .expect("attach the local branch"),
+            WorktreeBranch::Existing
+        );
+        assert_eq!(git_out(&target, &["rev-parse", "HEAD"]), local_tip);
+        let upstream = std::process::Command::new("git")
+            .args(["rev-parse", "--abbrev-ref", "feature@{upstream}"])
+            .current_dir(&repo)
+            .output()
+            .expect("run git");
+        assert!(!upstream.status.success(), "no upstream may be added");
     }
 
     /// Handing `origin/feature` to `git worktree add` detaches HEAD; the pick

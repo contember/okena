@@ -34,8 +34,13 @@ import {
 
 import { savedServerDisplayName } from '../models';
 import { useConnectionStore, selectIsPairing } from '../state';
-import { OkenaColors, OkenaTypography } from '../theme';
+import { OkenaColors, OkenaTypography, TerminalTheme } from '../theme';
 import { StatusIndicator } from '../components/StatusIndicator';
+import { useElapsedSeconds } from '../components/ReconnectBanner';
+
+/** Seconds of "Connecting" before the screen offers "Retry now". */
+export const RETRY_NOW_AFTER_S = 6;
+import { Icon } from '../components/Icon';
 
 export const PairingScreen: React.FC = () => {
   const status = useConnectionStore((s) => s.status);
@@ -44,6 +49,8 @@ export const PairingScreen: React.FC = () => {
   const pair = useConnectionStore((s) => s.pair);
   const disconnect = useConnectionStore((s) => s.disconnect);
   const connectTo = useConnectionStore((s) => s.connectTo);
+  const retryNow = useConnectionStore((s) => s.retryNow);
+  const connectingSince = useConnectionStore((s) => s.connectingSince);
 
   const [code, setCode] = useState('');
   const [submitting, setSubmitting] = useState(false);
@@ -51,6 +58,8 @@ export const PairingScreen: React.FC = () => {
   const isError = status.kind === 'error';
   const errorMessage = isError ? status.message : null;
   const showCodeInput = isPairing;
+  const isAttempting = status.kind === 'connecting' || status.kind === 'reconnecting';
+  const elapsed = useElapsedSeconds(isAttempting ? connectingSince : null);
 
   const submitCode = async () => {
     const trimmed = code.trim();
@@ -80,7 +89,7 @@ export const PairingScreen: React.FC = () => {
           onPress={disconnect}
           accessibilityLabel="Back"
         >
-          <Text style={styles.backChevron}>{'‹'}</Text>
+          <Icon name="chevronLeft" size={26} strokeWidth={2.4} color={OkenaColors.accent} />
         </Pressable>
         <View style={styles.headerText}>
           <Text style={OkenaTypography.headline} numberOfLines={1}>
@@ -103,6 +112,21 @@ export const PairingScreen: React.FC = () => {
           <View style={styles.connectingBlock}>
             <ActivityIndicator size="large" color={OkenaColors.textSecondary} />
             <Text style={styles.connectingText}>Connecting to server...</Text>
+            {isAttempting && elapsed > 0 ? (
+              <Text style={styles.elapsedText}>{`${elapsed}s`}</Text>
+            ) : null}
+            {isAttempting && elapsed >= RETRY_NOW_AFTER_S ? (
+              <Pressable
+                style={({ pressed }) => [
+                  styles.outlineButton,
+                  styles.retryButton,
+                  pressed && styles.outlineButtonPressed,
+                ]}
+                onPress={retryNow}
+              >
+                <Text style={styles.outlineButtonText}>Retry now</Text>
+              </Pressable>
+            ) : null}
           </View>
         )}
 
@@ -152,7 +176,7 @@ export const PairingScreen: React.FC = () => {
         {isError && (
           <View>
             <View style={styles.errorBadge}>
-              <Text style={styles.errorBadgeMark}>{'✕'}</Text>
+              <Icon name="close" size={30} strokeWidth={2.4} color={OkenaColors.error} />
             </View>
             <View style={styles.errorBox}>
               <Text style={styles.errorText}>{errorMessage ?? 'Connection failed'}</Text>
@@ -187,7 +211,6 @@ const styles = StyleSheet.create({
   root: {
     flex: 1,
     backgroundColor: OkenaColors.background,
-    paddingTop: 44, // approximate top safe-area inset (no SafeAreaView dep)
   },
 
   // Header
@@ -204,7 +227,6 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     justifyContent: 'center',
   },
-  backChevron: { color: OkenaColors.accent, fontSize: 28, lineHeight: 30 },
   headerText: { flex: 1, marginLeft: 4 },
   headerSub: {
     ...OkenaTypography.caption2,
@@ -229,6 +251,13 @@ const styles = StyleSheet.create({
     textAlign: 'center',
     marginTop: 20,
   },
+  elapsedText: {
+    ...OkenaTypography.caption2,
+    color: OkenaColors.textTertiary,
+    marginTop: 6,
+    fontVariant: ['tabular-nums'],
+  },
+  retryButton: { alignSelf: 'stretch' },
 
   // Pairing
   pairSub: {
@@ -240,7 +269,7 @@ const styles = StyleSheet.create({
   codeInput: {
     fontSize: 28,
     letterSpacing: 8,
-    fontFamily: 'JetBrainsMono',
+    fontFamily: TerminalTheme.fontFamily,
     fontWeight: '500',
     color: OkenaColors.textPrimary,
     height: 56,
@@ -274,7 +303,7 @@ const styles = StyleSheet.create({
     marginBottom: 4,
   },
   fingerprintValue: {
-    fontFamily: 'JetBrainsMono',
+    fontFamily: TerminalTheme.fontFamily,
     fontSize: 11,
     color: OkenaColors.textSecondary,
     textAlign: 'center',
@@ -290,7 +319,6 @@ const styles = StyleSheet.create({
     alignSelf: 'center',
     backgroundColor: '#f871711a', // error @ ~10%
   },
-  errorBadgeMark: { color: OkenaColors.error, fontSize: 32 },
   errorBox: {
     marginTop: 20,
     padding: 16,

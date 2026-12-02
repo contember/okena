@@ -487,9 +487,15 @@ fn process_activity_edges(
     // Drain edges first (cheap atomic swaps); collect the terminals that saw any
     // meaningful activity. The lock is dropped before touching the workspace.
     //
-    // Drain ALL THREE edges with `|=` (never `||`): each is a one-shot that must
+    // Drain ALL THREE edges before combining them: each is a one-shot that must
     // be consumed to clear it, so short-circuiting would leak the notification
     // queue (and miss a bell that follows a command-finish in the same batch).
+    //
+    // Bells and notifications are also stamped on the terminal, so clients
+    // that do not stream it see them through the state.
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as u64);
     let active: Vec<String> = {
         let reg = terminals.lock();
         dirty_terminal_ids
@@ -497,14 +503,15 @@ fn process_activity_edges(
             .filter(|tid| {
                 reg.get(*tid).is_some_and(|t| {
                     let finished = t.take_pending_command_finished();
-                    let rang = t.take_pending_bell();
-                    let notified = !t.take_pending_notifications().is_empty();
+                    let bell = t.take_pending_bell();
+                    let notification = !t.take_pending_notifications().is_empty();
+                    t.record_attention(bell, notification, now_ms);
                     // Ignored unless the terminal runs an agent, where it is
                     // the agent asking for you.
-                    if rang || notified {
+                    if bell || notification {
                         reactor.agent_activity.record_attention(tid);
                     }
-                    finished || rang || notified
+                    finished || bell || notification
                 })
             })
             .cloned()
@@ -1136,6 +1143,10 @@ mod tests {
         run_git(&repo, &["init", "-q", "-b", "main"]);
         run_git(&repo, &["config", "user.email", "test@okena.local"]);
         run_git(&repo, &["config", "user.name", "Okena Test"]);
+        // A global `commit.gpgsign = true` would sign the fixture commit, and
+        // parallel tests signing at once make gpg-agent fail. Repo-local, so
+        // it also covers the linked worktree.
+        run_git(&repo, &["config", "commit.gpgsign", "false"]);
         std::fs::write(repo.join("file.txt"), "base\n").expect("write fixture");
         run_git(&repo, &["add", "file.txt"]);
         run_git(&repo, &["commit", "-q", "-m", "base"]);
@@ -1192,6 +1203,7 @@ mod tests {
             path: main_repo.to_string_lossy().into_owned(),
             layout: None,
             terminal_names: Default::default(),
+            status: None,
             hidden_terminals: Default::default(),
             worktree_info: None,
             worktree_ids: vec!["wt1".into()],
@@ -1233,10 +1245,12 @@ mod tests {
                 hook_terminal_id.to_string(),
                 "Before remove".to_string(),
             )]),
+            status: None,
             hidden_terminals: Default::default(),
             worktree_info: Some(WorktreeMetadata {
                 parent_project_id: "parent".into(),
                 color_override: None,
+                custom_name: false,
                 main_repo_path: main_repo.to_string_lossy().into_owned(),
                 worktree_path: worktree.to_string_lossy().into_owned(),
                 branch_name: "feature".into(),
@@ -1283,6 +1297,7 @@ mod tests {
         let mut workspace = Workspace::new(WorkspaceData {
             version: 1,
             agent_session_history: Default::default(),
+            dismissed_worktree_paths: Vec::new(),
             projects: vec![parent, child],
             project_order: vec!["parent".into()],
             folders: Vec::new(),
@@ -1310,15 +1325,16 @@ mod tests {
             path: "/tmp/project-one".into(),
             layout: Some(LayoutNode::Terminal {
                 terminal_id: Some(terminal_id.into()),
+                start_page: None,
                 pending_agent_resume: None,
                 minimized: false,
                 detached: false,
                 shell_type: ShellType::Default,
                 zoom_level: 1.0,
                 agent: false,
-                show_name_when_inactive: false,
             }),
             terminal_names: HashMap::from([(terminal_id.into(), "Build shell".into())]),
+            status: None,
             hidden_terminals: Default::default(),
             worktree_info: None,
             worktree_ids: Vec::new(),
@@ -1362,7 +1378,7 @@ mod tests {
             zoom_level: 1.0,
             agent,
             pending_agent_resume: None,
-            show_name_when_inactive: false,
+            start_page: None,
         };
         let mut project = plain_project("agent-t");
         project.custom_session = Some("Session".into());
@@ -1373,6 +1389,7 @@ mod tests {
             children: vec![pane("agent-t", true), pane("shell-t", false)],
         });
         Workspace::new(WorkspaceData {
+            dismissed_worktree_paths: Vec::new(),
             version: 1,
             projects: vec![project],
             project_order: vec!["project-1".into()],
@@ -1431,6 +1448,7 @@ mod tests {
         let mut workspace = Workspace::new(WorkspaceData {
             version: 1,
             agent_session_history: Default::default(),
+            dismissed_worktree_paths: Vec::new(),
             projects: vec![project],
             project_order: vec!["project-1".into()],
             folders: Vec::new(),
@@ -1496,6 +1514,7 @@ mod tests {
         let workspace = Workspace::new(WorkspaceData {
             version: 1,
             agent_session_history: Default::default(),
+            dismissed_worktree_paths: Vec::new(),
             projects: vec![project],
             project_order: vec!["project-1".into()],
             folders: Vec::new(),
@@ -1544,6 +1563,11 @@ mod tests {
 
     #[cfg(unix)]
     fn agent_hook_output(event: &serde_json::Value) -> Vec<u8> {
+        agent_hook_output_for("working", event)
+    }
+
+    #[cfg(unix)]
+    fn agent_hook_output_for(state: &str, event: &serde_json::Value) -> Vec<u8> {
         use std::io::Write;
         use std::process::{Command, Stdio};
 
@@ -1553,7 +1577,7 @@ mod tests {
                 env!("CARGO_MANIFEST_DIR"),
                 "/../../integrations/claude-code/okena-lifecycle/scripts/okena-agent-status.sh"
             ))
-            .arg("working")
+            .arg(state)
             .env("OKENA_AGENT", "claude-code")
             .env("OKENA_TERMINAL_ID", "agent-terminal")
             .env("OKENA_TTY", &output)
@@ -1645,6 +1669,40 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn hook_reports_a_failed_turn_as_error_with_its_reason() {
+        use okena_core::agent_status::AgentLifecycle;
+
+        let reactor = test_reactor(
+            Workspace::new(WorkspaceData::empty()),
+            AppSettings::default(),
+        );
+        // Claude Code's StopFailure payload: the message it shows, else the code
+        // when the message needs JSON unescaping.
+        for (event, expected) in [
+            (
+                serde_json::json!({"hook_event_name": "StopFailure", "error": "rate_limit", "last_assistant_message": "API Error: Rate limit reached"}),
+                "API Error: Rate limit reached",
+            ),
+            (
+                serde_json::json!({"hook_event_name": "StopFailure", "error": "server_error", "last_assistant_message": "API Error: \"overloaded\""}),
+                "server_error",
+            ),
+        ] {
+            let terminal = Terminal::new(
+                "agent-terminal".into(),
+                terminal_size(),
+                reactor.backend.transport(),
+                "/tmp".into(),
+            );
+            terminal.process_output(&agent_hook_output_for("error", &event));
+            let status = terminal.agent_status().expect("status");
+            assert_eq!(status.lifecycle, AgentLifecycle::Error, "{event}");
+            assert_eq!(status.custom.as_deref(), Some(expected), "{event}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn hook_skips_ambiguous_identity_and_escaped_paths_but_keeps_status() {
         let reactor = test_reactor(
             Workspace::new(WorkspaceData::empty()),
@@ -1725,6 +1783,7 @@ mod tests {
         let workspace = Workspace::new(WorkspaceData {
             version: 1,
             agent_session_history: Default::default(),
+            dismissed_worktree_paths: Vec::new(),
             projects: vec![project],
             project_order: vec!["project-1".into()],
             folders: Vec::new(),
@@ -2263,6 +2322,7 @@ mod tests {
         let workspace = Workspace::new(WorkspaceData {
             version: 1,
             agent_session_history: Default::default(),
+            dismissed_worktree_paths: Vec::new(),
             projects: vec![project],
             project_order: vec!["project-1".into()],
             folders: Vec::new(),

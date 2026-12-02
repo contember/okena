@@ -1,4 +1,4 @@
-use crate::keybindings::Cancel;
+use crate::keybindings::{Cancel, InstallUpdate};
 use crate::theme::{ThemeColors, theme};
 use crate::ui::tokens::{ui_text, ui_text_md, ui_text_ms, ui_text_sm};
 use crate::views::components::{modal_backdrop, modal_content};
@@ -12,6 +12,7 @@ const WEBSITE_URL: &str = "https://okena.dev";
 enum UpdateAction {
     Check,
     Install,
+    ReviewStableReturn,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -22,7 +23,7 @@ enum UpdateTone {
     Error,
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct UpdatePresentation {
     title: String,
     detail: String,
@@ -51,31 +52,46 @@ fn update_presentation(status: &UpdateStatus, confirmed_current: bool) -> Update
             action: None,
         },
         UpdateStatus::Available { version, .. } => UpdatePresentation {
-            title: format!("Okena v{version} is available"),
+            title: format!(
+                "Okena {} is available",
+                okena_ext_updater::update_version_label(version)
+            ),
             detail: "The update is being prepared for download.".to_string(),
             tone: UpdateTone::Good,
             action: None,
         },
         UpdateStatus::Downloading { version, progress } => UpdatePresentation {
-            title: format!("Downloading Okena v{version}"),
+            title: format!(
+                "Downloading Okena {}",
+                okena_ext_updater::update_version_label(version)
+            ),
             detail: format!("{progress}% complete"),
             tone: UpdateTone::Warning,
             action: None,
         },
         UpdateStatus::Ready { version, .. } => UpdatePresentation {
-            title: format!("Okena v{version} is ready to install"),
+            title: format!(
+                "Okena {} is ready to install",
+                okena_ext_updater::update_version_label(version)
+            ),
             detail: "Install now, then restart when prompted.".to_string(),
             tone: UpdateTone::Good,
             action: Some(UpdateAction::Install),
         },
         UpdateStatus::Installing { version } => UpdatePresentation {
-            title: format!("Installing Okena v{version}"),
+            title: format!(
+                "Installing Okena {}",
+                okena_ext_updater::update_version_label(version)
+            ),
             detail: "The new build is being installed.".to_string(),
             tone: UpdateTone::Warning,
             action: None,
         },
         UpdateStatus::ReadyToRestart { version, .. } => UpdatePresentation {
-            title: format!("Okena v{version} is ready"),
+            title: format!(
+                "Okena {} is ready",
+                okena_ext_updater::update_version_label(version)
+            ),
             detail: "Restart from the status bar to finish the update.".to_string(),
             tone: UpdateTone::Good,
             action: None,
@@ -98,14 +114,48 @@ fn update_presentation(status: &UpdateStatus, confirmed_current: bool) -> Update
 pub struct AboutModal {
     focus_handle: FocusHandle,
     confirmed_current: bool,
+    /// The update card as last drawn, to redraw when the shared update state
+    /// moves on.
+    shown_update: Option<UpdatePresentation>,
 }
 
 impl AboutModal {
     pub fn new(cx: &mut Context<Self>) -> Self {
+        // The status widget's poll writes the shared update state without
+        // notifying this modal; follow it at the poll's fastest cadence.
+        cx.spawn(async move |this: WeakEntity<Self>, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(500))
+                    .await;
+                let updated = this.update(cx, |this, cx| {
+                    if this.update_presentation(cx) != this.shown_update {
+                        cx.notify();
+                    }
+                });
+                if updated.is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+
         Self {
             focus_handle: cx.focus_handle(),
             confirmed_current: false,
+            shown_update: None,
         }
+    }
+
+    fn update_presentation(&self, cx: &App) -> Option<UpdatePresentation> {
+        let snapshot = cx.try_global::<GlobalUpdateInfo>()?.0.snapshot();
+        let mut presentation = update_presentation(&snapshot.status, self.confirmed_current);
+        if snapshot.stable_return && presentation.action == Some(UpdateAction::Install) {
+            presentation.detail =
+                "Review the return to Release in Auto Update settings.".to_string();
+            presentation.action = Some(UpdateAction::ReviewStableReturn);
+        }
+        Some(presentation)
     }
 
     fn close(&self, cx: &mut Context<Self>) {
@@ -164,29 +214,12 @@ impl AboutModal {
         .detach();
     }
 
-    fn install_update(&mut self, cx: &mut Context<Self>) {
-        let Some(global) = cx.try_global::<GlobalUpdateInfo>() else {
-            return;
-        };
-        let info = global.0.clone();
-        cx.spawn(async move |this, cx| {
-            match smol::unblock(okena_ext_updater::daemon_client::request_install).await {
-                Ok(snapshot) => info.apply_snapshot(snapshot),
-                Err(error) => info.set_status(UpdateStatus::Failed {
-                    error: error.to_string(),
-                }),
-            }
-            let _ = this.update(cx, |_, cx| cx.notify());
-        })
-        .detach();
-    }
-
     fn render_link(
-        &self,
         id: &'static str,
         label: &'static str,
         detail: &'static str,
-        url: String,
+        icon: &'static str,
+        on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
         t: &ThemeColors,
         cx: &App,
     ) -> Stateful<Div> {
@@ -225,11 +258,11 @@ impl AboutModal {
             )
             .child(
                 svg()
-                    .path("icons/external-link.svg")
+                    .path(icon)
                     .size(px(14.0))
                     .text_color(rgb(t.text_muted)),
             )
-            .on_click(move |_, _, _| okena_core::process::open_url(&url))
+            .on_click(on_click)
     }
 
     fn render_update_action(
@@ -241,12 +274,14 @@ impl AboutModal {
         let label = match action {
             UpdateAction::Check => "Check now",
             UpdateAction::Install => "Install update",
+            UpdateAction::ReviewStableReturn => "Review installation…",
         };
 
         div()
             .id(match action {
                 UpdateAction::Check => "about-check-update",
                 UpdateAction::Install => "about-install-update",
+                UpdateAction::ReviewStableReturn => "about-review-stable-return",
             })
             .cursor_pointer()
             .px(px(10.0))
@@ -260,9 +295,12 @@ impl AboutModal {
             .font_weight(FontWeight::MEDIUM)
             .text_color(rgb(t.text_primary))
             .child(label)
-            .on_click(cx.listener(move |this, _, _, cx| match action {
+            .on_click(cx.listener(move |this, _, window, cx| match action {
                 UpdateAction::Check => this.check_for_updates(cx),
-                UpdateAction::Install => this.install_update(cx),
+                UpdateAction::Install => window.dispatch_action(Box::new(InstallUpdate), cx),
+                UpdateAction::ReviewStableReturn => {
+                    window.dispatch_action(Box::new(okena_ext_updater::OpenUpdateSettings), cx);
+                }
             }))
     }
 
@@ -336,6 +374,8 @@ impl AboutModal {
 
 pub enum AboutModalEvent {
     Close,
+    /// The "What's new" link: the host closes this modal and opens What's New.
+    ShowWhatsNew,
 }
 
 impl EventEmitter<AboutModalEvent> for AboutModal {}
@@ -350,9 +390,7 @@ impl Render for AboutModal {
         }
 
         let update_info = cx.try_global::<GlobalUpdateInfo>().map(|global| &global.0);
-        let version = update_info
-            .map(|info| info.app_version())
-            .unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_string());
+        let version = &okena_core::build_info::BUILD_INFO.version;
         let source = if cx.has_global::<GlobalLocalBuild>() {
             "Local source build"
         } else if update_info.is_some_and(|info| info.is_homebrew()) {
@@ -448,8 +486,10 @@ impl Render for AboutModal {
             )
             .into_any_element();
 
-        let update_card = update_info
-            .map(|info| update_presentation(&info.status(), self.confirmed_current))
+        self.shown_update = self.update_presentation(cx);
+        let update_card = self
+            .shown_update
+            .clone()
             .map(|update| self.render_update_card(update, &t, cx));
 
         let links = div()
@@ -457,19 +497,36 @@ impl Render for AboutModal {
             .py(px(16.0))
             .flex()
             .gap(px(10.0))
-            .child(self.render_link(
+            .child(Self::render_link(
                 "about-website",
                 "Website",
                 "okena.dev",
-                WEBSITE_URL.to_string(),
+                "icons/external-link.svg",
+                |_, _, _| okena_core::process::open_url(WEBSITE_URL),
                 &t,
                 cx,
             ))
-            .child(self.render_link(
+            .child(Self::render_link(
                 "about-github",
                 "GitHub",
                 "Source and releases",
-                format!("https://github.com/{}", okena_ext_updater::RELEASE_REPO),
+                "icons/external-link.svg",
+                |_, _, _| {
+                    // The fork's own repository, not upstream's.
+                    okena_core::process::open_url(&format!(
+                        "https://github.com/{}",
+                        okena_ext_updater::RELEASE_REPO
+                    ))
+                },
+                &t,
+                cx,
+            ))
+            .child(Self::render_link(
+                "about-whats-new",
+                "What's new",
+                "Release notes",
+                "icons/lightbulb.svg",
+                cx.listener(|_, _, _, cx| cx.emit(AboutModalEvent::ShowWhatsNew)),
                 &t,
                 cx,
             ))

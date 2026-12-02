@@ -17,7 +17,7 @@ use crate::views::components::source_editor::{source_editor, sync_editor_colors}
 use gpui::prelude::*;
 use gpui::*;
 use gpui_component::h_flex;
-use gpui_component::input::{Input, InputEvent, InputState};
+use gpui_component::input::{Editor, EditorState, InputEvent};
 use okena_core::api::ActionRequest;
 use std::collections::HashMap;
 
@@ -65,7 +65,7 @@ pub(crate) struct DocumentBuffer {
     revision: String,
     /// Made on the first frame that shows the document: an input needs a
     /// window, and the read that fills it lands without one.
-    input: Option<Entity<InputState>>,
+    input: Option<Entity<EditorState>>,
     pub(crate) mode: EditorMode,
     pub(crate) dirty: bool,
     pub(crate) saving: bool,
@@ -158,7 +158,7 @@ impl Documents {
 
     /// The buffer an editor input belongs to. Looked up by the input rather
     /// than by path, so a rename does not cut an open editor off its buffer.
-    fn by_input_mut(&mut self, input: &Entity<InputState>) -> Option<&mut DocumentBuffer> {
+    fn by_input_mut(&mut self, input: &Entity<EditorState>) -> Option<&mut DocumentBuffer> {
         self.buffers
             .values_mut()
             .find(|b| b.input.as_ref() == Some(input))
@@ -436,7 +436,7 @@ impl HarnessPane {
                 .min_h_0()
                 .w_full()
                 .child(
-                    Input::new(input)
+                    Editor::new(input)
                         .appearance(false)
                         .h_full()
                         .px(px(20.0))

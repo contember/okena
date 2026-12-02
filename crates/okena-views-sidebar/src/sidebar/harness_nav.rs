@@ -246,12 +246,13 @@ impl Sidebar {
         self.leave_harness_view(cx);
         self.cursor_index = None;
         let workspace = self.workspace.clone();
+        let window_id = self.window_id;
         self.focus_manager.update(cx, |fm, cx| {
             workspace.update(cx, |ws, cx| {
                 if individual {
                     ws.set_focused_project_individual(fm, Some(project_id.clone()), cx);
                 } else {
-                    ws.set_focused_project(fm, Some(project_id.clone()), cx);
+                    ws.set_focused_project(fm, window_id, Some(project_id.clone()), cx);
                 }
             });
             cx.notify();

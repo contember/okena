@@ -155,6 +155,18 @@ impl WorkspaceData {
         }
     }
 
+    /// Set a project's hidden state in the targeted window. A no-op when the
+    /// project is already in that state; otherwise behaves like
+    /// [`Self::toggle_hidden`] (including dropping `project_width_scale`).
+    pub fn set_hidden(&mut self, id: WindowId, project_id: &str, hidden: bool) {
+        let is_hidden = self
+            .window(id)
+            .is_some_and(|w| w.hidden_project_ids.contains(project_id));
+        if is_hidden != hidden {
+            self.toggle_hidden(id, project_id);
+        }
+    }
+
     /// Set a folder's collapsed state in the targeted window's sidebar.
     ///
     /// `collapsed = true` inserts `(folder_id, true)` into the targeted window's
@@ -219,6 +231,30 @@ impl WorkspaceData {
         }
     }
 
+    /// The first window (main, then extras in order) whose hidden set does not
+    /// contain `project_id`, or `None` when every window hides it.
+    pub fn first_window_showing(&self, project_id: &str) -> Option<WindowId> {
+        if !self.main_window.hidden_project_ids.contains(project_id) {
+            return Some(WindowId::Main);
+        }
+        self.extra_windows
+            .iter()
+            .find(|w| !w.hidden_project_ids.contains(project_id))
+            .map(|w| WindowId::Extra(w.id))
+    }
+
+    /// Show an already-materialized project in `window` and hide it in every
+    /// other window, through [`Self::set_hidden`] so each changed window drops
+    /// its pixel scale. The caller checks that `window` exists.
+    pub fn show_project_only_in(&mut self, project_id: &str, window: WindowId) {
+        let ids: Vec<WindowId> = std::iter::once(WindowId::Main)
+            .chain(self.extra_windows.iter().map(|w| WindowId::Extra(w.id)))
+            .collect();
+        for id in ids {
+            self.set_hidden(id, project_id, id != window);
+        }
+    }
+
     /// Hide a project in every persisted window state.
     ///
     /// Used for remote projects whose server-side `show_in_overview` flag is
@@ -236,30 +272,26 @@ impl WorkspaceData {
 
     /// Remove a project's id from every client-owned presentation store.
     ///
-    /// Walks `main_window` plus every entry in `extra_windows`, and removes
-    /// `project_id` is removed from each window's `hidden_project_ids` and
-    /// `project_widths`, plus the shared service/hook panel-height caches.
-    /// Other per-window fields are left untouched.
+    /// Removes the project's visibility, sizing and sidebar tree preferences
+    /// from every window, plus the shared service/hook panel-height caches.
     ///
     /// Called from the project-delete path so no orphan per-project entries
     /// survive the delete on any window.
-    pub fn delete_project_scrub_all_windows(&mut self, project_id: &str) {
-        self.main_window.hidden_project_ids.remove(project_id);
-        self.main_window.project_widths.remove(project_id);
-        self.main_window.canvas_positions.remove(project_id);
-        if self.main_window.project_widths.is_empty() {
-            self.main_window.project_width_scale = None;
-        }
-        for extra in &mut self.extra_windows {
-            extra.hidden_project_ids.remove(project_id);
-            extra.project_widths.remove(project_id);
-            extra.canvas_positions.remove(project_id);
-            if extra.project_widths.is_empty() {
-                extra.project_width_scale = None;
+    /// Returns whether a client-owned sidebar tree changed.
+    pub fn delete_project_scrub_all_windows(&mut self, project_id: &str) -> bool {
+        let mut sidebar_tree_changed = false;
+        for window in std::iter::once(&mut self.main_window).chain(&mut self.extra_windows) {
+            window.hidden_project_ids.remove(project_id);
+            sidebar_tree_changed |= window.sidebar_tree.remove_project(project_id);
+            window.project_widths.remove(project_id);
+            window.canvas_positions.remove(project_id);
+            if window.project_widths.is_empty() {
+                window.project_width_scale = None;
             }
         }
         self.service_panel_heights.remove(project_id);
         self.hook_panel_heights.remove(project_id);
+        sidebar_tree_changed
     }
 
     /// Remove a folder id from every window's per-folder storage.
@@ -400,6 +432,49 @@ impl WorkspaceData {
         Some(w.show_attention_section)
     }
 
+    /// Flip the status-lanes view of `project_id`'s family in the targeted
+    /// window and return the new value. Unknown extra ids are a silent
+    /// no-op (`None`).
+    pub fn toggle_status_lanes(&mut self, id: WindowId, project_id: &str) -> Option<bool> {
+        let w = self.window_mut(id)?;
+        if w.status_lanes_projects.remove(project_id) {
+            Some(false)
+        } else {
+            w.status_lanes_projects.insert(project_id.to_string());
+            Some(true)
+        }
+    }
+
+    /// Show (`on`) or flatten the status-lanes view of `project_id`'s family
+    /// in the targeted window. Returns whether anything changed; unknown extra
+    /// ids are a silent no-op (`None`).
+    pub fn set_status_lanes(&mut self, id: WindowId, project_id: &str, on: bool) -> Option<bool> {
+        let w = self.window_mut(id)?;
+        Some(if on {
+            w.status_lanes_projects.insert(project_id.to_string())
+        } else {
+            w.status_lanes_projects.remove(project_id)
+        })
+    }
+
+    /// Show (`on`) or flatten the status-lanes view of the targeted window's
+    /// overview. Returns whether anything changed; unknown extra ids are a
+    /// silent no-op (`None`).
+    pub fn set_status_lanes_overview(&mut self, id: WindowId, on: bool) -> Option<bool> {
+        let w = self.window_mut(id)?;
+        let changed = w.status_lanes_overview != on;
+        w.status_lanes_overview = on;
+        Some(changed)
+    }
+
+    /// Flip the status-lanes view of the targeted window's overview and
+    /// return the new value. Unknown extra ids are a silent no-op (`None`).
+    pub fn toggle_status_lanes_overview(&mut self, id: WindowId) -> Option<bool> {
+        let w = self.window_mut(id)?;
+        w.status_lanes_overview = !w.status_lanes_overview;
+        Some(w.status_lanes_overview)
+    }
+
     /// Append a fresh extra window onto `extra_windows` and return its id.
     ///
     /// Snapshots the current set of project IDs into the new window's
@@ -438,7 +513,7 @@ impl WorkspaceData {
     /// Remove per-window references to projects/folders that no longer exist.
     ///
     /// Walks `main_window` plus every extra and drops any `hidden_project_ids`
-    /// / `project_widths` entry whose project id is not in `self.projects`, any
+    /// / project width / sidebar tree entry whose project is no longer present, any
     /// `folder_collapsed` entry whose folder id is not in `self.folders`, and
     /// clears a `folder_filter` that points at a gone folder.
     ///
@@ -458,6 +533,9 @@ impl WorkspaceData {
             window
                 .hidden_project_ids
                 .retain(|id| valid_projects.contains(id));
+            window
+                .sidebar_tree
+                .retain_projects(|id| valid_projects.contains(id));
             window
                 .project_widths
                 .retain(|id, _| valid_projects.contains(id));

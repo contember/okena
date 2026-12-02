@@ -77,6 +77,7 @@ impl AddProjectDialog {
         workspace: Entity<Workspace>,
         remote_manager: Option<Entity<RemoteConnectionManager>>,
         window_id: WindowId,
+        target_connection_id: Option<String>,
         cx: &mut Context<Self>,
     ) -> Self {
         let name_input =
@@ -121,6 +122,16 @@ impl AddProjectDialog {
             }
         }
 
+        // A section `+` (Separate remote layout) asks for a specific host;
+        // fall back to Local when that host is not connected (any more).
+        let selected_target = target_connection_id
+            .and_then(|wanted| {
+                targets.iter().position(|t| {
+                    matches!(t, AddProjectTarget::Remote { connection_id, .. } if *connection_id == wanted)
+                })
+            })
+            .unwrap_or(0);
+
         Self {
             workspace,
             window_id,
@@ -138,7 +149,7 @@ impl AddProjectDialog {
             pending_path_value: None,
             initial_focus_done: false,
             targets,
-            selected_target: 0,
+            selected_target,
         }
     }
 
@@ -201,10 +212,16 @@ impl AddProjectDialog {
             AddProjectSource::Folder => self.folder_action(cx),
             AddProjectSource::Git => self.clone_action(cx),
         };
-        let Some((action, name, path)) = action else {
+        let Some((mut action, name, path)) = action else {
             return;
         };
 
+        action.set_show_start_page(
+            crate::settings::settings_entity(cx)
+                .read(cx)
+                .settings
+                .show_start_page,
+        );
         let connection_id = self.selected_connection_id();
         if let Some(ref rm) = self.remote_manager {
             let connection_available = rm
@@ -241,8 +258,10 @@ impl AddProjectDialog {
         }
         Some((
             ActionRequest::AddProject {
+                start_page: false,
                 name: name.clone(),
                 path: path.clone(),
+                nest_worktree: false,
             },
             name,
             Some(path),
@@ -259,6 +278,7 @@ impl AddProjectDialog {
         }
         Some((
             ActionRequest::CloneProject {
+                start_page: false,
                 url,
                 parent_dir,
                 directory,
@@ -421,7 +441,7 @@ impl AddProjectDialog {
                 .on_mouse_down(MouseButton::Left, |_, _, cx| {
                     cx.stop_propagation();
                 })
-                .on_scroll_wheel(|_, _, cx| {
+                .on_scroll(|_, _, cx| {
                     cx.stop_propagation();
                 })
                 .child(

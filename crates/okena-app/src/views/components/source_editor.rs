@@ -9,7 +9,7 @@ use crate::theme::theme;
 use crate::ui::tokens::ui_text;
 use gpui::prelude::*;
 use gpui::*;
-use gpui_component::input::{Input, InputState};
+use gpui_component::input::{Editor, EditorState};
 use std::sync::Arc;
 
 /// The editor over source in `language`, laid out as prose: soft-wrapped, and
@@ -17,10 +17,10 @@ use std::sync::Arc;
 pub fn source_editor(
     language: &'static str,
     window: &mut Window,
-    cx: &mut Context<InputState>,
-) -> InputState {
-    InputState::new(window, cx)
-        .code_editor(language)
+    cx: &mut Context<EditorState>,
+) -> EditorState {
+    EditorState::new(window, cx)
+        .language(language)
         .line_number(false)
         .folding(false)
         .soft_wrap(true)
@@ -34,7 +34,7 @@ pub fn source_editor(
 pub struct BriefInput {
     placeholder: &'static str,
     initial: String,
-    input: Option<Entity<InputState>>,
+    input: Option<Entity<EditorState>>,
 }
 
 impl BriefInput {
@@ -89,7 +89,7 @@ impl BriefInput {
             .h(px(height))
             .py(px(6.0))
             .children(self.input.as_ref().map(|input| {
-                Input::new(input)
+                Editor::new(input)
                     .appearance(false)
                     .h_full()
                     .px(px(8.0))

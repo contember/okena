@@ -12,6 +12,7 @@ use gpui::*;
 
 use okena_core::api::ActionRequest;
 use okena_views_terminal::ActionDispatch;
+use okena_workspace::settings::StartPageButton;
 
 use super::WindowView;
 
@@ -24,6 +25,81 @@ pub(super) enum SpaceForm {
     Rename,
     EditTasks,
     Delete,
+}
+
+fn start_page_shortcut_pane<'a>(
+    layout: &'a LayoutNode,
+    fullscreen_id: Option<&str>,
+    focused_path: Option<&[usize]>,
+) -> Option<&'a LayoutNode> {
+    match fullscreen_id {
+        Some(id) => layout
+            .find_terminal_path(id)
+            .and_then(|path| layout.get_at_path(&path)),
+        None => layout.get_at_path(focused_path?),
+    }
+}
+
+/// The window focus a Start Page command shortcut acts on.
+#[derive(Clone, Copy, Default)]
+struct StartPageShortcutFocus<'a> {
+    /// Project and pane shown in Focus mode.
+    fullscreen: Option<(&'a str, &'a str)>,
+    /// Project and layout path of the focused pane.
+    terminal: Option<(&'a str, &'a [usize])>,
+    focused_project: Option<&'a str>,
+}
+
+/// Map a shortcut press to the project it targets and the launch to send.
+///
+/// `project_layout` returns `None` for an unknown project and `Some(None)` for
+/// a project without panes.
+fn start_page_shortcut_action<'a>(
+    button: &StartPageButton,
+    focus: StartPageShortcutFocus<'_>,
+    project_layout: impl Fn(&str) -> Option<Option<&'a LayoutNode>>,
+    show_start_page: bool,
+) -> Option<Result<(String, ActionRequest), &'static str>> {
+    let project_id = focus
+        .fullscreen
+        .map(|(project_id, _)| project_id)
+        .or(focus.terminal.map(|(project_id, _)| project_id))
+        .or(focus.focused_project)?;
+    let node = match project_layout(project_id)? {
+        Some(layout) => Some(start_page_shortcut_pane(
+            layout,
+            focus.fullscreen.map(|(_, pane_id)| pane_id),
+            focus.terminal.map(|(_, path)| path),
+        )?),
+        None if show_start_page => None,
+        None => return None,
+    };
+
+    let (terminal_id, page_id) = match node {
+        Some(LayoutNode::Terminal {
+            terminal_id: Some(terminal_id),
+            ..
+        }) => (Some(terminal_id), None),
+        Some(node) => (None, Some(node.start_page()?.id.clone())),
+        None => (None, None),
+    };
+    Some(button.launch().map(|(shell, command)| {
+        let action = match terminal_id {
+            Some(terminal_id) => ActionRequest::AddCommandTab {
+                project_id: project_id.to_owned(),
+                terminal_id: terminal_id.clone(),
+                shell,
+                command: command.unwrap_or_default(),
+            },
+            None => ActionRequest::LaunchStartPage {
+                project_id: project_id.to_owned(),
+                page_id,
+                shell,
+                command,
+            },
+        };
+        (project_id.to_owned(), action)
+    }))
 }
 
 impl WindowView {
@@ -213,7 +289,7 @@ impl WindowView {
     /// Resolve the focused terminal_id from this window's focus_manager and the
     /// project layout. Returns (project_id, terminal_id) or None if no terminal
     /// is focused or the path doesn't lead to a Terminal node with an assigned id.
-    fn focused_terminal_id(&self, cx: &Context<Self>) -> Option<(String, String)> {
+    pub(super) fn focused_terminal_id(&self, cx: &Context<Self>) -> Option<(String, String)> {
         let state = self.focus_manager.read(cx).focused_terminal_state()?;
         let ws = self.workspace.read(cx);
         let project = ws.project(&state.project_id)?;
@@ -228,6 +304,61 @@ impl WindowView {
         } else {
             None
         }
+    }
+
+    pub(super) fn run_start_page_command_shortcut(&self, shortcut: &str, cx: &mut Context<Self>) {
+        if self.focus_manager.read(cx).is_modal() {
+            cx.propagate();
+            return;
+        }
+        let (project_id, action) = match self.start_page_shortcut_request(shortcut, cx) {
+            Some(Ok(request)) => request,
+            Some(Err(error)) => {
+                okena_workspace::toast::ToastManager::error(error, cx);
+                return;
+            }
+            None => {
+                cx.propagate();
+                return;
+            }
+        };
+        if let Some(dispatcher) = self.dispatcher_for_project(&project_id, cx) {
+            dispatcher.dispatch(action, cx);
+        }
+    }
+
+    fn start_page_shortcut_request(
+        &self,
+        shortcut: &str,
+        cx: &Context<Self>,
+    ) -> Option<Result<(String, ActionRequest), &'static str>> {
+        let settings = crate::settings::settings_entity(cx);
+        let settings = &settings.read(cx).settings;
+        let button = crate::keybindings::start_page_button_for_shortcut(
+            shortcut,
+            &settings.start_page_buttons,
+            cx,
+        )?;
+        let fm = self.focus_manager.read(cx);
+        let terminal = fm.focused_terminal_state();
+        let focus = StartPageShortcutFocus {
+            fullscreen: fm.fullscreen_state(),
+            terminal: terminal
+                .as_ref()
+                .map(|state| (state.project_id.as_str(), state.layout_path.as_slice())),
+            focused_project: fm.focused_project_id().map(String::as_str),
+        };
+        let workspace = self.workspace.read(cx);
+        start_page_shortcut_action(
+            button,
+            focus,
+            |project_id| {
+                workspace
+                    .project(project_id)
+                    .map(|project| project.layout.as_ref())
+            },
+            settings.show_start_page,
+        )
     }
 
     /// Paste a "Send to Terminal" payload into `target` — or, when the sender
@@ -509,9 +640,16 @@ impl WindowView {
     ) {
         use crate::soft_close::{
             KILL_PREFIX, RESTART_DAEMON_CANCEL_PREFIX, RESTART_DAEMON_CONFIRM_PREFIX, UNDO_PREFIX,
-            decode_action,
+            WHATS_NEW_OPEN_ACTION, decode_action,
         };
         use crate::workspace::toast::ToastManager;
+
+        if event.action_id == WHATS_NEW_OPEN_ACTION {
+            ToastManager::dismiss(&event.toast_id, cx);
+            self.overlay_manager
+                .update(cx, |om, cx| om.open_whats_new(cx));
+            return;
+        }
 
         // Restart-daemon confirmation toast: dismiss either way, and run the
         // restart only on confirm. Checked first since these action ids carry no
@@ -601,6 +739,11 @@ impl WindowView {
                             project_id: project_id.clone(),
                             branch: branch.clone(),
                             create_branch: *create_branch,
+                            window: None,
+                            layout: None,
+                            terminal_name: None,
+                            wait: false,
+                            start_page: false,
                         },
                         cx,
                     );
@@ -617,6 +760,7 @@ impl WindowView {
                 if let Some(dispatcher) = self.dispatcher_for_project(project_id, cx) {
                     dispatcher.dispatch(
                         ActionRequest::CreateTerminal {
+                            start_page: false,
                             project_id: project_id.clone(),
                         },
                         cx,
@@ -781,6 +925,7 @@ impl WindowView {
                             parent_project_id: parent_project_id.clone(),
                             worktree_path: worktree_path.clone(),
                             branch: branch.clone(),
+                            start_page: false,
                         },
                         cx,
                     );
@@ -852,21 +997,23 @@ impl WindowView {
                     .map(|wt| wt.parent_project_id.clone());
 
                 if let Some(parent_id) = parent_id {
+                    let window_id = self.window_id;
                     let workspace = self.workspace.clone();
                     self.focus_manager.update(cx, |fm, cx| {
                         workspace.update(cx, |ws, cx| {
-                            ws.set_focused_project(fm, Some(parent_id), cx);
+                            ws.set_focused_project(fm, window_id, Some(parent_id), cx);
                         });
                         cx.notify();
                     });
                 }
             }
             OverlayManagerEvent::FocusProject(project_id) => {
+                let window_id = self.window_id;
                 let workspace = self.workspace.clone();
                 let pid = project_id.clone();
                 self.focus_manager.update(cx, |fm, cx| {
                     workspace.update(cx, |ws, cx| {
-                        ws.set_focused_project(fm, Some(pid), cx);
+                        ws.set_focused_project(fm, window_id, Some(pid), cx);
                     });
                     cx.notify();
                 });
@@ -889,6 +1036,23 @@ impl WindowView {
                         ws.toggle_project_overview_visibility(fm, window_id, &project_id, cx);
                     });
                 });
+            }
+            OverlayManagerEvent::MoveProjectToWindow { project_id, target } => {
+                let from = self.window_id;
+                let workspace = self.workspace.clone();
+                let project_id = project_id.clone();
+                let target = *target;
+                self.focus_manager.update(cx, |fm, cx| {
+                    workspace.update(cx, |ws, cx| {
+                        // Okena's extra-window observer opens the OS window.
+                        let to = target.unwrap_or_else(|| ws.spawn_extra_window(None, cx));
+                        ws.move_project_to_window(fm, from, to, &project_id, cx);
+                    });
+                });
+                // Raise the existing target window on the moved project.
+                if let Some(origin) = target {
+                    cx.emit(super::WindowViewEvent::JumpToProject { origin, project_id });
+                }
             }
             OverlayManagerEvent::RemoteReconnect { connection_id } => {
                 if let Some(ref rm) = self.remote_manager {
@@ -968,6 +1132,12 @@ impl WindowView {
                     terminal.clear();
                 }
             }
+            OverlayManagerEvent::EditStatusColumns => {
+                let endpoint = self.local_daemon_endpoint(cx);
+                self.overlay_manager.update(cx, |om, cx| {
+                    om.toggle_settings_panel(endpoint, cx);
+                });
+            }
             OverlayManagerEvent::TerminalToggleUnread { terminal_id } => {
                 {
                     let terminals = self.terminals.lock();
@@ -1043,8 +1213,8 @@ impl WindowView {
                 tab_index,
             } => {
                 let terminal_ids =
-                    collect_tab_terminal_ids(&self.workspace, project_id, layout_path, cx);
-                if let Some(tid) = terminal_ids.get(*tab_index).cloned()
+                    collect_tab_pane_ids(&self.workspace, project_id, layout_path, cx);
+                if let Some(tid) = terminal_ids.get(*tab_index).and_then(|id| id.clone())
                     && let Some(dispatcher) = self.dispatcher_for_project(project_id, cx)
                 {
                     dispatcher.dispatch(
@@ -1062,12 +1232,12 @@ impl WindowView {
                 tab_index,
             } => {
                 let terminal_ids =
-                    collect_tab_terminal_ids(&self.workspace, project_id, layout_path, cx);
+                    collect_tab_pane_ids(&self.workspace, project_id, layout_path, cx);
                 let to_close: Vec<String> = terminal_ids
                     .into_iter()
                     .enumerate()
                     .filter(|(i, _)| *i != *tab_index)
-                    .map(|(_, id)| id)
+                    .filter_map(|(_, id)| id)
                     .collect();
                 if !to_close.is_empty()
                     && let Some(dispatcher) = self.dispatcher_for_project(project_id, cx)
@@ -1087,8 +1257,12 @@ impl WindowView {
                 tab_index,
             } => {
                 let terminal_ids =
-                    collect_tab_terminal_ids(&self.workspace, project_id, layout_path, cx);
-                let to_close: Vec<String> = terminal_ids.into_iter().skip(tab_index + 1).collect();
+                    collect_tab_pane_ids(&self.workspace, project_id, layout_path, cx);
+                let to_close: Vec<String> = terminal_ids
+                    .into_iter()
+                    .skip(tab_index + 1)
+                    .flatten()
+                    .collect();
                 if !to_close.is_empty()
                     && let Some(dispatcher) = self.dispatcher_for_project(project_id, cx)
                 {
@@ -1287,9 +1461,8 @@ impl WindowView {
         .detach();
     }
 
-    /// Spawn a new Okena process for `id`, then quit.
-    /// The spawned child is dropped immediately and survives as an orphan (Unix)
-    /// or independent process (Windows) — same pattern as the updater's restart_app.
+    /// Spawn a new, detached Okena process for `id`, then quit — same pattern
+    /// as the updater's restart_app.
     pub(super) fn handle_switch_profile(&self, id: String, cx: &mut Context<Self>) {
         // NOTE: do NOT flush workspace.json here. The GUI is a daemon client and
         // its Workspace is a read-only mirror (prefixed ids) — the daemon is the
@@ -1298,18 +1471,20 @@ impl WindowView {
         // profile's daemon owns its own persistence; the relaunch below starts
         // the new profile's daemon.
 
-        // Spawn current_exe with --profile <id>. Strip any existing --profile arg
-        // so we don't double-pass it.
-        match std::env::current_exe() {
+        // The remembered path: after an in-place update, `current_exe()` names
+        // the replaced (deleted) binary on Linux.
+        match crate::remote::local::remember_current_executable() {
             Ok(exe) => {
-                let mut args: Vec<String> = std::env::args().skip(1).collect();
-                strip_profile_args(&mut args);
-                let _ = std::process::Command::new(&exe)
-                    .args(&args)
-                    .arg("--profile")
-                    .arg(&id)
-                    .env("OKENA_ACTIVATE", "1")
-                    .spawn();
+                let args = okena_core::profiles::relaunch_args(std::env::args().skip(1), &id);
+                let mut command = okena_core::process::app_launch_command(&exe, &args);
+                if let Err(e) =
+                    okena_core::process::spawn_detached(command.env("OKENA_ACTIVATE", "1"))
+                {
+                    log::error!(
+                        "profile switch: relaunch from {} failed: {e}",
+                        exe.display()
+                    );
+                }
             }
             Err(e) => {
                 log::error!("profile switch: could not resolve current_exe, relaunch aborted: {e}");
@@ -1563,6 +1738,11 @@ impl WindowView {
                     } => {
                         self.open_terminal_path(&project_id, &terminal_id, path, line, column, cx);
                     }
+                    ProjectOverlayKind::StatusPicker { position } => {
+                        self.overlay_manager.update(cx, |om, cx| {
+                            om.show_status_picker(project_id, position, cx);
+                        });
+                    }
                     ProjectOverlayKind::ColorPicker { position } => {
                         self.overlay_manager.update(cx, |om, cx| {
                             om.show_color_picker(
@@ -1666,10 +1846,12 @@ impl WindowView {
                         });
                     }
                 }
-                OverlayRequest::AddProjectDialog => {
+                OverlayRequest::AddProjectDialog {
+                    target_connection_id,
+                } => {
                     let rm = self.remote_manager.clone();
                     self.overlay_manager.update(cx, |om, cx| {
-                        om.toggle_add_project_dialog(rm, cx);
+                        om.toggle_add_project_dialog(rm, target_connection_id, cx);
                     });
                 }
                 OverlayRequest::RemoteConnect => {
@@ -1758,16 +1940,13 @@ impl WindowView {
     }
 }
 
-/// Collect terminal IDs from children of a Tabs node at the given layout path.
-///
-/// Each child subtree is traversed with `collect_terminal_ids()`, so nested
-/// splits/tabs within a tab are handled correctly. Returns one entry per child.
-fn collect_tab_terminal_ids(
+/// Collect the first pane ID in each tab, preserving tab indices for id-less panes.
+fn collect_tab_pane_ids(
     workspace: &Entity<Workspace>,
     project_id: &str,
     layout_path: &[usize],
     cx: &Context<WindowView>,
-) -> Vec<String> {
+) -> Vec<Option<String>> {
     let ws = workspace.read(cx);
     let Some(project) = ws.project(project_id) else {
         return Vec::new();
@@ -1779,40 +1958,196 @@ fn collect_tab_terminal_ids(
         return Vec::new();
     };
     match node {
-        LayoutNode::Tabs { children, .. } => {
-            children
-                .iter()
-                .filter_map(|child| {
-                    // For simple Terminal children, get the ID directly.
-                    // For nested structures, get the first terminal ID.
-                    child.collect_terminal_ids().into_iter().next()
-                })
-                .collect()
-        }
-        LayoutNode::Terminal { terminal_id, .. } => terminal_id.iter().cloned().collect(),
+        LayoutNode::Tabs { children, .. } => children
+            .iter()
+            .map(|child| child.collect_pane_ids().into_iter().next())
+            .collect(),
+        LayoutNode::Terminal { .. } => vec![node.collect_pane_ids().into_iter().next()],
         _ => Vec::new(),
     }
 }
 
-/// Remove profile-selecting flags so the relaunched process picks them up fresh.
-///
-/// Strips both `--profile` and `--new-profile` (with their values, in either
-/// `--flag value` or `--flag=value` form). If `--new-profile` survived the
-/// relaunch it would re-trigger profile creation each time the user switches
-/// profiles via the GUI, and would also override the `--profile <id>` we
-/// append.
-fn strip_profile_args(args: &mut Vec<String>) {
-    let mut i = 0;
-    while i < args.len() {
-        if args[i] == "--profile" || args[i] == "--new-profile" {
-            args.remove(i);
-            if i < args.len() {
-                args.remove(i);
-            }
-        } else if args[i].starts_with("--profile=") || args[i].starts_with("--new-profile=") {
-            args.remove(i);
-        } else {
-            i += 1;
+#[cfg(test)]
+mod start_page_shortcut_tests {
+    use super::{
+        LayoutNode, StartPageButton, StartPageShortcutFocus, start_page_shortcut_action,
+        start_page_shortcut_pane,
+    };
+    use okena_core::shell::ShellType;
+    use serde_json::{Value, json};
+
+    fn running(terminal_id: &str) -> LayoutNode {
+        let mut node = LayoutNode::new_terminal();
+        if let LayoutNode::Terminal {
+            terminal_id: id, ..
+        } = &mut node
+        {
+            *id = Some(terminal_id.into());
         }
+        node
+    }
+
+    fn start_page(id: &str) -> LayoutNode {
+        LayoutNode::new_start_page(okena_core::api::StartPage {
+            id: id.into(),
+            cwd: "project".into(),
+        })
+    }
+
+    fn button() -> StartPageButton {
+        StartPageButton {
+            name: "Check".into(),
+            command: "git status".into(),
+            shell: Some(ShellType::Custom {
+                path: "/bin/sh".into(),
+                args: vec![],
+            }),
+            shortcut: Some("ctrl-alt-shift-x".into()),
+            run_directly: false,
+        }
+    }
+
+    /// Resolve a press against projects `a` (running terminal, Start Page and a
+    /// pending pane in tabs) and `empty` (no panes).
+    fn press(focus: StartPageShortcutFocus<'_>, show_start_page: bool) -> Option<Value> {
+        let layout = LayoutNode::Tabs {
+            active_tab: 0,
+            children: vec![
+                running("t1"),
+                start_page("page"),
+                LayoutNode::new_terminal(),
+            ],
+        };
+        start_page_shortcut_action(
+            &button(),
+            focus,
+            |project_id| match project_id {
+                "a" => Some(Some(&layout)),
+                "empty" => Some(None),
+                _ => None,
+            },
+            show_start_page,
+        )
+        .map(|request| {
+            let (project_id, action) = request.unwrap();
+            let mut value = serde_json::to_value(action).unwrap();
+            value["target_project"] = project_id.into();
+            value
+        })
+    }
+
+    fn terminal<'a>(project_id: &'a str, path: &'a [usize]) -> StartPageShortcutFocus<'a> {
+        StartPageShortcutFocus {
+            terminal: Some((project_id, path)),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn running_terminal_opens_a_command_tab_beside_it() {
+        assert_eq!(
+            press(terminal("a", &[0]), true),
+            Some(json!({
+                "action": "add_command_tab",
+                "project_id": "a",
+                "terminal_id": "t1",
+                "shell": button().shell,
+                "command": "git status",
+                "target_project": "a",
+            }))
+        );
+    }
+
+    #[test]
+    fn start_page_launches_the_command_in_place() {
+        let launched = press(terminal("a", &[1]), true).unwrap();
+        assert_eq!(launched["action"], "launch_start_page");
+        assert_eq!(launched["page_id"], "page");
+        assert_eq!(launched["command"], "git status");
+    }
+
+    #[test]
+    fn direct_program_shortcut_preserves_argv_in_both_panes() {
+        let direct = StartPageButton {
+            command: r#"codex.exe --no-daemon "two words""#.into(),
+            run_directly: true,
+            ..button()
+        };
+        let program = ShellType::Program {
+            path: "codex.exe".into(),
+            args: vec!["--no-daemon".into(), "two words".into()],
+        };
+        let layout = LayoutNode::Tabs {
+            active_tab: 0,
+            children: vec![running("t1"), start_page("page")],
+        };
+        for (index, action_name) in [(0, "add_command_tab"), (1, "launch_start_page")] {
+            let (_, action) = start_page_shortcut_action(
+                &direct,
+                terminal("a", &[index]),
+                |_| Some(Some(&layout)),
+                true,
+            )
+            .unwrap()
+            .unwrap();
+            let launch = serde_json::to_value(action).unwrap();
+            assert_eq!(launch["action"], action_name);
+            assert_eq!(launch["shell"], json!(program));
+            assert_eq!(
+                launch["command"],
+                if index == 0 { json!("") } else { Value::Null }
+            );
+        }
+    }
+
+    #[test]
+    fn focus_mode_pane_wins_over_the_focused_path() {
+        let focus = StartPageShortcutFocus {
+            fullscreen: Some(("a", "page")),
+            terminal: Some(("other", &[0])),
+            focused_project: Some("other"),
+        };
+        let launched = press(focus, true).unwrap();
+        assert_eq!(launched["target_project"], "a");
+        assert_eq!(launched["page_id"], "page");
+    }
+
+    #[test]
+    fn empty_project_launches_only_with_start_pages_enabled() {
+        let focus = StartPageShortcutFocus {
+            focused_project: Some("empty"),
+            ..Default::default()
+        };
+        let launched = press(focus, true).unwrap();
+        assert_eq!(launched["action"], "launch_start_page");
+        assert_eq!(launched["page_id"], Value::Null);
+        assert_eq!(launched["target_project"], "empty");
+        assert_eq!(press(focus, false), None);
+    }
+
+    #[test]
+    fn presses_without_a_launchable_target_pass_through() {
+        // A pane that has not started yet, a missing path, an unknown project,
+        // a project without a focused pane and no focus at all.
+        assert_eq!(press(terminal("a", &[2]), true), None);
+        assert_eq!(press(terminal("a", &[7]), true), None);
+        assert_eq!(press(terminal("gone", &[0]), true), None);
+        let project_only = StartPageShortcutFocus {
+            focused_project: Some("a"),
+            ..Default::default()
+        };
+        assert_eq!(press(project_only, true), None);
+        assert_eq!(press(StartPageShortcutFocus::default(), true), None);
+    }
+
+    #[test]
+    fn fullscreen_shortcut_targets_the_displayed_start_page_id() {
+        let layout = LayoutNode::Tabs {
+            active_tab: 1,
+            children: vec![LayoutNode::new_terminal(), start_page("page")],
+        };
+        let pane = start_page_shortcut_pane(&layout, Some("page"), Some(&[0]));
+        assert_eq!(pane.and_then(LayoutNode::pane_id), Some("page"));
+        assert!(start_page_shortcut_pane(&layout, Some("gone"), Some(&[0])).is_none());
     }
 }

@@ -637,6 +637,7 @@ mod tests {
     fn listed(author: Option<&str>, head: &str, base: Option<&str>) -> RepoPullRequest {
         RepoPullRequest {
             pr: PrInfo {
+                merge_queue: None,
                 url: "https://github.com/o/r/pull/12".into(),
                 state: PrState::Open,
                 number: 12,

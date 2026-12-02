@@ -31,6 +31,11 @@ pub trait ActionDispatch: Clone + 'static {
     /// Dispatch a standard action.
     fn dispatch(&self, action: ActionRequest, cx: &mut gpui::App);
 
+    /// Read a configured command's registered client-local shortcut for its tooltip.
+    fn start_page_shortcut_label(&self, _shortcut: &str, _cx: &gpui::App) -> Option<String> {
+        None
+    }
+
     /// Whether the client and daemon see the same local filesystem.
     fn shares_local_filesystem(&self) -> bool;
 
@@ -95,10 +100,7 @@ pub trait ActionDispatch: Clone + 'static {
                     path.display()
                 );
             }
-            None => log::warn!(
-                "Buffer export unavailable for terminal {} (server needs a tmux session backend)",
-                terminal_id
-            ),
+            None => log::warn!("Buffer export unavailable for terminal {}", terminal_id),
         }
     }
 }
@@ -121,6 +123,8 @@ pub struct TerminalViewSettings {
     pub show_shell_selector: bool,
     #[serde(default)]
     pub auto_hide_single_terminal_header: bool,
+    #[serde(default)]
+    pub show_name_when_inactive: bool,
     pub idle_timeout_secs: u32,
     pub color_tinted_background: bool,
     pub file_opener: String,
@@ -166,6 +170,7 @@ pub fn terminal_view_settings(cx: &gpui::App) -> TerminalViewSettings {
             show_focused_border: false,
             show_shell_selector: false,
             auto_hide_single_terminal_header: false,
+            show_name_when_inactive: false,
             idle_timeout_secs: 0,
             color_tinted_background: false,
             file_opener: String::new(),

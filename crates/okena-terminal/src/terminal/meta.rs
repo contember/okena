@@ -1,11 +1,18 @@
 use alacritty_terminal::index::{Column, Line, Point};
 
 use super::Terminal;
+use super::scrollback::HistoryView;
 
 impl Terminal {
     /// Get the terminal title (from OSC sequences)
     pub fn title(&self) -> Option<String> {
-        self.title.lock().clone()
+        self.title.get()
+    }
+
+    /// Changes whenever [`Self::title`] does, without cloning it. Unique per
+    /// change across all terminals; 0 while the terminal has never had a title.
+    pub fn title_stamp(&self) -> u64 {
+        self.title.stamp()
     }
 
     /// Check if terminal has unread bell notification
@@ -161,9 +168,10 @@ impl Terminal {
     /// handled via `display_offset` so history cells work too.
     pub fn hyperlink_at(&self, col: usize, visual_row: i32) -> Option<String> {
         let term = self.term.lock();
-        let display_offset = term.grid().display_offset() as i32;
-        let buffer_row = visual_row - display_offset;
-        let cell = &term.grid()[Point::new(Line(buffer_row), Column(col))];
+        let scrollback = self.scrollback.lock();
+        let view = HistoryView::new(&term, &scrollback);
+        let buffer_row = visual_row - view.display_offset() as i32;
+        let cell = view.cell(Point::new(Line(buffer_row), Column(col)));
         cell.hyperlink().map(|h| h.uri().to_owned())
     }
 
@@ -215,6 +223,28 @@ impl Terminal {
     pub fn take_pending_bell(&self) -> bool {
         self.bell_pending
             .swap(false, std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Stamp the drained bell / notification edges with `now_ms` (Unix millis).
+    /// Called by the daemon's PTY loop right after `take_pending_bell` /
+    /// `take_pending_notifications`.
+    pub fn record_attention(&self, bell: bool, notification: bool, now_ms: u64) {
+        if bell {
+            self.last_bell_at
+                .store(now_ms, std::sync::atomic::Ordering::Relaxed);
+        }
+        if notification {
+            self.last_notification_at
+                .store(now_ms, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    /// Unix millis of the last recorded bell and notification, if any.
+    pub fn attention(&self) -> (Option<u64>, Option<u64>) {
+        let load = |at: &std::sync::atomic::AtomicU64| {
+            Some(at.load(std::sync::atomic::Ordering::Relaxed)).filter(|&ms| ms != 0)
+        };
+        (load(&self.last_bell_at), load(&self.last_notification_at))
     }
 
     /// Consume the one-shot "a command finished (OSC 133 ;D) since last drain"

@@ -1,6 +1,12 @@
 [workspace]
-members = [".", "crates/okena-mobile-ffi", "crates/okena-core", "crates/okena-transport", "crates/okena-tasks", "crates/okena-openspec", "crates/okena-knowledge", "crates/okena-context", "crates/okena-git", "crates/okena-views-git", "crates/okena-views-extensions", "crates/okena-views-services", "crates/okena-views-sidebar", "crates/okena-views-terminal", "crates/okena-terminal", "crates/okena-layout", "crates/okena-state", "crates/okena-hooks", "crates/okena-workspace", "crates/okena-ui", "crates/okena-usage", "crates/okena-files", "crates/okena-markdown", "crates/okena-highlight", "crates/okena-syntax", "crates/okena-review", "crates/okena-extensions", "crates/okena-extension-host", "crates/okena-extension-api", "crates/okena-ext-usage", "crates/okena-ext-status", "crates/okena-ext-updater", "crates/okena-services", "crates/okena-remote-client", "crates/okena-remote-server", "crates/okena-views-remote", "crates/okena-theme", "crates/okena-cli", "crates/okena-app-core", "crates/okena-app", "crates/okena-daemon-core", "crates/okena-daemon", "crates/okena-tui", "crates/okena-agent-harnesses"]
+members = [".", "crates/okena-mobile-ffi", "crates/okena-core", "crates/okena-transport", "crates/okena-tasks", "crates/okena-context", "crates/okena-knowledge", "crates/okena-openspec", "crates/okena-git", "crates/okena-views-git", "crates/okena-views-services", "crates/okena-views-sidebar", "crates/okena-views-terminal", "crates/okena-terminal", "crates/okena-layout", "crates/okena-state", "crates/okena-hooks", "crates/okena-workspace", "crates/okena-ui", "crates/okena-usage", "crates/okena-agent-usage", "crates/okena-files", "crates/okena-markdown", "crates/okena-highlight", "crates/okena-syntax", "crates/okena-review", "crates/okena-extensions", "crates/okena-extension-api", "crates/okena-extension-host", "crates/okena-views-extensions", "crates/okena-ext-usage", "crates/okena-ext-status", "crates/okena-ext-grok", "crates/okena-ext-updater", "crates/okena-services", "crates/okena-remote-client", "crates/okena-remote-server", "crates/okena-views-remote", "crates/okena-theme", "crates/okena-cli", "crates/okena-app-core", "crates/okena-app", "crates/okena-daemon-core", "crates/okena-daemon", "crates/okena-tui", "crates/okena-agent-harnesses", "crates/okena-ai"]
 resolver = "2"
+
+[workspace.dependencies]
+# GPUI Fast, the retained-mode GPUI, with GPUI Kit's component layer built on it.
+gpui = { package = "gpui-fast", version = "0.1.17" }
+gpui_platform = { package = "gpui-fast-platform", version = "0.1.17" }
+gpui-component = { version = "0.10.0", features = ["gpui-fast"] }
 
 [workspace.package]
 version = "0.3.0"
@@ -34,6 +40,8 @@ okena-ui = { path = "crates/okena-ui" }
 # okena-app, so this adds no new linkage — only a direct path to the `local` API.
 okena-remote-server = { path = "crates/okena-remote-server" }
 okena-daemon-core = { path = "crates/okena-daemon-core" }
+# `okena --ai-proxy <profile-root>` runs the per-profile AI proxy.
+okena-ai = { path = "crates/okena-ai" }
 
 # Built-in agent harnesses (resume argv per agent id), installed at startup.
 # gpui-free on purpose so the standalone daemon binary links the same ones.
@@ -43,14 +51,15 @@ okena-agent-harnesses = { path = "crates/okena-agent-harnesses" }
 okena-extensions = { path = "crates/okena-extensions" }
 okena-ext-usage = { path = "crates/okena-ext-usage" }
 okena-ext-status = { path = "crates/okena-ext-status" }
+okena-ext-grok = { path = "crates/okena-ext-grok" }
 okena-ext-updater = { path = "crates/okena-ext-updater" }
 
-# UI Framework (from Zed repo) — main.rs creates the GPUI Application + window.
-gpui = { git = "https://github.com/zed-industries/zed", package = "gpui" }
-gpui_platform = { git = "https://github.com/zed-industries/zed", package = "gpui_platform", features = ["wayland", "x11", "font-kit"] }
+# UI Framework — main.rs creates the GPUI Application + window.
+gpui = { workspace = true }
+gpui_platform = { workspace = true, features = ["wayland", "x11", "font-kit"] }
 
 # UI Components — gpui_component::init + theme sync at window creation.
-gpui-component = { git = "https://github.com/longbridge/gpui-component", package = "gpui-component" }
+gpui-component = { workspace = true }
 
 # Serialization — settings bridge in main.rs + smoke_tests.
 serde_json = "1.0"
@@ -109,6 +118,10 @@ jemalloc = ["dep:tikv-jemallocator"]
 # https://nnethercote.github.io/dh_view/dh_view.html).
 dhat-heap = ["dep:dhat"]
 
+# Line tables keep file:line in backtraces at a fraction of full debuginfo's size.
+[profile.dev]
+debug = "line-tables-only"
+
 # Profiling build: optimized like release, but keeps debug symbols so heaptrack
 # / perf show readable stacks. Leaves the real `release` profile untouched.
 #   cargo build --profile profiling
@@ -119,7 +132,7 @@ debug = 1
 strip = false
 
 [dev-dependencies]
-gpui = { git = "https://github.com/zed-industries/zed", package = "gpui", features = ["test-support"] }
+gpui = { workspace = true, features = ["test-support"] }
 
 # The end-to-end tests drive the shipped binaries the way a user does: the TUI
 # needs a real terminal to enter raw mode at all.
@@ -137,3 +150,4 @@ core-text = ">=21.0, <21.1"
 
 [target.'cfg(target_os = "windows")'.build-dependencies]
 winresource = "0.1"
+

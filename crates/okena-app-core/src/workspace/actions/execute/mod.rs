@@ -43,12 +43,13 @@ mod testing;
 use crate::workspace::focus::FocusManager;
 use crate::workspace::hooks;
 use crate::workspace::persistence::AppSettings;
-use crate::workspace::state::{LayoutNode, WindowId, Workspace};
+use crate::workspace::state::{LayoutNode, ProjectData, WindowId, Workspace};
 use okena_core::api::{ActionRequest, CommandResult};
 use okena_terminal::TerminalsRegistry;
 use okena_terminal::backend::{TerminalBackend, TerminalLaunchPlan};
 use okena_terminal::shell_config::ShellType;
 use okena_terminal::terminal::{Terminal, TerminalSize};
+use okena_workspace::actions::worktree::LinkedCheckout;
 use okena_workspace::context::WorkspaceCx;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -60,7 +61,8 @@ pub use library::{
     library_sources,
 };
 pub use project::{
-    MAX_FINISHED_HOOK_TERMINALS, evict_stale_hook_terminals, teardown_hook_terminal,
+    MAX_FINISHED_HOOK_TERMINALS, add_project_nesting_worktree, delete_project,
+    evict_stale_hook_terminals, teardown_hook_terminal,
 };
 pub use project_links::{MapSource, map_sources, read_project_links};
 pub use project_scan::read_project_map;
@@ -211,16 +213,38 @@ pub fn execute_action(
 ) -> ActionResult {
     match action {
         // ── Terminal ops ─────────────────────────────────────────────
-        ActionRequest::CreateTerminal { project_id } => terminal::create(
+        ActionRequest::LaunchStartPage {
+            project_id,
+            page_id,
+            shell,
+            command,
+        } => terminal::launch_start_page(
             ws,
             focus_manager,
             project_id,
+            page_id,
+            shell,
+            command,
+            backend,
+            terminals,
+            settings,
+            cx,
+        ),
+        ActionRequest::CreateTerminal {
+            start_page,
+            project_id,
+        } => terminal::create(
+            ws,
+            focus_manager,
+            project_id,
+            start_page,
             backend,
             terminals,
             settings,
             cx,
         ),
         ActionRequest::SplitTerminal {
+            start_page,
             project_id,
             path,
             direction,
@@ -231,6 +255,7 @@ pub fn execute_action(
             project_id,
             path,
             direction,
+            start_page,
             shell_type,
             backend,
             terminals,
@@ -311,18 +336,28 @@ pub fn execute_action(
             terminal_id,
             window: _,
         } => terminal::set_fullscreen(ws, focus_manager, project_id, terminal_id, cx),
+        // Desktop presentation only: the daemon's synthetic window renders
+        // nothing, so success just lets the server push it to desktops.
+        ActionRequest::SetProjectLayout { .. } | ActionRequest::SetOverviewStatusLanes { .. } => {
+            ActionResult::Ok(None)
+        }
         ActionRequest::RenameTerminal {
             project_id,
             terminal_id,
             name,
         } => terminal::rename(ws, project_id, terminal_id, name, cx),
-        ActionRequest::SetTerminalNameOverlay {
-            project_id,
-            terminal_id,
-            enabled,
-        } => {
-            ws.set_terminal_name_overlay(&project_id, &terminal_id, enabled, cx);
+        ActionRequest::SetProjectStatus { project_id, status } => {
+            ws.set_project_status(&project_id, status, cx);
             ActionResult::Ok(None)
+        }
+        // Desktop presentation only, like SetProjectLayout: the daemon checks
+        // the project exists and the server pushes the lanes to desktops.
+        ActionRequest::SetStatusLanes { project_id, .. } => {
+            if ws.project(&project_id).is_none() {
+                ActionResult::Err(format!("project not found: {project_id}"))
+            } else {
+                ActionResult::Ok(None)
+            }
         }
         ActionRequest::SwitchTerminalShell {
             project_id,
@@ -342,12 +377,14 @@ pub fn execute_action(
             parent_project_id,
             worktree_path,
             branch,
+            start_page,
         } => project::add_discovered_worktree(
             ws,
             window_id,
             parent_project_id,
             worktree_path,
             branch,
+            start_page,
             backend,
             terminals,
             settings,
@@ -361,15 +398,17 @@ pub fn execute_action(
             project_id,
             terminal_id,
         } => project::dismiss_hook(ws, project_id, terminal_id, backend, terminals, cx),
-        ActionRequest::ReadContent { terminal_id } => {
-            terminal::read_content(ws, terminal_id, backend, terminals, settings)
-        }
+        ActionRequest::ReadContent {
+            terminal_id,
+            scrollback,
+        } => terminal::read_content(ws, terminal_id, scrollback, backend, terminals, settings),
         ActionRequest::ExportBuffer { terminal_id } => {
-            terminal::export_buffer(terminal_id, backend)
+            terminal::export_buffer(terminal_id, backend, terminals)
         }
 
         // ── Tab / pane-move ops ──────────────────────────────────────
         ActionRequest::AddTab {
+            start_page,
             project_id,
             path,
             in_group,
@@ -380,7 +419,26 @@ pub fn execute_action(
             project_id,
             path,
             in_group,
+            start_page,
             shell_type,
+            backend,
+            terminals,
+            settings,
+            cx,
+        ),
+        ActionRequest::AddCommandTab {
+            project_id,
+            terminal_id,
+            shell,
+            command,
+        } => tab::add_command_tab(
+            ws,
+            window_id,
+            focus_manager,
+            &project_id,
+            &terminal_id,
+            shell,
+            &command,
             backend,
             terminals,
             settings,
@@ -438,6 +496,18 @@ pub fn execute_action(
             mode,
             ignore_whitespace,
         } => git::diff(ws, project_id, mode, ignore_whitespace),
+        ActionRequest::GitDiffFiles {
+            project_id,
+            mode,
+            ignore_whitespace,
+        } => git::diff_files(ws, project_id, mode, ignore_whitespace),
+        ActionRequest::GitFileDiff {
+            project_id,
+            mode,
+            ignore_whitespace,
+            old_path,
+            new_path,
+        } => git::file_diff(ws, project_id, mode, ignore_whitespace, old_path, new_path),
         ActionRequest::ReviewComposition {
             project_id,
             mode,
@@ -638,16 +708,35 @@ pub fn execute_action(
         } => files::create_directory(ws, project_id, relative_path),
 
         // ── Project / folder / worktree ops ──────────────────────────
-        ActionRequest::AddProject { name, path } => {
-            project::add_project(ws, window_id, name, path, backend, terminals, settings, cx)
-        }
+        ActionRequest::AddProject {
+            start_page,
+            name,
+            path,
+            nest_worktree: false,
+        } => project::add_project(
+            ws, window_id, name, path, start_page, backend, terminals, settings, cx,
+        ),
+        ActionRequest::AddProject {
+            start_page,
+            name,
+            path,
+            nest_worktree: true,
+        } => project::add_project_nesting_worktree(
+            ws, window_id, name, path, start_page, None, backend, terminals, settings, cx,
+        ),
+        ActionRequest::SetProjectParent {
+            project_id,
+            parent_project_id,
+        } => project::set_project_parent(ws, project_id, parent_project_id, cx),
         ActionRequest::CloneProject {
+            start_page,
             url,
             parent_dir,
             directory,
             name,
         } => project::clone_project(
-            ws, window_id, url, parent_dir, directory, name, backend, terminals, settings, cx,
+            ws, window_id, url, parent_dir, directory, name, start_page, backend, terminals,
+            settings, cx,
         ),
         ActionRequest::ReorderProjectInFolder {
             folder_id,
@@ -675,7 +764,9 @@ pub fn execute_action(
             new_path,
         } => project::change_project_path(ws, project_id, new_path, cx),
         ActionRequest::DeleteProject { project_id } => {
-            project::delete_project(ws, focus_manager, project_id, settings, cx)
+            // The daemon resolves this off the lock and calls `delete_project` itself.
+            let checkout = ws.project(&project_id).map(LinkedCheckout::resolve);
+            project::delete_project(ws, focus_manager, project_id, checkout, settings, cx)
         }
         ActionRequest::SetProjectShowInOverview {
             project_id,
@@ -739,16 +830,26 @@ pub fn execute_action(
         ActionRequest::SetWorktreeColorOverride { project_id, color } => {
             project::set_worktree_color_override(ws, project_id, color, cx)
         }
+        // `window` is desktop placement, applied by the desktop's push handler.
+        // This path creates synchronously. `wait` still requests a running terminal.
         ActionRequest::CreateWorktree {
             project_id,
             branch,
             create_branch,
+            window: _,
+            layout,
+            terminal_name,
+            wait,
+            start_page,
         } => project::create_worktree(
             ws,
             window_id,
             project_id,
             branch,
             create_branch,
+            layout,
+            terminal_name,
+            start_page && !wait,
             None,
             backend,
             terminals,
@@ -1209,7 +1310,8 @@ pub fn execute_action(
         | ActionRequest::SetSystemAppearance { .. }
         | ActionRequest::SaveCustomTheme { .. }
         | ActionRequest::ListActions
-        | ActionRequest::InvokeAction { .. } => {
+        | ActionRequest::InvokeAction { .. }
+        | ActionRequest::AiProxy { .. } => {
             ActionResult::Err("app-scoped action must be handled by the remote bridge".to_string())
         }
 
@@ -1274,35 +1376,41 @@ pub fn ensure_terminal(
         if let Some(layout) = &project.layout
             && let Some(path) = layout.find_terminal_path(terminal_id)
             && let Some(LayoutNode::Terminal {
-                shell_type, agent, ..
+                shell_type,
+                agent,
+                start_page: None,
+                ..
             }) = layout.get_at_path(&path)
         {
             let shell = shell_type
                 .clone()
                 .resolve_default(project.inherited_shell(*agent), &settings.default_shell);
-            reconnect = Some((project.path.clone(), TerminalLaunchPlan::for_shell(shell)));
+            let plan = TerminalLaunchPlan::for_shell(shell).for_project(project.root_project_id());
+            reconnect = Some((project.path.clone(), plan));
             break;
         }
     }
     let (cwd, plan) = reconnect?;
 
-    // Spawn PTY via backend
+    // Registered before the PTY starts: output read before a model exists is lost.
+    let terminal = Arc::new(Terminal::new(
+        terminal_id.to_string(),
+        TerminalSize::default(),
+        backend.transport(),
+        cwd.clone(),
+    ));
+    terminals
+        .lock()
+        .insert(terminal_id.to_string(), terminal.clone());
+
     match backend.reconnect_terminal_with_plan(terminal_id, &cwd, &plan) {
         Ok(_id) => {
-            let terminal = Arc::new(Terminal::new(
-                terminal_id.to_string(),
-                TerminalSize::default(),
-                backend.transport(),
-                cwd,
-            ));
-            terminals
-                .lock()
-                .insert(terminal_id.to_string(), terminal.clone());
             log::info!("Auto-spawned terminal {} for remote client", terminal_id);
             Some(terminal)
         }
         Err(e) => {
             log::error!("Failed to auto-spawn terminal {}: {}", terminal_id, e);
+            okena_terminal::release_terminal(terminals, terminal_id, &terminal);
             None
         }
     }
@@ -1314,7 +1422,7 @@ fn effective_terminal_launch(
     global_default_shell: &ShellType,
     shell_wrapper: Option<&str>,
     on_create: Option<&str>,
-    // Command to run after `on_create`, currently only an agent-session resume.
+    // Command to run after `on_create`: an agent-session resume or a Start Page button.
     // Composed into the same shell line so the pane still hands off to an
     // interactive shell once it exits.
     startup_command: Option<&str>,
@@ -1331,6 +1439,89 @@ fn effective_terminal_launch(
     hooks::terminal_launch_plan(shell, shell_wrapper, composed.as_deref(), env)
 }
 
+/// Project hook and shell inputs shared by new terminals and runtime recovery.
+struct ProjectTerminalLaunch {
+    project_default_shell: Option<ShellType>,
+    shell_wrapper: Option<String>,
+    on_create: Option<String>,
+    env: HashMap<String, String>,
+    root_project_id: String,
+}
+
+impl ProjectTerminalLaunch {
+    /// Launch inputs for an ordinary pane: an agent session's ordinary shell,
+    /// not its agent launch.
+    fn new(ws: &Workspace, project: &ProjectData, settings: &AppSettings) -> Self {
+        Self::for_pane(ws, project, settings, false)
+    }
+
+    /// Launch inputs for a pane, or with `agent` for an agent session's agent
+    /// pane, which alone resolves against the session's agent launch.
+    fn for_pane(ws: &Workspace, project: &ProjectData, settings: &AppSettings, agent: bool) -> Self {
+        let parent_hooks = project
+            .worktree_info
+            .as_ref()
+            .and_then(|worktree| ws.project(&worktree.parent_project_id))
+            .map(|parent| &parent.hooks);
+        let folder = ws.folder_for_project_or_parent(&project.id);
+        Self {
+            project_default_shell: project.inherited_shell(agent).cloned(),
+            shell_wrapper: hooks::resolve_shell_wrapper(
+                &project.hooks,
+                parent_hooks,
+                &settings.hooks,
+            ),
+            on_create: hooks::resolve_terminal_on_create_simple(
+                &project.hooks,
+                parent_hooks,
+                &settings.hooks,
+            ),
+            env: hooks::terminal_hook_env(
+                &project.id,
+                &project.name,
+                &project.path,
+                project.worktree_info.is_some(),
+                folder.map(|folder| folder.id.as_str()),
+                folder.map(|folder| folder.name.as_str()),
+            ),
+            root_project_id: project.root_project_id().to_owned(),
+        }
+    }
+
+    fn plan(
+        &self,
+        shell: ShellType,
+        global_default_shell: &ShellType,
+        startup_command: Option<&str>,
+    ) -> TerminalLaunchPlan {
+        effective_terminal_launch(
+            shell,
+            self.project_default_shell.as_ref(),
+            global_default_shell,
+            self.shell_wrapper.as_deref(),
+            self.on_create.as_deref(),
+            startup_command,
+            &self.env,
+        )
+        .for_project(&self.root_project_id)
+    }
+}
+
+fn register_spawned_terminal(
+    terminals: &TerminalsRegistry,
+    backend: &dyn TerminalBackend,
+    terminal_id: &str,
+    cwd: &str,
+) {
+    let terminal = Arc::new(Terminal::new(
+        terminal_id.to_owned(),
+        TerminalSize::default(),
+        backend.transport(),
+        cwd.to_owned(),
+    ));
+    terminals.lock().insert(terminal_id.to_owned(), terminal);
+}
+
 /// Reserve IDs and launch plans for runtime-recovery slots without touching the backend.
 pub fn reserve_uninitialized_terminal_launches(
     ws: &mut Workspace,
@@ -1344,54 +1535,22 @@ pub fn reserve_uninitialized_terminal_launches(
             .project(project_id)
             .ok_or_else(|| format!("project not found: {project_id}"))?;
         let project_path = project.path.clone();
-        let project_name = project.name.clone();
-        let project_hooks = project.hooks.clone();
-        let is_worktree = project.worktree_info.is_some();
-        let parent_hooks = project
-            .worktree_info
-            .as_ref()
-            .and_then(|worktree| ws.project(&worktree.parent_project_id))
-            .map(|parent| parent.hooks.clone());
         // Pending panes are never the agent's, so they take the session's
         // ordinary shell rather than its agent launch.
-        let project_default_shell = project.inherited_shell(false).cloned();
+        let launch = ProjectTerminalLaunch::new(ws, project, settings);
         let mut uninitialized = Vec::new();
         if let Some(layout) = &project.layout {
             collect_uninitialized_terminals_with_shell(layout, Vec::new(), &mut uninitialized);
         }
-        let shell_wrapper =
-            hooks::resolve_shell_wrapper(&project_hooks, parent_hooks.as_ref(), &settings.hooks);
-        let on_create = hooks::resolve_terminal_on_create_simple(
-            &project_hooks,
-            parent_hooks.as_ref(),
-            &settings.hooks,
-        );
-        let folder = ws.folder_for_project_or_parent(project_id);
-        let env = hooks::terminal_hook_env(
-            project_id,
-            &project_name,
-            &project_path,
-            is_worktree,
-            folder.map(|folder| folder.id.as_str()),
-            folder.map(|folder| folder.name.as_str()),
-        );
         for (path, shell_type) in uninitialized {
             launches.push(PreparedTerminalLaunch::new(
                 project_id.clone(),
                 path,
                 uuid::Uuid::new_v4().to_string(),
                 project_path.clone(),
-                effective_terminal_launch(
-                    shell_type,
-                    project_default_shell.as_ref(),
-                    &settings.default_shell,
-                    shell_wrapper.as_deref(),
-                    on_create.as_deref(),
-                    // Recovery re-launches panes that already hold live ids, so
-                    // no restore-time resume is queued for them.
-                    None,
-                    &env,
-                ),
+                // Recovery re-launches panes that already hold live ids, so
+                // no restore-time resume is queued for them.
+                launch.plan(shell_type, &settings.default_shell, None),
             ));
         }
     }
@@ -1457,10 +1616,14 @@ pub(super) fn inherited_cwd(
     let layout = ws.project(project_id)?.layout.as_ref()?;
     let node = layout.get_at_path(path)?;
     let rel = node.find_visible_terminal_path();
+    let visible = node.get_at_path(&rel)?;
+    if let Some(page) = visible.start_page() {
+        return Some(page.cwd.clone());
+    }
     let LayoutNode::Terminal {
         terminal_id: Some(terminal_id),
         ..
-    } = node.get_at_path(&rel)?
+    } = visible
     else {
         return None;
     };
@@ -1526,13 +1689,14 @@ pub fn spawn_uninitialized_terminals(
     inherit_cwd: Option<String>,
     cx: &mut impl WorkspaceCx,
 ) -> ActionResult {
-    spawn_pending_terminals(
+    spawn_terminals(
         ws,
         project_id,
         backend,
         terminals,
         settings,
         inherit_cwd,
+        None,
         false,
         cx,
     )
@@ -1583,18 +1747,29 @@ pub fn spawn_agent_terminal(
     settings: &AppSettings,
     cx: &mut impl WorkspaceCx,
 ) -> ActionResult {
-    spawn_pending_terminals(ws, project_id, backend, terminals, settings, None, true, cx)
+    spawn_terminals(ws, project_id, backend, terminals, settings, None, None, true, cx)
 }
 
-/// Spawn a project's pending panes, or with `agent` only its stopped agent pane.
+struct StartPageSelection {
+    path: Vec<usize>,
+    shell: ShellType,
+    command: Option<String>,
+}
+
+/// Spawn a project's pending panes, the one pane a Start Page `selection`
+/// names, or with `agent` only its stopped agent pane.
 #[allow(clippy::too_many_arguments)]
-fn spawn_pending_terminals(
+fn spawn_terminals(
     ws: &mut Workspace,
     project_id: &str,
     backend: &dyn TerminalBackend,
     terminals: &TerminalsRegistry,
     settings: &AppSettings,
+    // When a new terminal is created next to an existing one (split / add-tab),
+    // the caller passes the source terminal's live cwd so the new one opens
+    // "here". `None` → the project path (fresh projects, worktrees, sessions).
     inherit_cwd: Option<String>,
+    selection: Option<StartPageSelection>,
     agent: bool,
     cx: &mut impl WorkspaceCx,
 ) -> ActionResult {
@@ -1608,21 +1783,14 @@ fn spawn_pending_terminals(
         None => return ActionResult::Err(format!("project not found: {}", project_id)),
     };
 
-    let project_path = project.path.clone();
     // The directory new PTYs actually spawn in: the inherited (source-terminal)
     // cwd when provided, else the project path.
-    let spawn_cwd = inherit_cwd.unwrap_or_else(|| project_path.clone());
-    let project_name = project.name.clone();
-    let project_hooks = project.hooks.clone();
-    let is_worktree = project.worktree_info.is_some();
-    let parent_hooks = project
-        .worktree_info
-        .as_ref()
-        .and_then(|wt| ws.project(&wt.parent_project_id))
-        .map(|p| p.hooks.clone());
-    let project_default_shell = project.inherited_shell(agent).cloned();
+    let spawn_cwd = inherit_cwd.unwrap_or_else(|| project.path.clone());
+    let launch = ProjectTerminalLaunch::for_pane(ws, project, settings, agent);
     let mut uninitialized = Vec::new();
-    if let Some(layout) = &project.layout {
+    if let Some(choice) = &selection {
+        uninitialized.push((choice.path.clone(), choice.shell.clone()));
+    } else if let Some(layout) = &project.layout {
         if agent {
             if let Some(path) = layout.agent_terminal_path()
                 && let Some(LayoutNode::Terminal {
@@ -1643,29 +1811,7 @@ fn spawn_pending_terminals(
         uninitialized.len()
     );
 
-    let global_default = settings.default_shell.clone();
-    let global_hooks = settings.hooks.clone();
     let auto_resume = settings.auto_resume_agent_sessions;
-
-    // Resolve shell_wrapper and on_create once for all terminals in this project
-    let shell_wrapper =
-        hooks::resolve_shell_wrapper(&project_hooks, parent_hooks.as_ref(), &global_hooks);
-    let on_create_cmd = hooks::resolve_terminal_on_create_simple(
-        &project_hooks,
-        parent_hooks.as_ref(),
-        &global_hooks,
-    );
-    let folder = ws.folder_for_project_or_parent(project_id);
-    let folder_id = folder.map(|f| f.id.as_str());
-    let folder_name = folder.map(|f| f.name.as_str());
-    let env = hooks::terminal_hook_env(
-        project_id,
-        &project_name,
-        &project_path,
-        is_worktree,
-        folder_id,
-        folder_name,
-    );
 
     let mut spawned_ids = Vec::new();
     for (path, shell_type) in uninitialized {
@@ -1678,7 +1824,7 @@ fn spawn_pending_terminals(
             .cloned();
         let resume_command = pending_session
             .as_ref()
-            .filter(|_| auto_resume)
+            .filter(|_| auto_resume && !matches!(shell_type, ShellType::Program { .. }))
             .and_then(|session| {
                 okena_core::agent_harness::resume_command_line(
                     session,
@@ -1688,31 +1834,30 @@ fn spawn_pending_terminals(
         if let Some(ref command) = resume_command {
             log::info!("agent-resume: project={project_id} path={path:?} command={command}");
         }
-        let plan = effective_terminal_launch(
-            shell_type,
-            project_default_shell.as_ref(),
-            &global_default,
-            shell_wrapper.as_deref(),
-            on_create_cmd.as_deref(),
-            resume_command.as_deref(),
-            &env,
-        );
+        let startup_command = selection
+            .as_ref()
+            .and_then(|choice| choice.command.as_deref())
+            .or(resume_command.as_deref());
+        let plan = launch.plan(shell_type, &settings.default_shell, startup_command);
 
         match backend.create_terminal_with_plan(&spawn_cwd, &plan) {
             Ok(terminal_id) => {
+                if let Some(choice) = &selection {
+                    ws.finish_start_page(
+                        project_id,
+                        &path,
+                        choice.shell.clone(),
+                        terminal_id.clone(),
+                        cx,
+                    );
+                } else {
+                    ws.set_terminal_id(project_id, &path, terminal_id.clone(), cx);
+                }
                 ws.take_pending_agent_resume(project_id, &path);
-                ws.set_terminal_id(project_id, &path, terminal_id.clone(), cx);
                 if let Some(session) = pending_session {
                     ws.set_agent_session(project_id, &terminal_id, session, cx);
                 }
-                let terminal = Arc::new(Terminal::new(
-                    terminal_id.clone(),
-                    TerminalSize::default(),
-                    backend.transport(),
-                    spawn_cwd.clone(),
-                ));
-
-                terminals.lock().insert(terminal_id.clone(), terminal);
+                register_spawned_terminal(terminals, backend, &terminal_id, &spawn_cwd);
                 spawned_ids.push(terminal_id);
             }
             Err(e) => {
@@ -1819,6 +1964,7 @@ fn collect_uninitialized_terminals_with_shell(
         // Start, Resume and Restart bring it back (`spawn_agent_terminal`).
         LayoutNode::Terminal {
             terminal_id: None,
+            start_page: None,
             shell_type,
             agent: false,
             ..
@@ -1928,10 +2074,18 @@ mod reconnect_shell_tests {
     use std::collections::HashMap;
     use std::sync::{Arc, Mutex};
 
-    struct StubTransport;
+    #[derive(Default)]
+    struct StubTransport {
+        input: Mutex<Vec<(String, Vec<u8>)>>,
+    }
 
     impl TerminalTransport for StubTransport {
-        fn send_input(&self, _terminal_id: &str, _data: &[u8]) {}
+        fn send_input(&self, terminal_id: &str, data: &[u8]) {
+            self.input
+                .lock()
+                .unwrap()
+                .push((terminal_id.to_owned(), data.to_vec()));
+        }
         fn resize(&self, _terminal_id: &str, _cols: u16, _rows: u16) {}
         fn uses_mouse_backend(&self) -> bool {
             false
@@ -1940,16 +2094,22 @@ mod reconnect_shell_tests {
 
     #[derive(Default)]
     pub(super) struct RecordingBackend {
+        input_transport: Arc<StubTransport>,
+        spawn_cwds: Mutex<Vec<String>>,
         pub(super) created_shells: Mutex<Vec<Option<ShellType>>>,
         reconnected_shells: Mutex<Vec<Option<ShellType>>>,
         pub(super) plans: Mutex<Vec<TerminalLaunchPlan>>,
         pub(super) killed: Mutex<Vec<String>>,
         pub(super) fail_next_spawn: std::sync::atomic::AtomicBool,
+        observed_registry: Option<TerminalsRegistry>,
+        registered_at_reconnect: Mutex<Vec<bool>>,
+        fail_next_reconnect: std::sync::atomic::AtomicBool,
+        live_source: std::sync::atomic::AtomicBool,
     }
 
     impl TerminalBackend for RecordingBackend {
         fn transport(&self) -> Arc<dyn TerminalTransport> {
-            Arc::new(StubTransport)
+            self.input_transport.clone()
         }
 
         fn create_terminal(&self, _cwd: &str, shell: Option<&ShellType>) -> anyhow::Result<String> {
@@ -1962,9 +2122,10 @@ mod reconnect_shell_tests {
 
         fn create_terminal_with_plan(
             &self,
-            _cwd: &str,
+            cwd: &str,
             plan: &TerminalLaunchPlan,
         ) -> anyhow::Result<String> {
+            self.spawn_cwds.lock().unwrap().push(cwd.to_owned());
             self.plans.lock().expect("plan lock").push(plan.clone());
             if self
                 .fail_next_spawn
@@ -2019,6 +2180,18 @@ mod reconnect_shell_tests {
                 .lock()
                 .expect("reconnected shell lock")
                 .push(Some(plan.route.clone()));
+            if let Some(registry) = &self.observed_registry {
+                self.registered_at_reconnect
+                    .lock()
+                    .expect("registered lock")
+                    .push(registry.lock().contains_key(terminal_id));
+            }
+            if self
+                .fail_next_reconnect
+                .swap(false, std::sync::atomic::Ordering::Relaxed)
+            {
+                anyhow::bail!("test reconnect failure");
+            }
             Ok(terminal_id.to_string())
         }
 
@@ -2040,6 +2213,9 @@ mod reconnect_shell_tests {
         fn get_shell_pid(&self, _terminal_id: &str) -> Option<u32> {
             None
         }
+        fn has_live_terminal(&self, terminal_id: &str) -> bool {
+            terminal_id == "source" && self.live_source.load(std::sync::atomic::Ordering::Relaxed)
+        }
         fn get_service_pids(&self, _terminal_id: &str) -> Vec<u32> {
             Vec::new()
         }
@@ -2058,6 +2234,405 @@ mod reconnect_shell_tests {
         }
     }
 
+    #[test]
+    fn command_tab_preserves_source_and_reveals_only_a_successful_launch() {
+        use super::{ActionRequest, ActionResult, WindowId, execute_action};
+        use crate::workspace::focus::FocusManager;
+        use std::sync::atomic::Ordering;
+
+        let mut ws = workspace_with_terminal(ShellType::Default, None, Some("source"), None);
+        let terminals: TerminalsRegistry = Arc::new(Default::default());
+        let backend = RecordingBackend::default();
+        terminals.lock().insert(
+            "source".into(),
+            Arc::new(okena_terminal::terminal::Terminal::new(
+                "source".into(),
+                Default::default(),
+                backend.transport(),
+                "/project/source-cwd".into(),
+            )),
+        );
+        let mut focus = FocusManager::default();
+        focus.enter_fullscreen("project".into(), vec![], "source".into());
+        let mut settings = AppSettings::default();
+        settings.hooks.terminal.on_create = Some("echo hook".into());
+        #[cfg(windows)]
+        let shell = ShellType::Cmd;
+        #[cfg(not(windows))]
+        let shell = ShellType::Custom {
+            path: "/bin/sh".into(),
+            args: vec![],
+        };
+        let command_tab = |project_id: &str, source_id: &str| ActionRequest::AddCommandTab {
+            project_id: project_id.into(),
+            terminal_id: source_id.into(),
+            shell: shell.clone(),
+            command: "my-alias --check".into(),
+        };
+        let run = |request, ws: &mut Workspace, focus: &mut FocusManager| {
+            execute_action(
+                request,
+                ws,
+                WindowId::Main,
+                focus,
+                &backend,
+                &terminals,
+                &settings,
+                &mut TestCx,
+            )
+        };
+        let original = ws.project("project").unwrap().layout.clone();
+        // A layout entry with a registry model but no live PTY is stale too.
+        assert!(matches!(
+            run(command_tab("project", "source"), &mut ws, &mut focus),
+            ActionResult::Err(_)
+        ));
+        backend.live_source.store(true, Ordering::Relaxed);
+        for action in [
+            command_tab("project", "closed"),
+            command_tab("other", "source"),
+        ] {
+            assert!(matches!(
+                run(action, &mut ws, &mut focus),
+                ActionResult::Err(_)
+            ));
+        }
+        assert!(backend.plans.lock().unwrap().is_empty());
+
+        backend.fail_next_spawn.store(true, Ordering::Relaxed);
+        assert!(matches!(
+            run(command_tab("project", "source"), &mut ws, &mut focus),
+            ActionResult::Err(_)
+        ));
+        assert_eq!(ws.project("project").unwrap().layout, original);
+        assert_eq!(focus.fullscreen_state(), Some(("project", "source")));
+        assert_eq!(terminals.lock().len(), 1);
+        assert_eq!(backend.plans.lock().unwrap().len(), 1);
+        assert!(backend.created_shells.lock().unwrap().is_empty());
+
+        let launch = |ws: &mut Workspace, focus: &mut FocusManager| {
+            let ActionResult::Ok(Some(result)) = run(command_tab("project", "source"), ws, focus)
+            else {
+                panic!("command tab did not launch");
+            };
+            result["terminal_ids"][0].as_str().unwrap().to_owned()
+        };
+        let first = launch(&mut ws, &mut focus);
+        let second = launch(&mut ws, &mut focus);
+        let layout = ws.project("project").unwrap().layout.as_ref().unwrap();
+        assert_eq!(layout.find_terminal_path("source"), Some(vec![0]));
+        assert_eq!(layout.find_terminal_path(&first), Some(vec![1]));
+        assert_eq!(layout.find_terminal_path(&second), Some(vec![2]));
+        assert_eq!(layout.find_visible_terminal_path(), vec![2]);
+        assert_eq!(focus.fullscreen_state(), Some(("project", second.as_str())));
+        assert!(terminals.lock().contains_key(&second));
+        assert_eq!(
+            backend.spawn_cwds.lock().unwrap().last().unwrap(),
+            "/project/source-cwd"
+        );
+        let plan = backend.plans.lock().unwrap().last().unwrap().clone();
+        assert_eq!(plan.route, shell);
+        let body = plan.initial_command.unwrap().args.join(" ");
+        assert!(body.find("echo hook").unwrap() < body.find("my-alias --check").unwrap());
+        assert!(backend.input_transport.input.lock().unwrap().is_empty());
+
+        let program = ShellType::Program {
+            path: "codex".into(),
+            args: vec!["--no-daemon".into()],
+        };
+        let direct_tab = ActionRequest::AddCommandTab {
+            project_id: "project".into(),
+            terminal_id: "source".into(),
+            shell: program.clone(),
+            command: String::new(),
+        };
+        assert!(matches!(
+            run(direct_tab, &mut ws, &mut focus),
+            ActionResult::Ok(Some(_))
+        ));
+        let direct_plan = backend.plans.lock().unwrap().last().unwrap().clone();
+        assert_eq!(direct_plan.route, program);
+        assert!(direct_plan.initial_command.is_none());
+        let layout = ws.project("project").unwrap().layout.as_ref().unwrap();
+        assert_eq!(layout.find_terminal_path("source"), Some(vec![0]));
+        assert_eq!(ws.get_terminal_shell("project", &[3]), Some(program));
+    }
+
+    #[test]
+    fn start_page_split_targets_one_pane_in_the_inherited_directory() {
+        use super::{ActionRequest, ActionResult, WindowId, execute_action};
+        let mut ws = workspace_with_terminal(ShellType::Default, None, Some("source"), None);
+        let backend = RecordingBackend::default();
+        let terminals: TerminalsRegistry = Arc::new(Default::default());
+        terminals.lock().insert(
+            "source".into(),
+            Arc::new(okena_terminal::terminal::Terminal::new(
+                "source".into(),
+                Default::default(),
+                backend.transport(),
+                "/project/nested".into(),
+            )),
+        );
+        let mut focus = crate::workspace::focus::FocusManager::default();
+        let mut settings = super::AppSettings::default();
+        settings.hooks.terminal.on_create = Some("echo hook".into());
+        let mut run = |request, ws: &mut Workspace| {
+            execute_action(
+                request,
+                ws,
+                WindowId::Main,
+                &mut focus,
+                &backend,
+                &terminals,
+                &settings,
+                &mut TestCx,
+            )
+        };
+        run(
+            ActionRequest::SplitTerminal {
+                shell_type: None,
+                start_page: true,
+                project_id: "project".into(),
+                path: vec![],
+                direction: okena_core::types::SplitDirection::Horizontal,
+            },
+            &mut ws,
+        );
+        let page = ws
+            .project("project")
+            .unwrap()
+            .layout
+            .as_ref()
+            .unwrap()
+            .get_at_path(&[1])
+            .unwrap()
+            .start_page()
+            .unwrap()
+            .clone();
+        assert_eq!(page.cwd, "/project/nested");
+        assert!(backend.plans.lock().unwrap().is_empty());
+        assert!(backend.input_transport.input.lock().unwrap().is_empty());
+
+        let shell_path = if cfg!(windows) { "cmd.exe" } else { "/bin/sh" }.to_owned();
+        let selected = ShellType::Custom {
+            path: shell_path,
+            args: vec![],
+        };
+        let choose = ActionRequest::LaunchStartPage {
+            project_id: "project".into(),
+            page_id: Some(page.id.clone()),
+            shell: selected.clone(),
+            command: Some("my-alias --check".into()),
+        };
+        backend
+            .fail_next_spawn
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        assert!(matches!(run(choose.clone(), &mut ws), ActionResult::Err(_)));
+        assert!(
+            ws.project("project")
+                .unwrap()
+                .layout
+                .as_ref()
+                .unwrap()
+                .find_terminal_path(&page.id)
+                .is_some()
+        );
+        assert_eq!(terminals.lock().len(), 1);
+        assert!(backend.input_transport.input.lock().unwrap().is_empty());
+
+        assert!(matches!(run(choose.clone(), &mut ws), ActionResult::Ok(_)));
+        assert!(matches!(run(choose, &mut ws), ActionResult::Ok(_)));
+        let layout = ws.project("project").unwrap().layout.as_ref().unwrap();
+        assert_eq!(layout.find_terminal_path("terminal"), Some(vec![1]));
+        assert_eq!(layout.find_terminal_path("source"), Some(vec![0]));
+        assert_eq!(backend.created_shells.lock().unwrap().len(), 1);
+        assert_eq!(
+            backend.spawn_cwds.lock().unwrap().last().unwrap(),
+            "/project/nested"
+        );
+        let plan = backend.plans.lock().unwrap().last().unwrap().clone();
+        assert_eq!(plan.route, selected);
+        let body = plan.initial_command.unwrap().args.join(" ");
+        assert!(body.find("echo hook").unwrap() < body.find("my-alias --check").unwrap());
+        assert!(backend.input_transport.input.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn start_page_direct_program_is_persisted_for_reconnect() {
+        use super::{ActionRequest, ActionResult, WindowId, execute_action};
+
+        let mut ws = workspace_with_terminal(ShellType::Default, None, None, None);
+        ws.with_project("project", &mut TestCx, |p| {
+            p.layout = None;
+            true
+        });
+        let backend = RecordingBackend::default();
+        let terminals: TerminalsRegistry = Arc::new(Default::default());
+        let mut focus = crate::workspace::focus::FocusManager::default();
+        let mut settings = super::AppSettings::default();
+        settings.hooks.terminal.on_create = Some("echo hook".into());
+        settings.hooks.terminal.shell_wrapper = Some("wrap {shell}".into());
+        let program = serde_json::json!({
+            "type": "Program",
+            "path": "codex.exe",
+            "args": ["--no-daemon", "two words", ""]
+        });
+        let request: ActionRequest = serde_json::from_value(serde_json::json!({
+            "action": "launch_start_page",
+            "project_id": "project",
+            "shell": program
+        }))
+        .expect("Start Page accepts a direct program");
+        assert!(matches!(
+            execute_action(
+                request,
+                &mut ws,
+                WindowId::Main,
+                &mut focus,
+                &backend,
+                &terminals,
+                &settings,
+                &mut TestCx,
+            ),
+            ActionResult::Ok(Some(_))
+        ));
+        let plan = backend.plans.lock().unwrap()[0].clone();
+        assert_eq!(serde_json::to_value(&plan.route).unwrap(), program);
+        assert_eq!(plan.initial_command, None);
+
+        let layout = ws.project("project").unwrap().layout.as_ref().unwrap();
+        let snapshot = serde_json::to_value(layout.to_api()).unwrap();
+        let mut display_shell = program;
+        display_shell["type"] = "Custom".into();
+        assert_eq!(snapshot["shell_type"], display_shell);
+        assert!(matches!(
+            layout.clone_structure(),
+            LayoutNode::Terminal {
+                shell_type: ShellType::Default,
+                ..
+            }
+        ));
+        let restored = serde_json::from_value(serde_json::to_value(layout).unwrap()).unwrap();
+        ws.with_project("project", &mut TestCx, |p| {
+            p.layout = Some(restored);
+            true
+        });
+        let restored_terminals: TerminalsRegistry = Arc::new(Default::default());
+        assert!(
+            super::ensure_terminal("terminal", &restored_terminals, &backend, &ws, &settings)
+                .is_some()
+        );
+        assert_eq!(backend.plans.lock().unwrap()[1], plan);
+    }
+
+    #[test]
+    fn start_page_empty_project_clicks_are_idempotent() {
+        use super::{ActionRequest, ActionResult, WindowId, execute_action};
+        let mut ws = workspace_with_terminal(ShellType::Default, None, None, None);
+        ws.with_project("project", &mut TestCx, |p| {
+            p.layout = None;
+            true
+        });
+        let backend = RecordingBackend::default();
+        let terminals: TerminalsRegistry = Arc::new(Default::default());
+        let mut focus = crate::workspace::focus::FocusManager::default();
+        let settings = super::AppSettings::default();
+        let action = ActionRequest::LaunchStartPage {
+            project_id: "project".into(),
+            page_id: None,
+            shell: Default::default(),
+            command: None,
+        };
+        for _ in 0..2 {
+            let result = execute_action(
+                action.clone(),
+                &mut ws,
+                WindowId::Main,
+                &mut focus,
+                &backend,
+                &terminals,
+                &settings,
+                &mut TestCx,
+            );
+            assert!(matches!(result, ActionResult::Ok(_)));
+        }
+        assert_eq!(backend.created_shells.lock().unwrap().len(), 1);
+        assert_eq!(
+            ws.project("project")
+                .unwrap()
+                .layout
+                .as_ref()
+                .unwrap()
+                .find_terminal_path("terminal"),
+            Some(vec![])
+        );
+    }
+
+    #[test]
+    fn start_page_close_before_selection_and_ordinary_tab_creation() {
+        use super::{ActionRequest, ActionResult, WindowId, execute_action};
+        let mut ws = workspace_with_terminal(ShellType::Default, None, Some("source"), None);
+        let backend = RecordingBackend::default();
+        let terminals: TerminalsRegistry = Arc::new(Default::default());
+        let mut focus = crate::workspace::focus::FocusManager::default();
+        let settings = super::AppSettings::default();
+        let mut run = |request, ws: &mut Workspace| {
+            execute_action(
+                request,
+                ws,
+                WindowId::Main,
+                &mut focus,
+                &backend,
+                &terminals,
+                &settings,
+                &mut TestCx,
+            )
+        };
+        let tab = |start_page| ActionRequest::AddTab {
+            shell_type: None,
+            start_page,
+            project_id: "project".into(),
+            path: vec![],
+            in_group: false,
+        };
+        run(tab(true), &mut ws);
+        let id = ws
+            .project("project")
+            .unwrap()
+            .layout
+            .as_ref()
+            .unwrap()
+            .get_at_path(&[1])
+            .unwrap()
+            .start_page()
+            .unwrap()
+            .id
+            .clone();
+        run(
+            ActionRequest::CloseTerminal {
+                project_id: "project".into(),
+                terminal_id: id.clone(),
+            },
+            &mut ws,
+        );
+        assert!(matches!(
+            run(
+                ActionRequest::LaunchStartPage {
+                    project_id: "project".into(),
+                    page_id: Some(id),
+                    shell: Default::default(),
+                    command: None
+                },
+                &mut ws
+            ),
+            ActionResult::Ok(_)
+        ));
+        assert!(backend.plans.lock().unwrap().is_empty());
+        run(tab(false), &mut ws);
+        assert_eq!(backend.created_shells.lock().unwrap().len(), 1);
+        assert_eq!(terminals.lock().len(), 1);
+    }
+
     pub(super) fn workspace_with_terminal(
         shell_type: ShellType,
         default_shell: Option<ShellType>,
@@ -2071,15 +2646,16 @@ mod reconnect_shell_tests {
             path: "/project".into(),
             layout: Some(LayoutNode::Terminal {
                 terminal_id: terminal_id.map(str::to_string),
+                start_page: None,
                 pending_agent_resume,
                 shell_type,
                 minimized: false,
                 detached: false,
                 zoom_level: 1.0,
                 agent: false,
-                show_name_when_inactive: false,
             }),
             terminal_names: HashMap::new(),
+            status: None,
             hidden_terminals: HashMap::new(),
             worktree_info: None,
             worktree_ids: Vec::new(),
@@ -2114,6 +2690,7 @@ mod reconnect_shell_tests {
         Workspace::new(WorkspaceData {
             version: 1,
             agent_session_history: Default::default(),
+            dismissed_worktree_paths: Vec::new(),
             projects: vec![project],
             project_order: vec!["project".into()],
             folders: Vec::new(),
@@ -2126,6 +2703,42 @@ mod reconnect_shell_tests {
 
     fn workspace(shell_type: ShellType, default_shell: Option<ShellType>) -> Workspace {
         workspace_with_terminal(shell_type, default_shell, Some("terminal"), None)
+    }
+
+    #[test]
+    fn reconnect_registers_the_model_before_the_pty_starts() {
+        let ws = workspace(ShellType::Default, None);
+        let terminals: TerminalsRegistry = Arc::new(Default::default());
+        let backend = RecordingBackend {
+            observed_registry: Some(terminals.clone()),
+            ..RecordingBackend::default()
+        };
+        let settings = AppSettings::default();
+
+        assert!(ensure_terminal("terminal", &terminals, &backend, &ws, &settings).is_some());
+        assert_eq!(
+            backend
+                .registered_at_reconnect
+                .lock()
+                .expect("registered lock")
+                .as_slice(),
+            &[true],
+            "output read right after the PTY starts needs a model to land in"
+        );
+    }
+
+    #[test]
+    fn failed_reconnect_leaves_no_model_behind() {
+        let ws = workspace(ShellType::Default, None);
+        let terminals: TerminalsRegistry = Arc::new(Default::default());
+        let backend = RecordingBackend {
+            fail_next_reconnect: std::sync::atomic::AtomicBool::new(true),
+            ..RecordingBackend::default()
+        };
+        let settings = AppSettings::default();
+
+        assert!(ensure_terminal("terminal", &terminals, &backend, &ws, &settings).is_none());
+        assert!(!terminals.lock().contains_key("terminal"));
     }
 
     #[test]
@@ -2608,8 +3221,9 @@ mod agent_resume_tests {
             "resume command missing from {args:?}"
         );
         // The pane keeps a shell after the agent exits.
+        let handoff = if cfg!(windows) { "cmd.exe /K" } else { "exec " };
         assert!(
-            args.iter().any(|a| a.contains("exec")),
+            args.iter().any(|a| a.contains(handoff)),
             "startup command must hand off to a shell: {args:?}"
         );
     }
@@ -2749,12 +3363,12 @@ mod agent_resume_tests {
         let pending_leaf = data.projects[0].layout.take().unwrap();
         let live_leaf = LayoutNode::Terminal {
             terminal_id: Some("survivor".into()),
+            start_page: None,
             pending_agent_resume: None,
             minimized: false,
             detached: false,
             shell_type: ShellType::Default,
             zoom_level: 1.0,
-            show_name_when_inactive: false,
             agent: false,
         };
         data.projects[0].layout = Some(LayoutNode::Split {

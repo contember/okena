@@ -2,7 +2,9 @@ use crate::settings::settings_entity;
 use crate::theme::theme;
 use crate::ui::tokens::{ui_text_md, ui_text_sm};
 use crate::views::components::simple_input::SimpleInput;
-use crate::workspace::settings::{HeaderDensity, StatusBarStyle};
+use crate::workspace::settings::{
+    HeaderDensity, HostStatsStyle, RemoteSidebarLayout, StatusBarStyle, WorktreeMarker,
+};
 use gpui::prelude::*;
 use gpui::*;
 use okena_transport::client::tls::format_fingerprint;
@@ -27,12 +29,53 @@ impl SettingsPanel {
             .child(self.render_header_density_row(s.header_density, cx))
             .child(self.render_status_bar_style_row(s.status_bar.style, cx))
             .child(self.render_toggle(
-                "status-bar-graphs", "Status Bar CPU/Memory Graph", s.status_bar.metrics_graph, true,
+                "status-bar-metrics", "Status Bar CPU/Memory", s.status_bar.show_metrics, true,
+                |state, val, cx| state.set_status_bar_show_metrics(val, cx), cx,
+            ))
+            .child(self.render_toggle(
+                "status-bar-graphs", "Status Bar CPU/Memory Graph", s.status_bar.metrics_graph, s.status_bar.show_metrics,
                 |state, val, cx| state.set_status_bar_metrics_graph(val, cx), cx,
             ))
             .child(self.render_toggle(
                 "detached-by-default", "Detached Overlays by Default", s.detached_overlays_by_default, true,
                 |state, val, cx| state.set_detached_overlays_by_default(val, cx), cx,
+            ))
+            .child(self.render_toggle(
+                "cap-unfocused-fps", "Limit Unfocused Windows to 10 FPS", s.cap_unfocused_window_fps, true,
+                |state, val, cx| state.set_cap_unfocused_window_fps(val, cx), cx,
+            ))
+            .child(self.render_toggle(
+                "whats-new-after-update", "Show What's New After an Update", s.show_whats_new_after_update, true,
+                |state, val, cx| state.set_show_whats_new_after_update(val, cx), cx,
+            ))
+            .child(self.render_remote_sidebar_layout_row(s.sidebar.remote_layout, cx))
+            .child(self.render_host_stats_row(s.sidebar.host_stats, cx))
+            .child(self.render_toggle(
+                "sidebar-show-agents", "Show Agents in Sidebar", s.sidebar.show_agents, true,
+                |state, val, cx| state.set_sidebar_show_agents(val, cx), cx,
+            ))
+            .child(Self::render_toggle_with_desc(
+                "hide-projects-without-terminals", "Hide Projects Without Terminals",
+                "Unpinned projects leave the overview when their last terminal closes. The sidebar still lists them.",
+                s.hide_projects_without_terminals, true,
+                |state, val, cx| state.set_hide_projects_without_terminals(val, cx), cx,
+            ))
+            .child(self.render_toggle(
+                "status-board", "Status Board", s.status_board.enabled, true,
+                |state, val, cx| state.set_status_board_enabled(val, cx), cx,
+            ))
+            .when(s.status_board.enabled, |d| {
+                d.child(self.render_worktree_marker_row(s.sidebar.worktree_marker, cx))
+                    .child(self.render_board_columns(cx))
+            })
+            .child(self.render_toggle(
+                "sidebar-worktree-guide", "Sidebar Family Guide", s.sidebar.worktree_guide, true,
+                |state, val, cx| state.set_sidebar_worktree_guide(val, cx), cx,
+            ))
+            .child(self.render_toggle(
+                "sidebar-worktree-attention", "Bell on Worktrees Needing Attention",
+                s.sidebar.worktree_attention, true,
+                |state, val, cx| state.set_sidebar_worktree_attention(val, cx), cx,
             ))
             .child(self.render_toggle(
                 "remote-server", "Remote Server", s.remote_server_enabled, true,
@@ -89,6 +132,16 @@ impl SettingsPanel {
                 "min-col-width", "Min Column Width", s.min_column_width,
                 "{}px", 50.0, 60.0, false,
                 |state, val, cx| state.set_min_column_width(val, cx), cx,
+            ))
+            .child(self.render_number_stepper(
+                "min-tile-width", "Min Grid Tile Width", s.min_tile_width,
+                "{}px", 50.0, 60.0, false,
+                |state, val, cx| state.set_min_tile_width(val, cx), cx,
+            ))
+            .child(self.render_number_stepper(
+                "min-tile-height", "Min Grid Tile Height", s.min_tile_height,
+                "{}px", 50.0, 60.0, false,
+                |state, val, cx| state.set_min_tile_height(val, cx), cx,
             ));
 
         div()
@@ -96,21 +149,32 @@ impl SettingsPanel {
             .child(section)
             .child(section_header("File Opener", &t, cx))
             .child(
-                section_container(&t).child(
-                    settings_input_row(
-                        "file-opener-command",
-                        "Editor Command",
-                        "Command to open file paths (empty = system default)",
-                        &t,
-                        cx,
-                        false,
-                    )
+                section_container(&t)
                     .child(
-                        input_box(&t).child(
-                            SimpleInput::new(&self.file_opener_input).text_size(ui_text_md(cx)),
+                        settings_input_row(
+                            "file-opener-command",
+                            "Editor Command",
+                            "Command to open file paths (empty = system default)",
+                            &t,
+                            cx,
+                            true,
+                        )
+                        .child(
+                            input_box(&t).child(
+                                SimpleInput::new(&self.file_opener_input)
+                                    .text_size(ui_text_md(cx)),
+                            ),
                         ),
-                    ),
-                ),
+                    )
+                    .child(Self::render_toggle_with_desc(
+                        "close-viewer-on-open-externally",
+                        "Close Viewer After Opening Externally",
+                        "Clicking \"Open externally\" in the file viewer also closes the viewer",
+                        s.close_file_viewer_on_open_externally,
+                        false,
+                        |state, val, cx| state.set_close_file_viewer_on_open_externally(val, cx),
+                        cx,
+                    )),
             )
             .child(section_header("Notifications", &t, cx))
             .child({
@@ -184,6 +248,123 @@ impl SettingsPanel {
                 });
             }),
         )
+    }
+
+    fn render_remote_sidebar_layout_row(
+        &self,
+        current: RemoteSidebarLayout,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let t = theme(cx);
+        let variants = RemoteSidebarLayout::all_variants();
+        let segments: Vec<Segment<'_>> = variants
+            .iter()
+            .map(|layout| Segment {
+                disabled: false,
+                tooltip: None,
+                id: format!("{:?}", layout).into(),
+                label: layout.display_name(),
+                selected: *layout == current,
+            })
+            .collect();
+
+        settings_row(
+            "sidebar-remote-layout".to_string(),
+            "Sidebar Remote Projects",
+            &t,
+            cx,
+            true,
+        )
+        .child(segmented_control(
+            "sidebar-remote-layout",
+            &segments,
+            &t,
+            cx,
+            move |i, _, cx| {
+                let layout = variants[i];
+                settings_entity(cx).update(cx, |state, cx| {
+                    state.set_sidebar_remote_layout(layout, cx);
+                });
+            },
+        ))
+    }
+
+    fn render_host_stats_row(
+        &self,
+        current: HostStatsStyle,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let t = theme(cx);
+        let variants = HostStatsStyle::all_variants();
+        let segments: Vec<Segment<'_>> = variants
+            .iter()
+            .map(|style| Segment {
+                disabled: false,
+                tooltip: None,
+                id: format!("{:?}", style).into(),
+                label: style.display_name(),
+                selected: *style == current,
+            })
+            .collect();
+
+        settings_row(
+            "sidebar-host-stats".to_string(),
+            "Sidebar Host CPU/Memory",
+            &t,
+            cx,
+            true,
+        )
+        .child(segmented_control(
+            "sidebar-host-stats",
+            &segments,
+            &t,
+            cx,
+            move |i, _, cx| {
+                let style = variants[i];
+                settings_entity(cx).update(cx, |state, cx| {
+                    state.set_sidebar_host_stats(style, cx);
+                });
+            },
+        ))
+    }
+
+    fn render_worktree_marker_row(
+        &self,
+        current: WorktreeMarker,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let t = theme(cx);
+        let variants = WorktreeMarker::all_variants();
+        let segments: Vec<Segment<'_>> = variants
+            .iter()
+            .map(|marker| Segment {
+                disabled: false,
+                tooltip: None,
+                id: format!("{:?}", marker).into(),
+                label: marker.display_name(),
+                selected: *marker == current,
+            })
+            .collect();
+
+        settings_row(
+            "sidebar-worktree-marker".to_string(),
+            "Sidebar Worktree Marker",
+            &t,
+            cx,
+            true,
+        )
+        .child(segmented_control(
+            "sidebar-worktree-marker",
+            &segments,
+            &t,
+            cx,
+            move |i, _, cx| {
+                let marker = variants[i];
+                settings_entity(cx).update(cx, |state, cx| {
+                    state.set_sidebar_worktree_marker(marker, cx);
+                });
+            },
+        ))
     }
 
     fn render_header_density_row(

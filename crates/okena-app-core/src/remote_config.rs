@@ -407,6 +407,41 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_settings_patch_cannot_raise_scrollback_past_the_cap() {
+        let patched = preview_settings_patch(
+            &AppSettings::default(),
+            json!({"scrollback_lines": 100_000}),
+        )
+        .unwrap();
+        assert_eq!(
+            patched.scrollback_lines,
+            okena_terminal::terminal::MAX_SCROLLBACK_LINES
+        );
+    }
+
+    #[test]
+    fn a_settings_patch_clamps_out_of_range_fonts_and_grace() {
+        let patched = preview_settings_patch(
+            &AppSettings::default(),
+            json!({
+                "font_size": 500.0,
+                "line_height": 0.1,
+                "ui_font_size": 100.0,
+                "file_font_size": 1.0,
+                "file_line_height": 9.0,
+                "terminal_close_grace_secs": 86_400,
+            }),
+        )
+        .unwrap();
+        assert_eq!(patched.font_size, 48.0);
+        assert_eq!(patched.line_height, 1.0);
+        assert_eq!(patched.ui_font_size, 24.0);
+        assert_eq!(patched.file_font_size, 8.0);
+        assert_eq!(patched.file_line_height, 3.0);
+        assert_eq!(patched.terminal_close_grace_secs, 60);
+    }
+
+    #[test]
     fn merge_json_deep_merges_objects() {
         let mut base = json!({
             "a": 1,
@@ -514,6 +549,7 @@ mod tests {
                 assert!(obj.contains_key("font_size"));
                 assert!(obj.contains_key("theme_mode"));
                 assert!(obj.contains_key("font_family"));
+                assert_eq!(obj.get("expand_terminal_list_on_open"), Some(&json!(false)));
                 // The schema deserializes back into AppSettings (it IS the
                 // defaults instance).
                 serde_json::from_value::<AppSettings>(v).expect("schema round-trips");
@@ -574,6 +610,53 @@ mod tests {
     }
 
     #[test]
+    fn start_page_settings_round_trip_in_button_order() {
+        use okena_core::shell::ShellType;
+        use okena_workspace::settings::StartPageButton;
+
+        let mut legacy = shared(&AppSettings::default());
+        let legacy = legacy.as_object_mut().unwrap();
+        legacy.remove("show_start_page");
+        legacy.remove("start_page_buttons");
+        let previous: AppSettings = serde_json::from_value(json!(legacy)).unwrap();
+        assert!(!previous.show_start_page);
+        assert!(previous.start_page_buttons.is_empty());
+        let legacy_button: StartPageButton = serde_json::from_value(json!({
+            "name": "Check status",
+            "command": "git status --short",
+            "shell": null,
+        }))
+        .unwrap();
+        assert_eq!(legacy_button.shortcut, None);
+
+        let mut edited = previous.clone();
+        edited.show_start_page = true;
+        edited.start_page_buttons = vec![
+            legacy_button,
+            StartPageButton {
+                name: "Open build shell".into(),
+                command: "echo ready".into(),
+                shell: Some(ShellType::Custom {
+                    path: "/bin/zsh".into(),
+                    args: vec!["-l".into()],
+                }),
+                shortcut: Some("ctrl-alt-shift-x".into()),
+                run_directly: false,
+            },
+        ];
+        edited.start_page_buttons.swap(0, 1);
+        let patch = settings_delta(&shared(&previous), &shared(&edited));
+        let buttons = patch["start_page_buttons"].as_array().unwrap();
+        assert_eq!(buttons[0]["shortcut"], "ctrl-alt-shift-x");
+        assert!(buttons[1].get("shortcut").is_none());
+        let saved = preview_settings_patch(&previous, patch).unwrap();
+        let reloaded: AppSettings =
+            serde_json::from_str(&serde_json::to_string(&saved).unwrap()).unwrap();
+        assert!(reloaded.show_start_page);
+        assert_eq!(reloaded.start_page_buttons, edited.start_page_buttons);
+    }
+
+    #[test]
     fn settings_delta_carries_only_the_changed_field() {
         let previous = AppSettings::default();
         let mut next = previous.clone();
@@ -583,6 +666,22 @@ mod tests {
             settings_delta(&shared(&previous), &shared(&next)),
             json!({ "font_size": 19.0 })
         );
+    }
+
+    #[test]
+    fn terminal_list_auto_expansion_can_be_enabled_and_disabled_via_settings_patch() {
+        let defaults = AppSettings::default();
+        let mut requested = defaults.clone();
+        requested.expand_terminal_list_on_open = true;
+        let enable = settings_delta(&shared(&defaults), &shared(&requested));
+        assert_eq!(enable, json!({"expand_terminal_list_on_open": true}));
+        let enabled = preview_settings_patch(&defaults, enable).unwrap();
+        assert!(enabled.expand_terminal_list_on_open);
+
+        let disable = settings_delta(&shared(&enabled), &shared(&defaults));
+        assert_eq!(disable, json!({"expand_terminal_list_on_open": false}));
+        let disabled = preview_settings_patch(&enabled, disable).unwrap();
+        assert!(!disabled.expand_terminal_list_on_open);
     }
 
     #[test]

@@ -146,6 +146,7 @@ pub fn derive_session_assets(
                 base: None,
                 readiness: pr.readiness.clone(),
                 readiness_unavailable: pr.readiness_unavailable,
+                merge_queue: None,
             }),
             ci: None,
             task: None,
@@ -475,6 +476,7 @@ mod tests {
             ahead: Some(2),
             behind: Some(1),
             pr_info: pr.map(|(number, state)| PrInfo {
+                merge_queue: None,
                 url: format!("https://github.com/o/r/pull/{number}"),
                 state,
                 number,

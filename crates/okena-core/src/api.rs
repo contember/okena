@@ -1,12 +1,26 @@
 use crate::keys::SpecialKey;
 use crate::shell::ShellType;
 use crate::theme::FolderColor;
-use crate::types::{DiffMode, SplitDirection};
+use crate::types::{DiffMode, ProjectLayoutMode, SplitDirection};
 use serde::{Deserialize, Serialize};
+
+pub use crate::usage::{
+    ApiExtraUsage, ApiPool, ApiPoolAccount, ApiPoolAccountHistory, ApiPoolAmount, ApiPoolNonstop,
+    ApiPoolPace, ApiPoolToday, ApiProviderUsage, ApiResetCredit, ApiResetCredits, ApiUsage,
+    ApiUsageCredits, ApiUsagePoint, ApiUsageProvider, ApiUsageStatus, ApiUsageWindow,
+    ApiUsageWindowKind, USAGE_HISTORY_MAX_POINTS, UsageRefreshRequest,
+};
 
 // ── API request/response types ──────────────────────────────────────────────
 
 /// GET /health response
+/// `POST /v1/files/upload`: where the uploaded file was stored on the server
+/// host.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ApiUploadResponse {
+    pub path: String,
+}
+
 #[derive(Serialize, Deserialize)]
 pub struct HealthResponse {
     pub status: String,
@@ -47,6 +61,12 @@ pub struct ApiProcessMemory {
 #[derive(Clone, Serialize, Deserialize)]
 pub struct StateResponse {
     pub state_version: u64,
+    /// Whether this daemon accepts Start Page creation and launch actions.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub supports_start_page: bool,
+    /// Whether this daemon supports running a command in a new tab.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub supports_command_tabs: bool,
     pub projects: Vec<ApiProject>,
     pub focused_project_id: Option<String>,
     pub fullscreen_terminal: Option<ApiFullscreen>,
@@ -78,6 +98,31 @@ pub struct StateResponse {
     /// switches it in all of them.
     #[serde(default = "crate::spaces::default_space_id")]
     pub active_space: String,
+    /// Open Claude remote dialogs per terminal id (see
+    /// [`crate::claude_remote::ApiClaudeDialog`]); terminals without one are
+    /// absent. Runtime-only.
+    #[serde(default, skip_serializing_if = "std::collections::HashMap::is_empty")]
+    pub claude_dialogs: std::collections::HashMap<String, u32>,
+    /// Terminals whose `claude` is connected to Claude remote (hooks or MCP
+    /// channel attached), sorted. Runtime-only.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub claude_sessions: Vec<String>,
+    /// Pull requests of the sessions in `claude_sessions`, newest first, per
+    /// terminal id; terminals without one are absent. Runtime-only.
+    #[serde(default, skip_serializing_if = "std::collections::HashMap::is_empty")]
+    pub claude_pr_links:
+        std::collections::HashMap<String, Vec<crate::claude_remote::ApiClaudePrLink>>,
+    /// Every terminal in the daemon's registry, sorted: layout panes, panes no
+    /// layout lists any more (still addressable by id), service and hook
+    /// terminals. Runtime-only.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub live_terminal_ids: Vec<String>,
+    /// When each terminal last rang the bell or raised an `OSC 9` / `OSC 777`
+    /// notification, for terminals that ever did. Lets a client that does not
+    /// stream a terminal's output still flag it. Runtime-only; a client tells
+    /// new events by a timestamp that moved, never by comparing clocks.
+    #[serde(default, skip_serializing_if = "std::collections::HashMap::is_empty")]
+    pub terminal_attention: std::collections::HashMap<String, ApiTerminalAttention>,
 }
 
 /// One space on the wire.
@@ -99,6 +144,16 @@ pub struct ApiSpace {
     pub agent_waiting: bool,
 }
 
+/// Unix-millis timestamps of a terminal's last bell and last desktop
+/// notification (see [`StateResponse::terminal_attention`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApiTerminalAttention {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bell_at: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notification_at: Option<u64>,
+}
+
 /// OS window bounds in screen pixels.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ApiWindowBounds {
@@ -110,7 +165,7 @@ pub struct ApiWindowBounds {
 
 /// One open OS window onto the shared workspace. Multi-window state is
 /// exposed so remote/CLI clients can see what the user actually sees.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ApiWindow {
     /// "main" for the main window, or the extra window's UUID string.
     pub id: String,
@@ -279,6 +334,10 @@ pub struct PrInfo {
     /// the PR is open or a draft.
     #[serde(default, skip_serializing_if = "is_false")]
     pub readiness_unavailable: bool,
+    /// The PR's entry in the base branch's GitHub merge queue. `None` when the
+    /// PR is not queued, or the repository has no merge queue.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub merge_queue: Option<MergeQueueEntry>,
 }
 
 /// What stands between a pull request and merging it.
@@ -324,6 +383,69 @@ pub enum ReviewDecision {
     /// rather than failing the whole PR, and shown as nothing.
     #[serde(other)]
     Other,
+}
+
+impl PrInfo {
+    /// Hover text for the PR badge while the PR sits in a merge queue, e.g.
+    /// `PR #12 · In merge queue · position 3 · ETA ~12 min`.
+    pub fn merge_queue_tooltip(&self) -> Option<String> {
+        let entry = self.merge_queue.as_ref()?;
+        let mut parts = vec![
+            format!("PR #{}", self.number),
+            "In merge queue".to_string(),
+            format!("position {}", entry.position),
+        ];
+        if let Some(note) = entry.state.note() {
+            parts.push(note.to_string());
+        }
+        if let Some(secs) = entry.estimated_secs {
+            parts.push(format!("ETA {}", format_eta(secs)));
+        }
+        Some(parts.join(" · "))
+    }
+}
+
+fn format_eta(secs: u64) -> String {
+    let minutes = secs.div_ceil(60);
+    if minutes < 60 {
+        format!("~{minutes} min")
+    } else {
+        format!("~{} h {} min", minutes / 60, minutes % 60)
+    }
+}
+
+/// A pull request's place in a GitHub merge queue.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MergeQueueEntry {
+    /// Position in the queue as GitHub reports it (1 = next to merge).
+    pub position: u32,
+    pub state: MergeQueueState,
+    /// GitHub's estimate of the time left until the PR merges.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub estimated_secs: Option<u64>,
+}
+
+/// GitHub's `MergeQueueEntryState`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum MergeQueueState {
+    Queued,
+    AwaitingChecks,
+    Mergeable,
+    Locked,
+    Unmergeable,
+}
+
+impl MergeQueueState {
+    /// Extra tooltip wording; plain `Queued` needs none.
+    fn note(self) -> Option<&'static str> {
+        match self {
+            MergeQueueState::Queued => None,
+            MergeQueueState::AwaitingChecks => Some("waiting for checks"),
+            MergeQueueState::Mergeable => Some("ready to merge"),
+            MergeQueueState::Locked => Some("merging"),
+            MergeQueueState::Unmergeable => Some("unmergeable, will be removed from the queue"),
+        }
+    }
 }
 
 /// Open pull request offered as a worktree source.
@@ -448,6 +570,107 @@ pub struct ApiTerminalFocusRequest {
     pub window: Option<String>,
 }
 
+/// One-shot desktop presentation request emitted after an external
+/// `SetProjectShowInOverview` action succeeds on the daemon. Each desktop owns
+/// its per-window hidden sets, so it applies the requested state to its own
+/// window; the daemon's `show_in_overview` never drives desktop visibility.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApiProjectVisibilityRequest {
+    pub project_id: String,
+    pub show: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window: Option<String>,
+}
+
+/// One-shot desktop presentation request emitted after an external
+/// `SetFullscreen` action succeeds on the daemon. `terminal_id: None` exits
+/// fullscreen.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApiFullscreenRequest {
+    pub project_id: String,
+    pub terminal_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window: Option<String>,
+}
+
+/// One-shot desktop presentation request emitted after an external
+/// `CreateWorktree` with an explicit `window` succeeds: the new project shows
+/// in that window only and is hidden in every other one.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApiProjectPlacementRequest {
+    pub project_id: String,
+    pub window: String,
+}
+
+/// One-shot desktop presentation request emitted after an external
+/// `SetProjectLayout` action succeeds. Each desktop owns its windows' layout
+/// mode, so it applies the mode to its own window.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApiProjectLayoutRequest {
+    pub mode: ProjectLayoutMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window: Option<String>,
+}
+
+/// One-shot desktop presentation request emitted after an external
+/// `SetStatusLanes` action succeeds. Lanes are per desktop window, so each
+/// desktop applies the request to its own window.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApiStatusLanesRequest {
+    pub project_id: String,
+    pub on: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window: Option<String>,
+}
+
+/// One-shot desktop presentation request emitted after an external
+/// `SetOverviewStatusLanes` action succeeds. The overview's lanes are per
+/// desktop window, so each desktop applies the request to its own window.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApiOverviewStatusLanesRequest {
+    pub on: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window: Option<String>,
+}
+
+/// One-shot request for the desktops on the daemon's host to relaunch into an
+/// installed update. The daemon is already restarting when it is sent: each
+/// desktop waits for a daemon other than `daemon_pid`, then relaunches itself.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApiAppRestartRequest {
+    pub version: String,
+    pub daemon_pid: u32,
+}
+
+/// A desktop `POST /v1/update/restart` asked to relaunch.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApiRestartedDesktop {
+    /// The daemon's id for the desktop's WebSocket connection.
+    pub connection_id: u64,
+    /// How many windows the desktop declared.
+    pub windows: usize,
+}
+
+/// Reply of `POST /v1/update/restart`: the daemon `daemon_pid` is restarting
+/// into `version` and asked `desktops` to relaunch.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApiUpdateRestartResponse {
+    pub version: String,
+    pub daemon_pid: u32,
+    pub desktops: Vec<ApiRestartedDesktop>,
+}
+
+/// The terminals a new worktree starts with.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorktreeLayout {
+    /// The parent project's layout structure, one fresh terminal per slot.
+    #[default]
+    Parent,
+    /// One terminal.
+    Single,
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 pub struct ApiProject {
     pub id: String,
@@ -461,6 +684,10 @@ pub struct ApiProject {
     pub show_in_overview: bool,
     pub layout: Option<ApiLayoutNode>,
     pub terminal_names: std::collections::HashMap<String, String>,
+    /// User-set status of the project / worktree (a board column id).
+    /// Omitted when unset.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<String>,
     /// Per-terminal agent status (`OSC 9001`) for terminals in this project that
     /// currently have one. Lets remote / mobile clients show the same agent
     /// indicators as the desktop. Runtime-only; omitted when empty.
@@ -751,6 +978,10 @@ pub struct ApiWorktreeMetadata {
     /// whose branch has no commits yet.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub branch_name: String,
+    /// Whether the user renamed this worktree (clients then show the stored
+    /// name instead of the live branch). serde-defaulted for older peers.
+    #[serde(default)]
+    pub custom_name: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -793,13 +1024,13 @@ pub struct ApiFolder {
 #[serde(tag = "type", rename_all = "lowercase")]
 pub enum ApiLayoutNode {
     Terminal {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        start_page: Option<StartPage>,
         terminal_id: Option<String>,
         minimized: bool,
         detached: bool,
         #[serde(default)]
         shell_type: ShellType,
-        #[serde(default)]
-        show_name_when_inactive: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         cols: Option<u16>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -820,7 +1051,7 @@ pub enum ApiLayoutNode {
     },
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ApiFullscreen {
     pub project_id: String,
     pub terminal_id: String,
@@ -1026,6 +1257,13 @@ impl VerificationRun {
     }
 }
 
+/// A movable, persistent pane which has not yet created a terminal process.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StartPage {
+    pub id: String,
+    pub cwd: String,
+}
+
 /// POST /v1/actions request body (tagged enum)
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
@@ -1047,6 +1285,8 @@ pub enum ActionRequest {
         key: SpecialKey,
     },
     SplitTerminal {
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        start_page: bool,
         project_id: String,
         path: Vec<usize>,
         direction: SplitDirection,
@@ -1085,8 +1325,13 @@ pub enum ActionRequest {
     RecordProjectActivity {
         project_id: String,
     },
+    /// The terminal's visible screen as `{"content": <string>}`, or with
+    /// `scrollback` its last that many rows of scrollback and screen.
     ReadContent {
         terminal_id: String,
+        /// Omitted when `None`: daemons that predate it reject the field.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        scrollback: Option<std::num::NonZeroU32>,
     },
     /// Capture a terminal's full scrollback buffer (tmux `capture-pane`). The
     /// daemon writes it to a temp file, reads it back, and returns the content
@@ -1100,7 +1345,16 @@ pub enum ActionRequest {
         cols: u16,
         rows: u16,
     },
+    LaunchStartPage {
+        project_id: String,
+        /// Absent only for the first terminal on an empty project screen.
+        page_id: Option<String>,
+        shell: ShellType,
+        command: Option<String>,
+    },
     CreateTerminal {
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        start_page: bool,
         project_id: String,
     },
     UpdateSplitSizes {
@@ -1119,15 +1373,43 @@ pub enum ActionRequest {
         #[serde(default)]
         window: Option<String>,
     },
+    /// Set a desktop window's project layout (columns, rows or grid). Pure
+    /// desktop presentation: the daemon only validates it and pushes it on.
+    SetProjectLayout {
+        mode: ProjectLayoutMode,
+        /// Target window ("main" or an extra window's UUID). None = the focused window.
+        #[serde(default)]
+        window: Option<String>,
+    },
     RenameTerminal {
         project_id: String,
         terminal_id: String,
         name: String,
     },
-    SetTerminalNameOverlay {
+    /// Set (`Some(column id)`) or clear (`None`) a project's user status.
+    SetProjectStatus {
         project_id: String,
-        terminal_id: String,
-        enabled: bool,
+        #[serde(default)]
+        status: Option<String>,
+    },
+    /// Show (`on`) or flatten a project family's status lanes in a desktop
+    /// window. A worktree stands for its parent's family. Pure desktop
+    /// presentation: the daemon only validates the project and pushes it on.
+    SetStatusLanes {
+        project_id: String,
+        on: bool,
+        /// Target window ("main" or an extra window's UUID). None = the focused window.
+        #[serde(default)]
+        window: Option<String>,
+    },
+    /// Show (`on`) or flatten the status lanes of a desktop window's overview
+    /// (no project focused), which group every visible column by status. Pure
+    /// desktop presentation: the daemon only validates it and pushes it on.
+    SetOverviewStatusLanes {
+        on: bool,
+        /// Target window ("main" or an extra window's UUID). None = the focused window.
+        #[serde(default)]
+        window: Option<String>,
     },
     /// Switch the shell of an existing terminal: the daemon kills the old PTY
     /// and respawns at the same layout path with `shell` (resolving Default →
@@ -1139,12 +1421,23 @@ pub enum ActionRequest {
         shell: ShellType,
     },
     AddTab {
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        start_page: bool,
         project_id: String,
         path: Vec<usize>,
         in_group: bool,
         /// Shell for the new tab. `None` keeps the existing behaviour.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         shell_type: Option<ShellType>,
+    },
+    /// Launch a command in a new tab alongside an existing running pane.
+    AddCommandTab {
+        project_id: String,
+        /// The source terminal whose current directory and tab group are used.
+        terminal_id: String,
+        shell: ShellType,
+        /// The shell command, or an empty string when the pane runs a program directly.
+        command: String,
     },
     SetActiveTab {
         project_id: String,
@@ -1184,6 +1477,25 @@ pub enum ActionRequest {
         mode: DiffMode,
         #[serde(default)]
         ignore_whitespace: bool,
+    },
+    /// The changed files of a comparison without their hunks; the hunks of one
+    /// file come from `GitFileDiff`.
+    GitDiffFiles {
+        project_id: String,
+        #[serde(default)]
+        mode: DiffMode,
+        #[serde(default)]
+        ignore_whitespace: bool,
+    },
+    /// One file of a `GitDiffFiles` listing, identified by both of its paths.
+    GitFileDiff {
+        project_id: String,
+        #[serde(default)]
+        mode: DiffMode,
+        #[serde(default)]
+        ignore_whitespace: bool,
+        old_path: Option<String>,
+        new_path: Option<String>,
     },
     /// What the comparison is made of: every changed file's role, and how much
     /// of the implementation volume is tests written inside implementation files.
@@ -1275,14 +1587,25 @@ pub enum ActionRequest {
         count: usize,
     },
     AddProject {
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        start_page: bool,
         name: String,
         path: String,
+        /// A `path` in a linked git worktree goes under the project of its
+        /// repository's main checkout instead of the top level, labelled by
+        /// its branch (`name` is not used then). The reply carries
+        /// `parent_project_id` when it did, `not_nested` with the reason when
+        /// the path is a linked worktree that stayed top-level.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        nest_worktree: bool,
     },
     /// Clone `url` into `parent_dir`/`directory` and add the checkout as a
     /// project. The parent and the directory name travel separately so the
     /// receiving host joins them with ITS own separator — a remote daemon may
     /// not share the caller's path conventions.
     CloneProject {
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        start_page: bool,
         url: String,
         parent_dir: String,
         directory: String,
@@ -1327,14 +1650,41 @@ pub enum ActionRequest {
         branch: String,
         #[serde(default)]
         create_branch: bool,
+        /// Desktop window the new worktree lands in ("main" or an extra
+        /// window's UUID). None = the first window showing the parent.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        window: Option<String>,
+        /// Terminals of the new worktree; None = clone the parent's layout.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        layout: Option<WorktreeLayout>,
+        /// Name of the worktree's first terminal.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        terminal_name: Option<String>,
+        /// Reply once the checkout exists and its terminals run (with their
+        /// ids), or with the error that rolled the worktree back, instead of
+        /// optimistically with `pending: true`.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        wait: bool,
+        /// Open Start Page for an ordinary freshly seeded terminal.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        start_page: bool,
     },
     /// Track an already-on-disk git worktree (discovered by a client-side git
     /// scan) as a project under `parent_project_id`. The daemon creates the
-    /// project, links it to the parent, and spawns its terminal.
+    /// project, links it to the parent, and initializes its first pane.
     AddDiscoveredWorktree {
         parent_project_id: String,
         worktree_path: String,
         branch: String,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        start_page: bool,
+    },
+    /// Make a project a worktree of `parent_project_id`, or with `None` a
+    /// top-level project again. The project keeps its id, layout and running
+    /// terminals; nothing on disk changes.
+    SetProjectParent {
+        project_id: String,
+        parent_project_id: Option<String>,
     },
     /// Rerun a lifecycle-hook terminal. The daemon kills the old PTY, spawns a
     /// fresh shell at the hook's cwd, and re-types the stored command — command
@@ -2705,7 +3055,39 @@ pub enum ActionRequest {
         #[serde(default)]
         window: Option<String>,
     },
+
+    // ── AI proxy (app-scoped; handled at the remote bridge) ───────────
+    /// Manage the host's AI proxy account pool. Replies with
+    /// [`crate::ai_proxy::AiProxyState`].
+    AiProxy {
+        request: crate::ai_proxy::AiProxyCommand,
+    },
 }
+
+impl ActionRequest {
+    /// Carry the creating desktop client's preference to the owning daemon.
+    /// Other clients and explicit command launches keep their existing intent.
+    pub fn set_show_start_page(&mut self, enabled: bool) {
+        match self {
+            Self::CreateTerminal { start_page, .. }
+            | Self::SplitTerminal { start_page, .. }
+            | Self::AddTab { start_page, .. }
+            | Self::AddProject { start_page, .. }
+            | Self::CloneProject { start_page, .. }
+            | Self::CreateWorktree { start_page, .. }
+            | Self::AddDiscoveredWorktree { start_page, .. } => *start_page = enabled,
+            _ => {}
+        }
+    }
+}
+
+/// Part of every error for a terminal teardown that could not confirm its
+/// processes stopped. The tree usually exits a little later, so the request is
+/// worth retrying; the CLI exits with [`EXIT_RETRYABLE`] on it.
+pub const TEARDOWN_UNVERIFIED: &str = "could not be verified as stopped";
+
+/// CLI exit code for a failure worth retrying (`EX_TEMPFAIL`).
+pub const EXIT_RETRYABLE: i32 = 75;
 
 /// Result of processing a remote command on the GPUI thread.
 ///
@@ -2733,7 +3115,10 @@ impl ActionRequest {
         match self {
             ActionRequest::FocusTerminal { window, .. }
             | ActionRequest::SetProjectShowInOverview { window, .. }
-            | ActionRequest::SetFullscreen { window, .. } => window.as_deref(),
+            | ActionRequest::SetFullscreen { window, .. }
+            | ActionRequest::SetProjectLayout { window, .. }
+            | ActionRequest::SetStatusLanes { window, .. }
+            | ActionRequest::SetOverviewStatusLanes { window, .. } => window.as_deref(),
             _ => None,
         }
     }
@@ -2831,9 +3216,96 @@ mod tests {
     }
 
     #[test]
+    fn add_project_without_nesting_keeps_the_old_wire_form() {
+        let old: ActionRequest = serde_json::from_value(serde_json::json!({
+            "action": "add_project",
+            "name": "p",
+            "path": "/p",
+        }))
+        .expect("old request parses");
+        assert!(matches!(
+            old,
+            ActionRequest::AddProject {
+                nest_worktree: false,
+                ..
+            }
+        ));
+        assert_eq!(
+            serde_json::to_value(&old).unwrap(),
+            serde_json::json!({"action": "add_project", "name": "p", "path": "/p"})
+        );
+    }
+
+    #[test]
+    fn create_worktree_without_the_new_fields_keeps_the_old_wire_form() {
+        let old: ActionRequest = serde_json::from_value(serde_json::json!({
+            "action": "create_worktree",
+            "project_id": "p1",
+            "branch": "feature",
+        }))
+        .expect("old request parses");
+        let ActionRequest::CreateWorktree {
+            layout,
+            terminal_name,
+            wait,
+            start_page,
+            ..
+        } = &old
+        else {
+            panic!("expected CreateWorktree");
+        };
+        assert_eq!(
+            (layout, terminal_name, wait, start_page),
+            (&None, &None, &false, &false)
+        );
+        let value = serde_json::to_value(&old).expect("encodes");
+        assert!(value.get("wait").is_none() && value.get("layout").is_none());
+        assert!(value.get("start_page").is_none());
+
+        let new: ActionRequest = serde_json::from_value(serde_json::json!({
+            "action": "create_worktree",
+            "project_id": "p1",
+            "branch": "feature",
+            "layout": "single",
+            "terminal_name": "agent",
+            "wait": true,
+            "start_page": true,
+        }))
+        .expect("new request parses");
+        assert!(matches!(
+            new,
+            ActionRequest::CreateWorktree {
+                layout: Some(WorktreeLayout::Single),
+                wait: true,
+                start_page: true,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn set_project_status_action_tolerates_a_missing_status() {
+        // An old client that sends no `status` clears, like an explicit null.
+        let json = r#"{"action":"set_project_status","project_id":"p1"}"#;
+        let parsed: ActionRequest = serde_json::from_str(json).unwrap();
+        assert!(matches!(
+            parsed,
+            ActionRequest::SetProjectStatus { ref project_id, status: None } if project_id == "p1"
+        ));
+        let json = r#"{"action":"set_project_status","project_id":"p1","status":"review"}"#;
+        let parsed: ActionRequest = serde_json::from_str(json).unwrap();
+        assert!(matches!(
+            parsed,
+            ActionRequest::SetProjectStatus { status: Some(ref s), .. } if s == "review"
+        ));
+    }
+
+    #[test]
     fn state_response_round_trip() {
         let resp = StateResponse {
             state_version: 42,
+            supports_start_page: false,
+            supports_command_tabs: false,
             projects: vec![ApiProject {
                 space_id: crate::spaces::default_space_id(),
                 id: "p1".into(),
@@ -2845,6 +3317,7 @@ mod tests {
                     sizes: vec![50.0, 50.0],
                     children: vec![
                         ApiLayoutNode::Terminal {
+                            start_page: None,
                             terminal_id: Some("t1".into()),
                             minimized: false,
                             detached: false,
@@ -2852,11 +3325,11 @@ mod tests {
                             cols: None,
                             rows: None,
                             agent: false,
-                            show_name_when_inactive: false,
                         },
                         ApiLayoutNode::Tabs {
                             active_tab: 0,
                             children: vec![ApiLayoutNode::Terminal {
+                                start_page: None,
                                 terminal_id: Some("t2".into()),
                                 minimized: true,
                                 detached: true,
@@ -2864,12 +3337,12 @@ mod tests {
                                 cols: None,
                                 rows: None,
                                 agent: false,
-                                show_name_when_inactive: false,
                             }],
                         },
                     ],
                 }),
                 terminal_names: [("t1".into(), "bash".into())].into_iter().collect(),
+                status: None,
                 terminal_agent_status: [(
                     "t1".to_string(),
                     crate::agent_status::AgentStatus {
@@ -2974,6 +3447,11 @@ mod tests {
                 agent_waiting: true,
             }],
             active_space: "client-a".into(),
+            claude_dialogs: Default::default(),
+            claude_sessions: Vec::new(),
+            claude_pr_links: Default::default(),
+            live_terminal_ids: Vec::new(),
+            terminal_attention: Default::default(),
         };
         let json = serde_json::to_string(&resp).unwrap();
         let parsed: StateResponse = serde_json::from_str(&json).unwrap();
@@ -3051,6 +3529,36 @@ mod tests {
     }
 
     #[test]
+    fn claude_pr_links_are_keyed_by_terminal_and_omitted_when_empty() {
+        let state: StateResponse = serde_json::from_value(serde_json::json!({
+            "state_version": 1,
+            "projects": [],
+            "focused_project_id": null,
+            "fullscreen_terminal": null,
+            "claude_sessions": ["t1"],
+            "claude_pr_links": {"t1": [{
+                "number": 7,
+                "url": "https://github.com/acme/widgets/pull/7",
+                "repository": "acme/widgets",
+                "last_seen_at": "2026-01-01T10:00:00Z",
+            }]},
+        }))
+        .unwrap();
+        assert_eq!(state.claude_pr_links["t1"][0].number, 7);
+        assert!(!state.supports_start_page);
+        assert!(!state.supports_command_tabs);
+
+        let empty = StateResponse {
+            claude_pr_links: Default::default(),
+            live_terminal_ids: Vec::new(),
+            ..state
+        };
+        let json = serde_json::to_value(&empty).unwrap();
+        assert!(json.get("claude_pr_links").is_none());
+        assert!(json.get("supports_command_tabs").is_none());
+    }
+
+    #[test]
     fn api_git_status_round_trips_pr_and_ci() {
         let status = ApiGitStatus {
             branch: Some("feature/x".into()),
@@ -3063,6 +3571,11 @@ mod tests {
                 base: Some("main".into()),
                 readiness: None,
                 readiness_unavailable: false,
+                merge_queue: Some(MergeQueueEntry {
+                    position: 2,
+                    state: MergeQueueState::AwaitingChecks,
+                    estimated_secs: Some(600),
+                }),
             }),
             ci_checks: Some(CiCheckSummary {
                 status: CiStatus::Failure,
@@ -3087,6 +3600,7 @@ mod tests {
             default_branch: Some("main".into()),
             repo_pull_requests: Some(vec![RepoPullRequest {
                 pr: PrInfo {
+                    merge_queue: None,
                     url: "https://github.com/o/r/pull/9".into(),
                     state: PrState::Draft,
                     number: 9,
@@ -3118,6 +3632,42 @@ mod tests {
         assert_eq!(
             parsed.ci_checks.as_ref().unwrap().checks[0].elapsed_label(),
             "1m5s"
+        );
+    }
+
+    #[test]
+    fn merge_queue_tooltip_text() {
+        let mut pr = PrInfo {
+            readiness: None,
+            readiness_unavailable: false,
+            url: "https://github.com/o/r/pull/7".into(),
+            state: PrState::Open,
+            number: 7,
+            base: None,
+            merge_queue: None,
+        };
+        assert_eq!(pr.merge_queue_tooltip(), None);
+
+        pr.merge_queue = Some(MergeQueueEntry {
+            position: 3,
+            state: MergeQueueState::Queued,
+            estimated_secs: Some(690),
+        });
+        assert_eq!(
+            pr.merge_queue_tooltip().as_deref(),
+            Some("PR #7 · In merge queue · position 3 · ETA ~12 min")
+        );
+
+        pr.merge_queue = Some(MergeQueueEntry {
+            position: 1,
+            state: MergeQueueState::Unmergeable,
+            estimated_secs: Some(3_900),
+        });
+        assert_eq!(
+            pr.merge_queue_tooltip().as_deref(),
+            Some(
+                "PR #7 · In merge queue · position 1 · unmergeable, will be removed from the queue · ETA ~1 h 5 min"
+            )
         );
     }
 
@@ -3157,6 +3707,7 @@ mod tests {
                 key: SpecialKey::Enter,
             },
             ActionRequest::SplitTerminal {
+                start_page: false,
                 project_id: "p1".into(),
                 path: vec![0, 1],
                 direction: SplitDirection::Vertical,
@@ -3180,6 +3731,7 @@ mod tests {
             },
             ActionRequest::ReadContent {
                 terminal_id: "t1".into(),
+                scrollback: std::num::NonZeroU32::new(200),
             },
             ActionRequest::ContextSearch {
                 query: "auth".into(),
@@ -3241,6 +3793,7 @@ mod tests {
                 rows: 24,
             },
             ActionRequest::CreateTerminal {
+                start_page: false,
                 project_id: "p1".into(),
             },
             ActionRequest::UpdateSplitSizes {
@@ -3267,21 +3820,23 @@ mod tests {
                 terminal_id: "t1".into(),
                 name: "my-term".into(),
             },
-            ActionRequest::SetTerminalNameOverlay {
-                project_id: "p1".into(),
-                terminal_id: "t1".into(),
-                enabled: true,
-            },
             ActionRequest::SwitchTerminalShell {
                 project_id: "p1".into(),
                 terminal_id: "t1".into(),
                 shell: ShellType::Default,
             },
             ActionRequest::AddTab {
+                start_page: false,
                 project_id: "p1".into(),
                 path: vec![0, 1],
                 in_group: true,
                 shell_type: None,
+            },
+            ActionRequest::AddCommandTab {
+                project_id: "p1".into(),
+                terminal_id: "t1".into(),
+                shell: ShellType::Default,
+                command: "echo hello".into(),
             },
             ActionRequest::SetActiveTab {
                 project_id: "p1".into(),
@@ -3318,6 +3873,18 @@ mod tests {
                 project_id: "p1".into(),
                 mode: DiffMode::WorkingTree,
                 ignore_whitespace: false,
+            },
+            ActionRequest::GitDiffFiles {
+                project_id: "p1".into(),
+                mode: DiffMode::Staged,
+                ignore_whitespace: true,
+            },
+            ActionRequest::GitFileDiff {
+                project_id: "p1".into(),
+                mode: DiffMode::WorkingTree,
+                ignore_whitespace: false,
+                old_path: Some("src/old.rs".into()),
+                new_path: Some("src/new.rs".into()),
             },
             ActionRequest::GitBranches {
                 project_id: "p1".into(),
@@ -3360,10 +3927,27 @@ mod tests {
                 count: 100,
             },
             ActionRequest::AddProject {
+                start_page: false,
                 name: "My Project".into(),
                 path: "/home/user/projects/my-project".into(),
+                nest_worktree: false,
+            },
+            ActionRequest::AddProject {
+                start_page: false,
+                name: "My Project".into(),
+                path: "/home/user/projects/my-project-wt".into(),
+                nest_worktree: true,
+            },
+            ActionRequest::SetProjectParent {
+                project_id: "p2".into(),
+                parent_project_id: Some("p1".into()),
+            },
+            ActionRequest::SetProjectParent {
+                project_id: "p2".into(),
+                parent_project_id: None,
             },
             ActionRequest::CloneProject {
+                start_page: false,
                 url: "https://github.com/user/my-project.git".into(),
                 parent_dir: "/home/user/projects".into(),
                 directory: "my-project".into(),
@@ -3472,6 +4056,7 @@ mod tests {
                 parent_project_id: "p1".into(),
                 worktree_path: "/home/user/projects/my-project-wt".into(),
                 branch: "feature/x".into(),
+                start_page: true,
             },
             ActionRequest::RerunHook {
                 project_id: "p1".into(),
@@ -3704,6 +4289,7 @@ mod tests {
             sizes: vec![50.0, 50.0],
             children: vec![
                 ApiLayoutNode::Terminal {
+                    start_page: None,
                     terminal_id: Some("t1".into()),
                     minimized: false,
                     detached: false,
@@ -3711,12 +4297,12 @@ mod tests {
                     cols: None,
                     rows: None,
                     agent: false,
-                    show_name_when_inactive: false,
                 },
                 ApiLayoutNode::Tabs {
                     active_tab: 0,
                     children: vec![
                         ApiLayoutNode::Terminal {
+                            start_page: None,
                             terminal_id: Some("t2".into()),
                             minimized: false,
                             detached: false,
@@ -3724,9 +4310,9 @@ mod tests {
                             cols: None,
                             rows: None,
                             agent: false,
-                            show_name_when_inactive: false,
                         },
                         ApiLayoutNode::Terminal {
+                            start_page: None,
                             terminal_id: None,
                             minimized: false,
                             detached: false,
@@ -3734,9 +4320,9 @@ mod tests {
                             cols: None,
                             rows: None,
                             agent: false,
-                            show_name_when_inactive: false,
                         },
                         ApiLayoutNode::Terminal {
+                            start_page: None,
                             terminal_id: Some("t3".into()),
                             minimized: false,
                             detached: true,
@@ -3744,7 +4330,6 @@ mod tests {
                             cols: None,
                             rows: None,
                             agent: false,
-                            show_name_when_inactive: false,
                         },
                     ],
                 },
@@ -3762,6 +4347,20 @@ mod tests {
             panic!("expected terminal");
         };
         assert_eq!(shell_type, ShellType::Default);
+    }
+
+    #[test]
+    fn read_content_omits_an_unset_scrollback_and_rejects_zero() {
+        let plain = ActionRequest::ReadContent {
+            terminal_id: "t1".into(),
+            scrollback: None,
+        };
+        assert_eq!(
+            serde_json::to_value(&plain).unwrap(),
+            serde_json::json!({ "action": "read_content", "terminal_id": "t1" })
+        );
+        let zero = r#"{"action":"read_content","terminal_id":"t1","scrollback":0}"#;
+        assert!(serde_json::from_str::<ActionRequest>(zero).is_err());
     }
 
     #[test]
@@ -3846,6 +4445,7 @@ mod tests {
         assert_eq!(focus.target_window(), Some("main"));
 
         let create = ActionRequest::CreateTerminal {
+            start_page: false,
             project_id: "p1".into(),
         };
         assert_eq!(create.target_window(), None);
@@ -3857,6 +4457,81 @@ mod tests {
             window: None,
         };
         assert_eq!(show.target_window(), None);
+
+        let layout = ActionRequest::SetProjectLayout {
+            mode: ProjectLayoutMode::Grid,
+            window: Some("main".into()),
+        };
+        assert_eq!(layout.target_window(), Some("main"));
+
+        let lanes = ActionRequest::SetStatusLanes {
+            project_id: "p1".into(),
+            on: true,
+            window: Some("main".into()),
+        };
+        assert_eq!(lanes.target_window(), Some("main"));
+
+        let overview = ActionRequest::SetOverviewStatusLanes {
+            on: true,
+            window: Some("main".into()),
+        };
+        assert_eq!(overview.target_window(), Some("main"));
+    }
+
+    #[test]
+    fn set_overview_status_lanes_wire_shape() {
+        let action: ActionRequest =
+            serde_json::from_str(r#"{"action":"set_overview_status_lanes","on":true}"#).unwrap();
+        assert!(matches!(
+            action,
+            ActionRequest::SetOverviewStatusLanes {
+                on: true,
+                window: None
+            }
+        ));
+        assert!(
+            serde_json::from_str::<ActionRequest>(r#"{"action":"set_overview_status_lanes"}"#)
+                .is_err(),
+            "on is required: a lanes request always says which way"
+        );
+    }
+
+    #[test]
+    fn set_status_lanes_wire_shape() {
+        let action: ActionRequest =
+            serde_json::from_str(r#"{"action":"set_status_lanes","project_id":"p1","on":false}"#)
+                .unwrap();
+        assert!(matches!(
+            action,
+            ActionRequest::SetStatusLanes { ref project_id, on: false, window: None }
+                if project_id == "p1"
+        ));
+        assert!(
+            serde_json::from_str::<ActionRequest>(
+                r#"{"action":"set_status_lanes","project_id":"p1"}"#
+            )
+            .is_err(),
+            "on is required: a lanes request always says which way"
+        );
+    }
+
+    #[test]
+    fn set_project_layout_wire_shape() {
+        let action: ActionRequest =
+            serde_json::from_str(r#"{"action":"set_project_layout","mode":"grid"}"#).unwrap();
+        assert!(matches!(
+            action,
+            ActionRequest::SetProjectLayout {
+                mode: ProjectLayoutMode::Grid,
+                window: None
+            }
+        ));
+        assert!(
+            serde_json::from_str::<ActionRequest>(
+                r#"{"action":"set_project_layout","mode":"diagonal"}"#
+            )
+            .is_err()
+        );
     }
 
     #[test]

@@ -9,6 +9,7 @@
 //! | [`branch`]   | list / checkout / create / delete / push branches, rebase, merge, stash, per-file stage |
 //! | [`status`]   | working-tree status, diff stats, HEAD/branch reads, ahead/behind |
 //! | `diff_memo`  | private: per-file diff counts remembered across status walks |
+//! | `range_memo` | private: ahead/behind and unpushed counts remembered per pair of commit ids |
 //! | [`ci`]       | GitHub PR info + CI check aggregation |
 //! | [`pull_requests`] | open PRs offered as worktree sources, searchable |
 //! | [`github`]   | GitHub base-repo resolution, token cache, REST/GraphQL client |
@@ -31,6 +32,7 @@ pub(crate) mod github;
 pub mod init;
 pub mod paths;
 pub mod pull_requests;
+mod range_memo;
 pub mod status;
 pub mod upstream;
 pub mod worktree;
@@ -65,16 +67,19 @@ pub use paths::{
 };
 pub use pull_requests::list_pull_requests;
 pub use status::{
-    DirtyCheck, HeadSnapshot, StatusFetch, apply_pr_base, count_ahead_behind,
-    count_ahead_behind_vs, count_unpushed_commits, get_current_branch, get_head_sha,
-    get_head_snapshot, get_status, has_uncommitted_changes, uncommitted_changes,
+    DirtyCheck, HeadSnapshot, IndexStamp, RepoPollSnapshot, StatusFetch, apply_pr_base,
+    count_ahead_behind, count_ahead_behind_vs, count_unpushed_commits, get_current_branch,
+    get_head_sha, get_head_snapshot, get_repo_poll_snapshot, get_status, has_uncommitted_changes,
+    uncommitted_changes,
 };
-pub(crate) use status::{untracked_line_count, worktree_diff};
+pub(crate) use status::{read_worktree_blob, untracked_line_count, worktree_diff};
 pub use worktree::{
-    OrphanedWorktree, VerifiedWorktree, create_worktree, create_worktree_with_start_point,
-    fetch_and_fast_forward, list_git_worktrees, list_linked_worktree_paths, move_worktree,
-    remove_orphaned_worktree, remove_worktree, remove_worktree_fast,
-    try_list_linked_worktree_paths, verify_linked_worktree_fresh, verify_orphaned_worktree,
+    BranchInUse, LinkedWorktreeCheckout, OrphanedWorktree, VerifiedWorktree, WorktreeBranch,
+    branch_in_use, create_worktree, create_worktree_with_start_point, fetch_and_fast_forward,
+    linked_worktree_checkout, list_git_worktrees, list_linked_git_worktrees,
+    list_linked_worktree_paths, move_worktree, remove_orphaned_worktree, remove_worktree,
+    remove_worktree_fast, try_list_linked_worktree_paths, verify_linked_worktree_fresh,
+    verify_orphaned_worktree,
 };
 
 /// Build a `git` command for an operation that talks to a remote.
@@ -162,6 +167,7 @@ pub(crate) mod test_support {
                 .expect("git command failed")
         };
         r(&["init", "-b", "main"]);
+        git_in(&repo, &["config", "core.autocrlf", "false"]);
         std::fs::write(repo.join("file.txt"), "x").unwrap();
         r(&["add", "."]);
         r(&["-c", "commit.gpgsign=false", "commit", "-m", "init"]);
@@ -171,6 +177,10 @@ pub(crate) mod test_support {
     /// Run a git command in `repo`, asserting success.
     pub(crate) fn git_in(repo: &Path, args: &[&str]) {
         let status = std::process::Command::new("git")
+            // Never sign fixture commits: a global `commit.gpgsign = true`
+            // sends every parallel test through one gpg-agent, which fails
+            // some of them.
+            .args(["-c", "commit.gpgsign=false"])
             .args(args)
             .current_dir(repo)
             .env("GIT_AUTHOR_NAME", "test")
@@ -197,6 +207,30 @@ pub(crate) mod test_support {
         git_in(&repo, &["remote", "add", "origin", remote_str]);
         git_in(&repo, &["push", "-q", "origin", "main"]);
         (tmp, repo, remote_tmp)
+    }
+
+    /// Runs `f` on its own thread and fails the test if it does not finish in
+    /// time: reading a device or a FIFO in the worktree never ends.
+    #[cfg(unix)]
+    pub(crate) fn within_seconds<T: Send + 'static>(
+        secs: u64,
+        f: impl FnOnce() -> T + Send + 'static,
+    ) -> T {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(f());
+        });
+        rx.recv_timeout(std::time::Duration::from_secs(secs))
+            .expect("did not finish: it read a device or a FIFO in the worktree")
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn make_fifo(path: &Path) {
+        let status = std::process::Command::new("mkfifo")
+            .arg(path)
+            .status()
+            .expect("run mkfifo");
+        assert!(status.success(), "mkfifo {}", path.display());
     }
 }
 

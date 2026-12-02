@@ -7,12 +7,14 @@ license = "MIT"
 
 [dependencies]
 okena-core = { path = "../okena-core" }
+# The pool's values in the desktop status bar's words.
+okena-agent-usage = { path = "../okena-agent-usage" }
 # For `project clone`'s client-side directory-name derivation (already in the
 # dependency graph via okena-workspace).
 okena-git = { path = "../okena-git" }
 okena-transport = { path = "../okena-transport", features = ["client", "blocking-http"] }
-okena-workspace = { path = "../okena-workspace" }
-okena-remote-server = { path = "../okena-remote-server" }
+okena-workspace = { path = "../okena-workspace", default-features = false }
+okena-remote-server = { path = "../okena-remote-server", default-features = false }
 okena-ext-updater = { path = "../okena-ext-updater", default-features = false }
 
 # CLI argument parsing (agent-friendly command surface)
@@ -25,6 +27,8 @@ reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 base64 = "0.22"
+# Path and query values of the Claude remote routes.
+percent-encoding = "2.3"
 rand = "0.8"
 uuid = { version = "1.10", features = ["v4"] }
 dirs = "5.0"

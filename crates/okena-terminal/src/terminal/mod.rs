@@ -12,9 +12,13 @@ use std::time::Instant;
 
 mod ansi_snapshot;
 mod app_version;
+mod archive;
 mod child_processes;
+#[cfg(target_os = "linux")]
+pub(crate) use child_processes::linux_children;
 mod composition;
 mod event_listener;
+mod history_selection;
 mod idle;
 mod io;
 mod links;
@@ -22,12 +26,14 @@ mod meta;
 mod modes;
 mod mouse;
 mod osc_sidecar;
+mod program_status;
 mod prompt_jump;
 mod prompt_marks;
 mod render;
 mod resize;
 mod resize_authority;
 mod scroll;
+mod scrollback;
 mod search;
 mod selection;
 mod transport;
@@ -38,7 +44,9 @@ mod url_detect;
 mod tests;
 
 pub use app_version::set_app_version;
-pub use child_processes::{foreground_command, has_child_processes};
+pub use child_processes::{
+    foreground_command, has_child_processes, has_no_child_processes, process_name,
+};
 pub use event_listener::set_process_palette;
 pub use links::UrlScanCache;
 pub use modes::TerminalModeState;
@@ -47,18 +55,21 @@ pub use resize_authority::{
     claim_resize_authority_remote_owner, is_resize_authority_local, release_remote_resize_owner,
     resize_authority_snapshot,
 };
+pub use scrollback::{HistoryView, LIVE_HISTORY_LINES};
 pub use transport::TerminalTransport;
 pub use types::{
-    AppCursorShape, ClipboardReadResponder, DEFAULT_SCROLLBACK_LINES, DetectedLink, PromptMark,
-    PromptMarkKind, ResizeState, SelectionState, TerminalOptions, TerminalProgress,
-    TerminalProgressState, TerminalSize, process_scrollback_lines, set_process_scrollback_lines,
+    AppCursorShape, ClipboardReadResponder, DEFAULT_SCROLLBACK_LINES, DetectedLink,
+    MAX_SCROLLBACK_LINES, MIN_SCROLLBACK_LINES, PromptMark, PromptMarkKind, ResizeState,
+    SelectionState, TerminalOptions, TerminalProgress, TerminalProgressState, TerminalSize,
+    process_scrollback_lines, scrollback_memory_bytes, set_process_scrollback_lines,
 };
 
 pub use osc_sidecar::TerminalNotification;
 
-use event_listener::{ClipboardQueues, CurrentState, ZedEventListener};
+use event_listener::{ClipboardQueues, CurrentState, SharedTitle, ZedEventListener};
 use osc_sidecar::OscSidecar;
 use prompt_marks::{PromptSidecar, PromptTracker};
+use scrollback::Scrollback;
 use types::FocusReportState;
 
 #[derive(Debug, Clone, Copy)]
@@ -66,6 +77,13 @@ pub(super) struct InputRepaintRequest {
     after_output_epoch: u64,
     expires_at: Instant,
 }
+
+/// The cursor and the one line changed besides the cursor cell, if any, with
+/// that row's number of non-blank cells.
+pub(super) type RewriteFrame = (
+    alacritty_terminal::index::Point,
+    Option<(alacritty_terminal::term::LineDamageBounds, usize)>,
+);
 
 /// A terminal instance wrapping alacritty_terminal
 /// Terminal emulator state.
@@ -121,6 +139,10 @@ pub struct Terminal {
     /// and the resize debounce timer.
     pub(super) transport: Arc<dyn TerminalTransport>,
 
+    /// History rows kept in the grid before older ones are archived.
+    /// Immutable; [`LIVE_HISTORY_LINES`] outside tests.
+    live_history_lines: usize,
+
     /// Initial working directory passed at creation time. Immutable.
     /// Used as fallback when the shell has not yet reported its cwd via OSC 7.
     pub(super) initial_cwd: String,
@@ -140,6 +162,11 @@ pub struct Terminal {
     /// and `drain_pending_output`. GPUI thread only.
     pub(super) processor: Mutex<Processor>,
 
+    /// History older than the grid's live rows, compressed, plus the scroll
+    /// position and selection on the history-wide line numbering. Always
+    /// locked after `term`. GPUI thread only.
+    scrollback: Mutex<Scrollback>,
+
     /// Mouse/keyboard selection state. GPUI thread only (selection start,
     /// update, finish, cancel — all driven by UI events).
     pub(super) selection_state: Mutex<SelectionState>,
@@ -154,9 +181,9 @@ pub struct Terminal {
 
     /// Terminal title set by OSC 0/1/2 sequences. `Arc` shared with
     /// `ZedEventListener` (which lives inside `Term`): the listener writes
-    /// on title-change events during `process_output`, and the GPUI render
-    /// path reads via `get_title`. Both happen on the GPUI thread.
-    pub(super) title: Arc<Mutex<Option<String>>>,
+    /// on title-change events during `process_output`; `title()` and
+    /// `title_stamp()` read it. Both happen on the GPUI thread.
+    pub(super) title: Arc<SharedTitle>,
 
     /// Bell notification flag. `Arc` shared with `ZedEventListener`: set on
     /// BEL during `process_output`, cleared by the render path on focus.
@@ -168,6 +195,12 @@ pub struct Terminal {
     /// to false) by the PTY event loop so a bell raises a desktop notification
     /// exactly once instead of on every batch while `has_bell` stays set.
     pub(super) bell_pending: Arc<AtomicBool>,
+
+    /// Unix millis of the last bell / desktop notification the daemon's PTY
+    /// loop drained, 0 when none yet. Published in the state so clients that
+    /// do not stream this terminal can still flag it.
+    pub(super) last_bell_at: AtomicU64,
+    pub(super) last_notification_at: AtomicU64,
 
     /// "The user marked this pane unread by hand" flag. Holds `has_bell`
     /// against the render path's clear-on-focus, so marking the pane you are
@@ -288,6 +321,11 @@ pub struct Terminal {
     /// GPUI thread only.
     pub(super) prompt_jump_index: Mutex<Option<usize>>,
 
+    /// The cursor and the one changed line at the previous
+    /// `take_single_line_rewrite`, or `None` when that output was not a
+    /// candidate rewrite. Host reactor thread only.
+    pub(super) previous_rewrite: Mutex<Option<RewriteFrame>>,
+
     /// Reverse index into the current list of prompts that produced a
     /// non-zero exit code (0 = newest failure). `Some` while the user is
     /// walking through failed commands with
@@ -365,6 +403,15 @@ pub struct Terminal {
     /// content hasn't changed. GPUI thread only (despite being atomic —
     /// the atomic avoids locking, not cross-thread access).
     pub(super) content_generation: AtomicU64,
+
+    /// Output batches with no content commands (titles, unfinished escapes,
+    /// or input ignored by the parser).
+    /// Subtracted from content_generation for activity-driven content repaints;
+    /// the original generation still drives notifications and activity delivery.
+    /// Access both counters only on the same owning reactor thread: GPUI for
+    /// desktop mirrors, the daemon reactor for its terminals. Atomic storage
+    /// does not make the derived pair safe to read on a background thread.
+    pub(super) non_content_output_generations: AtomicU64,
 
     /// Latest broadcaster sequence incorporated into the terminal model.
     pub(super) processed_output_sequence: AtomicU64,
@@ -448,18 +495,16 @@ impl Terminal {
             // (off by default). The actual security gate lives in Okena, not
             // here — alacritty just hands us the request.
             osc52: alacritty_terminal::term::Osc52::CopyPaste,
-            // Scrollback depth. alacritty's default is 10 000 lines, which at
-            // ~24 bytes per cell costs ~50 MB per fully-scrolled 200-column
-            // terminal — doubled, because the daemon and every client mirror
-            // keep their own grid. Honor the user's `scrollback_lines` setting
-            // instead of silently ignoring it.
+            // The grid may hold the whole scrollback, so one burst of output
+            // larger than the live rows loses nothing before it is archived;
+            // `Scrollback::drain` brings it back to the live rows right after.
             scrolling_history: options.scrollback_lines as usize,
             ..TermConfig::default()
         };
         let term_size = TermSize::new(size.cols as usize, size.rows as usize);
 
         // Create shared storage for OSC sequence handling and bell
-        let title = Arc::new(Mutex::new(None));
+        let title = Arc::new(SharedTitle::default());
         let has_bell = Arc::new(Mutex::new(false));
         let bell_pending = Arc::new(AtomicBool::new(false));
         let pending_clipboard = Arc::new(Mutex::new(Vec::new()));
@@ -510,6 +555,10 @@ impl Terminal {
 
         Self {
             term: Arc::new(Mutex::new(term)),
+            scrollback: Mutex::new(Scrollback::new(
+                options.scrollback_lines as usize,
+                options.live_history_lines,
+            )),
             processor: Mutex::new(processor),
             terminal_id,
             resize_state,
@@ -520,6 +569,8 @@ impl Terminal {
             title,
             has_bell,
             bell_pending,
+            last_bell_at: AtomicU64::new(0),
+            last_notification_at: AtomicU64::new(0),
             manual_unread: AtomicBool::new(false),
             has_notification: AtomicBool::new(false),
             pending_clipboard,
@@ -532,8 +583,10 @@ impl Terminal {
             input_repaint_request: Mutex::new(None),
             dirty: AtomicBool::new(false),
             content_generation: AtomicU64::new(0),
+            non_content_output_generations: AtomicU64::new(0),
             processed_output_sequence: AtomicU64::new(0),
             initial_cwd,
+            live_history_lines: options.live_history_lines,
             reported_cwd,
             pending_notifications,
             progress,
@@ -548,6 +601,7 @@ impl Terminal {
             prompt_tracker: Mutex::new(PromptTracker::new()),
             command_finished_pending: AtomicBool::new(false),
             prompt_jump_index: Mutex::new(None),
+            previous_rewrite: Mutex::new(None),
             failed_jump_index: Mutex::new(None),
             last_output_time: Arc::new(Mutex::new(Instant::now())),
             shell_pid: Mutex::new(None),
@@ -559,14 +613,14 @@ impl Terminal {
         }
     }
 
-    /// Resize the scrollback buffer of a live terminal.
+    /// Resize the scrollback of a live terminal.
     ///
-    /// Shrinking drops the excess history immediately (alacritty's
-    /// `Grid::update_history` calls `Storage::shrink_lines`, which frees the
-    /// row allocations once more than one batch is spare); growing only raises
-    /// the cap, with rows allocated on demand. Used both when the user edits
-    /// `scrollback_lines` and when a project is hidden in every window, where
-    /// the client mirror does not need to hold history it cannot show.
+    /// Shrinking drops the oldest history at once: archived rows first, then
+    /// grid rows (alacritty's `Grid::update_history` frees row allocations
+    /// once more than one batch is spare); growing only raises the cap. Used
+    /// both when the user edits `scrollback_lines` and when a project is
+    /// hidden in every window, where the client mirror does not need history
+    /// it cannot show.
     ///
     /// Only the *active* grid is updated, matching alacritty: a terminal
     /// currently in the alternate screen keeps its primary-grid history until
@@ -580,19 +634,17 @@ impl Terminal {
         let updated = config.clone();
         drop(config);
 
-        use alacritty_terminal::grid::Dimensions;
         let mut term = self.term.lock();
-        let before = term.grid().history_size();
+        let mut scrollback = self.scrollback.lock();
         term.set_options(updated);
-        let after = term.grid().history_size();
+        scrollback.set_total_lines(lines as usize, self.live_history_lines);
+        scrollback.drain(&mut term);
+        let topmost = -(scrollback.history_size(&term) as i32);
+        drop(scrollback);
         drop(term);
 
-        // Prompt marks are stored relative to the grid's top; dropping history
-        // rows invalidates the ones that fell off. `on_history_changed` only
-        // handles growth (it shifts marks down), so prune explicitly here.
-        if after < before {
-            self.prompt_tracker.lock().drop_marks_above(after);
-        }
+        // Prompt marks above the remaining history have no row any more.
+        self.prompt_tracker.lock().drop_marks_above(topmost);
     }
 
     /// The scrollback depth currently configured for this terminal.

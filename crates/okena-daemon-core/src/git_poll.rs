@@ -1,15 +1,19 @@
 //! GPUI-free git-status polling for the headless daemon.
 //!
 //! Projects in a client's declared viewport (`SetVisibleProjects`), or owning a
-//! terminal streamed by a client that never declared one, stay on the
-//! responsive tier: HEAD every 250ms and full status every 5s. A declared
-//! viewport is the whole truth for that client — the desktop subscribes to
-//! every terminal it mirrors, so its subscriptions say nothing about what is
-//! on screen — and any declared viewport supersedes the workspace's own window
-//! state: visibility is client-owned (`window-layout.json`), so the daemon's
-//! copy is a stale legacy set, consulted only while nobody has declared one.
-//! Everything else uses bounded fallback cadences (2s HEAD, 30s full status).
-//! Explicit actions and detected HEAD changes still trigger an immediate
+//! terminal streamed by a client that never declared one, are *visible*: HEAD
+//! and index every 250ms. A declared viewport is the whole truth for that
+//! client — the desktop subscribes to every terminal it mirrors, so its
+//! subscriptions say nothing about what is on screen — and any declared
+//! viewport supersedes the workspace's own window state: visibility is
+//! client-owned (`window-layout.json`), so the daemon's copy is a stale legacy
+//! set, consulted only while nobody has declared one. Everything else has its
+//! HEAD and index read every 2s.
+//!
+//! A full status walk stats the whole worktree, so it runs only where a status
+//! can have moved: see [`crate::git_poll_schedule`] (5s while a visible project
+//! is active, 30s while it is idle, hidden projects on a change signal or every
+//! 5 min). Explicit actions and detected HEAD changes still trigger an immediate
 //! targeted refresh. Cached statuses for projects not selected in a cycle
 //! remain published, so tiering changes freshness rather than visibility.
 //!
@@ -60,6 +64,7 @@
 //! rate-limit gate.
 
 use std::collections::{HashMap, HashSet};
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::Path;
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
@@ -70,17 +75,17 @@ use okena_core::harness::TrackedPullRequest;
 use okena_core::process::{Lane, with_lane};
 use okena_core::session_assets::{normalize_url, same_url};
 use okena_git::repository::{CiFetch, PrFetch, RepoPrsFetch};
-use okena_git::{self as git, GitStatus, HeadSnapshot};
+use okena_git::{self as git, GitStatus, HeadSnapshot, IndexStamp};
+use okena_terminal::TerminalsRegistry;
 use okena_workspace::state::Workspace;
 use parking_lot::Mutex;
 use tokio::sync::{Semaphore, mpsc, watch};
 
+use crate::git_poll_schedule::{LocalWalkSchedule, OutputFingerprints};
 use crate::workspace_cx::DaemonWorkspaceCx;
 
-/// Responsive full-status cadence for projects on the responsive tier.
+/// Full-status cycle length; [`crate::git_poll_schedule`] counts in cycles.
 const GIT_POLL_INTERVAL: Duration = Duration::from_secs(5);
-/// Hidden projects receive a full fallback scan every 6 responsive cycles (30s).
-const HIDDEN_GIT_POLL_EVERY_N_CYCLES: u64 = 6;
 /// Responsive HEAD cadence for projects on the responsive tier.
 const HEAD_POLL_INTERVAL: Duration = Duration::from_millis(250);
 /// Hidden projects receive a cheap HEAD fallback scan every 8 ticks (2s).
@@ -263,28 +268,6 @@ fn streaming_project_ids(
     relevant
 }
 
-fn select_status_poll_ids(
-    active_ids: &HashSet<String>,
-    relevant_ids: &HashSet<String>,
-    forced_ids: &HashSet<String>,
-    newly_relevant_ids: &HashSet<String>,
-    cadence_due: bool,
-    poll_hidden: bool,
-) -> HashSet<String> {
-    if poll_hidden {
-        return active_ids.clone();
-    }
-
-    let mut selected = HashSet::new();
-    if cadence_due {
-        selected.extend(relevant_ids.iter().cloned());
-    }
-    selected.extend(forced_ids.iter().cloned());
-    selected.extend(newly_relevant_ids.iter().cloned());
-    selected.retain(|id| active_ids.contains(id));
-    selected
-}
-
 fn merge_status_results(
     previous: &HashMap<String, GitStatus>,
     active_ids: &HashSet<String>,
@@ -305,15 +288,19 @@ fn merge_status_results(
     merged
 }
 
-/// Poll only each repository's symbolic HEAD and commit id, waking the full
-/// status loop when either changes. This never reads the index or worktree.
+/// Poll only each repository's symbolic HEAD, commit id and index stat, never
+/// the worktree. A moved HEAD wakes the full status loop for an immediate
+/// refresh; a rewritten index is reported on `index_change_tx` as a change
+/// signal for the walk schedule.
 pub async fn run_git_head_poll(
     workspace: Arc<Mutex<Workspace>>,
     remote_subscribed_terminals: Arc<RwLock<HashMap<u64, HashSet<String>>>>,
     remote_visible_projects: Arc<RwLock<HashMap<u64, HashSet<String>>>>,
     trigger_tx: mpsc::UnboundedSender<GitPollTrigger>,
+    index_change_tx: mpsc::UnboundedSender<String>,
 ) {
     let mut previous = HashMap::<String, HeadSnapshot>::new();
+    let mut previous_index = HashMap::<String, Option<IndexStamp>>::new();
     let mut tick = 0u64;
     let mut interval = tokio::time::interval(HEAD_POLL_INTERVAL);
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -349,20 +336,31 @@ pub async fn run_git_head_poll(
             projects
                 .into_iter()
                 .filter_map(|(id, path)| {
-                    with_lane(Lane::Poll, || git::get_head_snapshot(Path::new(&path)))
+                    with_lane(Lane::Poll, || git::get_repo_poll_snapshot(Path::new(&path)))
                         .map(|snapshot| (id, snapshot))
                 })
-                .collect()
+                .collect::<Vec<_>>()
         })
         .await;
         let Ok(snapshots) = snapshots else {
             log::warn!("git HEAD poll task panicked");
             continue;
         };
+        let mut heads = HashMap::with_capacity(snapshots.len());
+        let mut indexes = HashMap::with_capacity(snapshots.len());
+        for (id, snapshot) in snapshots {
+            indexes.insert(id.clone(), snapshot.index);
+            heads.insert(id, snapshot.head);
+        }
 
         // `active_ids` deliberately includes unsampled hidden projects so their
         // prior snapshots survive fast-tier ticks and later changes are detected.
-        for id in update_head_snapshots(&mut previous, &active_ids, snapshots) {
+        for id in update_head_snapshots(&mut previous_index, &active_ids, indexes) {
+            if index_change_tx.send(id).is_err() {
+                return;
+            }
+        }
+        for id in update_head_snapshots(&mut previous, &active_ids, heads) {
             if trigger_tx.send(GitPollTrigger::head_change(id)).is_err() {
                 return;
             }
@@ -720,7 +718,6 @@ fn apply_github_result(
     ci_checks: &mut HashMap<String, Option<git::CiCheckSummary>>,
     last: &mut HashMap<String, GitStatus>,
     git_status_tx: &watch::Sender<HashMap<String, ApiGitStatus>>,
-    state_version: &watch::Sender<u64>,
 ) {
     let GithubPollResult {
         head_generations,
@@ -787,7 +784,15 @@ fn apply_github_result(
         status.pr_info = pr_infos.get(id).cloned().flatten();
         status.ci_checks = ci_checks.get(id).cloned().flatten();
     }
-    publish(last, &enriched, git_status_tx, state_version);
+    publish(last, &enriched, git_status_tx);
+}
+
+/// Change signals for the walk schedule besides HEAD triggers.
+pub struct GitChangeSignals {
+    /// Read for terminal output: each terminal's content generation.
+    pub terminals: TerminalsRegistry,
+    /// Index rewrites reported by [`run_git_head_poll`].
+    pub index_change_rx: mpsc::UnboundedReceiver<String>,
 }
 
 /// Schedule key of a removed worktree's PR. Keyed by URL, so two sessions
@@ -810,6 +815,10 @@ const REMOVED_BRANCH_LOOKUP_ATTEMPTS: u32 = 5;
 /// How often a hidden linked worktree whose PR is merged or closed is checked
 /// for a PR replacing it (~10 minutes).
 const FINISHED_LINKED_PR_EVERY_N_CYCLES: u64 = 120;
+
+/// How often a project's remote (its repo key) is re-read, in 5 s status
+/// cycles: once on first sight, then about every 5 minutes.
+const REPO_KEY_REFRESH_EVERY_N_CYCLES: u64 = 60;
 
 /// A worktree linked to an agent session's task.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1630,7 +1639,6 @@ fn apply_repo_prs_result(
     repo_prs: &mut HashMap<String, Option<Vec<git::RepoPullRequest>>>,
     last: &mut HashMap<String, GitStatus>,
     git_status_tx: &watch::Sender<HashMap<String, ApiGitStatus>>,
-    state_version: &watch::Sender<u64>,
 ) {
     let Some(repo) = key.strip_prefix(REPO_PRS_KEY_PREFIX) else {
         return;
@@ -1655,7 +1663,7 @@ fn apply_repo_prs_result(
     for (id, status) in &mut enriched {
         status.repo_pull_requests = repo_list_for(id, repo_keys, repo_prs);
     }
-    publish(last, &enriched, git_status_tx, state_version);
+    publish(last, &enriched, git_status_tx);
 }
 
 /// Run the daemon git-status poll loop until the server is gone: every `watch`
@@ -1665,24 +1673,31 @@ fn apply_repo_prs_result(
 /// Each cycle snapshots all local projects and their current relevance, selects
 /// only due or explicitly triggered repositories, and runs their gix work on the
 /// blocking pool. Results merge into the prior cache so skipped hidden projects
-/// remain published. The independent wall-clock interval keeps 5s/30s deadlines
-/// stable even when targeted triggers wake the loop between cadence ticks.
+/// remain published. The independent wall-clock interval keeps the schedule's
+/// cycles stable even when targeted triggers wake the loop between cadence ticks.
 /// PR/CI lookups retain their existing visible-project adaptive cadence.
 ///
 /// `workspace_tick` is for the one thing this loop writes back: the open PRs
 /// of removed worktrees, which sessions keep until they close.
 ///
-/// Bumps `state_version` on a real change so a snapshot/broadcast observer can
-/// react; the *primary* output is the `git_status_tx` watch.
+/// Publishes into the `git_status_tx` watch only. Remote clients get git status
+/// as its own `git_status_changed` message and patch their copy of the state, so
+/// a git change does not bump `state_version` (which would make every client
+/// refetch the whole state).
+#[allow(clippy::too_many_arguments)]
 pub async fn run_git_poll(
     workspace: Arc<Mutex<Workspace>>,
     git_status_tx: Arc<watch::Sender<HashMap<String, ApiGitStatus>>>,
-    state_version: watch::Sender<u64>,
     workspace_tick: watch::Sender<u64>,
     remote_subscribed_terminals: Arc<RwLock<HashMap<u64, HashSet<String>>>>,
     remote_visible_projects: Arc<RwLock<HashMap<u64, HashSet<String>>>>,
     mut trigger_rx: mpsc::UnboundedReceiver<GitPollTrigger>,
+    signals: GitChangeSignals,
 ) {
+    let GitChangeSignals {
+        terminals,
+        mut index_change_rx,
+    } = signals;
     // Last-published per-project statuses, kept across cycles so we only
     // re-broadcast + bump on real change. Keyed by the richer `GitStatus`
     // (which derives `PartialEq`) — the GUI's `commit_statuses` compares the
@@ -1727,6 +1742,8 @@ pub async fn run_git_poll(
     // repository's open PRs, by that key.
     let mut repo_keys: HashMap<String, Option<String>> = HashMap::new();
     let mut repo_prs: HashMap<String, Option<Vec<git::RepoPullRequest>>> = HashMap::new();
+    let mut walk_schedule = LocalWalkSchedule::default();
+    let mut output_fingerprints = OutputFingerprints::default();
     let (github_result_tx, mut github_result_rx) = mpsc::unbounded_channel();
     // Consume `interval`'s immediate first tick. Subsequent ticks stay anchored
     // to wall time, so targeted wakes cannot postpone periodic refreshes.
@@ -1752,7 +1769,7 @@ pub async fn run_git_poll(
         );
 
         // ── 1. Snapshot relevance and choose this cycle's local work ─────────
-        let (projects, visible_ids, streaming_ids, links, tracked_prs) = {
+        let (projects, visible_ids, streaming_ids, links, tracked_prs, project_terminals) = {
             let workspace = workspace.lock();
             let visible = visible_project_ids(&workspace, &remote_visible_projects);
             let streaming = streaming_project_ids(
@@ -1765,12 +1782,22 @@ pub async fn run_git_poll(
                 .iter()
                 .map(|project| (project.id.clone(), project.path.clone()))
                 .collect();
+            // Only read on cadence ticks: that is when the schedule decides.
+            let project_terminals: Vec<(String, Vec<String>)> = if cadence_due {
+                projects
+                    .iter()
+                    .map(|(id, _)| (id.clone(), workspace.all_terminal_ids_for_project(id)))
+                    .collect()
+            } else {
+                Vec::new()
+            };
             (
                 projects,
                 visible,
                 streaming,
                 session_links(&workspace),
                 tracked_pr_polls(&workspace),
+                project_terminals,
             )
         };
         let active_ids: HashSet<String> = projects.iter().map(|(id, _)| id.clone()).collect();
@@ -1860,22 +1887,35 @@ pub async fn run_git_poll(
             .collect();
         schedule.retain(&scheduled_ids);
         tracked_failures.retain(|key, _| scheduled_ids.contains(key));
+        walk_schedule.retain(&active_ids);
+
+        // Change signals: a moved HEAD, a rewritten index, terminal output.
+        for id in &trigger_acc.head_change_ids {
+            walk_schedule.note_signal(id, cycle);
+        }
+        while let Ok(id) = index_change_rx.try_recv() {
+            walk_schedule.note_signal(&id, cycle);
+        }
+        if cadence_due {
+            let fingerprints = output_fingerprints_by_project(&terminals, project_terminals);
+            for id in output_fingerprints.changed(fingerprints) {
+                walk_schedule.note_signal(&id, cycle);
+            }
+        }
 
         let newly_relevant_ids: HashSet<String> = streaming_ids
             .difference(&known_streaming_ids)
             .cloned()
             .collect();
         known_streaming_ids = streaming_ids.clone();
-        let forced_local_ids = trigger_acc.local_status_ids();
-        let poll_hidden =
-            cycle == 0 || (cadence_due && cycle.is_multiple_of(HIDDEN_GIT_POLL_EVERY_N_CYCLES));
-        let status_poll_ids = select_status_poll_ids(
+        let mut forced_local_ids = trigger_acc.local_status_ids();
+        forced_local_ids.extend(newly_relevant_ids);
+        let status_poll_ids = walk_schedule.select(
             &active_ids,
             &streaming_ids,
             &forced_local_ids,
-            &newly_relevant_ids,
+            cycle,
             cadence_due,
-            poll_hidden,
         );
 
         // Explicit actions steer the GitHub schedule: a branch switch invalidates
@@ -1897,8 +1937,10 @@ pub async fn run_git_poll(
         {
             let id = id.clone();
             let path = path.clone();
-            // A remote rarely changes: read once, then with the hidden sweep.
-            let resolve_repo = poll_hidden || !repo_keys.contains_key(&id);
+            // A remote rarely changes: read once, then every
+            // REPO_KEY_REFRESH_EVERY_N_CYCLES cadence cycles (~5 min).
+            let resolve_repo = (cadence_due && cycle.is_multiple_of(REPO_KEY_REFRESH_EVERY_N_CYCLES))
+                || !repo_keys.contains_key(&id);
             let status = tokio::task::spawn_blocking(move || {
                 with_lane(Lane::Poll, || {
                     let path = Path::new(&path);
@@ -1911,6 +1953,7 @@ pub async fn run_git_poll(
             .await;
             match status {
                 Ok((Some(mut status), repo)) => {
+                    walk_schedule.note_walked(&id, cycle);
                     if let Some(repo) = repo {
                         repo_keys.insert(id.clone(), repo);
                     }
@@ -1922,6 +1965,7 @@ pub async fn run_git_poll(
                     attempted.insert(id, Some(status));
                 }
                 Ok((None, _)) => {
+                    walk_schedule.note_walked(&id, cycle);
                     repo_keys.remove(&id);
                     attempted.insert(id, None);
                 }
@@ -1956,16 +2000,9 @@ pub async fn run_git_poll(
         // git status comes from gix (fast, in-process); PR/CI come from the GitHub
         // API (network, and can stall). Publishing here means a stuck request can
         // never block the branch/diff badge from appearing.
-        publish(&mut last, &new_statuses, &git_status_tx, &state_version);
-
-        // Stop once the server is down: no `watch` receiver left AND no one left
-        // to send triggers. Receivers alone are not enough — none exists until
-        // the first client subscribes, and the first cycle routinely finishes
-        // before that, which used to end polling for the daemon's lifetime.
-        if git_status_tx.is_closed() && trigger_rx_closed {
-            log::trace!("git poll loop exiting: no status receivers or trigger senders left");
-            return;
-        }
+        // No receiver-count exit: receivers exist only while clients are connected,
+        // so "none left" also means "none yet". The loop ends with the daemon's LocalSet.
+        publish(&mut last, &new_statuses, &git_status_tx);
 
         // ── 4. Start GitHub PR/CI fan-out without blocking local git refreshes ─
         // Only visible projects (plus anything explicitly asked for) and only
@@ -2107,7 +2144,6 @@ pub async fn run_git_poll(
                             &mut ci_checks,
                             &mut last,
                             &git_status_tx,
-                            &state_version,
                         ),
                         GithubPassMessage::TrackedPr { key, fetch } => apply_tracked_pr_result(
                             &key,
@@ -2162,7 +2198,6 @@ pub async fn run_git_poll(
                             &mut repo_prs,
                             &mut last,
                             &git_status_tx,
-                            &state_version,
                         ),
                         GithubPassMessage::Finished(ids) => {
                             for id in &ids {
@@ -2180,6 +2215,27 @@ pub async fn run_git_poll(
             }
         }
     }
+}
+
+/// Hash each project's `(terminal id, content generation)` pairs. Any output,
+/// resize or terminal opening/closing changes the hash.
+fn output_fingerprints_by_project(
+    terminals: &TerminalsRegistry,
+    project_terminals: Vec<(String, Vec<String>)>,
+) -> HashMap<String, u64> {
+    let terminals = terminals.lock();
+    project_terminals
+        .into_iter()
+        .map(|(id, terminal_ids)| {
+            let mut hasher = DefaultHasher::new();
+            for terminal_id in &terminal_ids {
+                if let Some(terminal) = terminals.get(terminal_id) {
+                    (terminal_id, terminal.content_generation()).hash(&mut hasher);
+                }
+            }
+            (id, hasher.finish())
+        })
+        .collect()
 }
 
 fn drain_git_poll_triggers(
@@ -2229,15 +2285,14 @@ fn clear_github_cache_for_ids(
     }
 }
 
-/// Broadcast the slimmed `ApiGitStatus` map into `git_status_tx` and bump
-/// `state_version`, but only on a real change. `last` holds the previously
+/// Broadcast the slimmed `ApiGitStatus` map into `git_status_tx`, but only on a
+/// real change. `last` holds the previously
 /// published richer `GitStatus` map (the GUI's `commit_statuses` change check);
 /// no-ops when `new_statuses` equals it, so re-committing the same data is free.
 fn publish(
     last: &mut HashMap<String, GitStatus>,
     new_statuses: &HashMap<String, GitStatus>,
     git_status_tx: &watch::Sender<HashMap<String, ApiGitStatus>>,
-    state_version: &watch::Sender<u64>,
 ) {
     if new_statuses == last {
         return;
@@ -2246,7 +2301,6 @@ fn publish(
     let api_statuses: HashMap<String, ApiGitStatus> =
         last.iter().map(|(id, s)| (id.clone(), to_api(s))).collect();
     git_status_tx.send_replace(api_statuses);
-    state_version.send_modify(|v| *v += 1);
 }
 
 #[cfg(test)]
@@ -2254,80 +2308,33 @@ mod tests {
     use super::*;
     use crate::test_support::empty_workspace_data;
 
-    /// With no projects and no external `watch` receiver, the first cycle does
-    /// its empty snapshot, publishes nothing (unchanged), detects the closed
-    /// channel, and the loop ends — without touching any real repository or
-    /// sleeping. Exercises the snapshot → no-change → channel-closed-detection
-    /// path.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn run_git_poll_stops_when_channel_closed() {
+    /// Regression for #236: the daemon starts before any client subscribes, so
+    /// the loop must keep running while the status channel has no receivers.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn run_git_poll_keeps_running_without_status_receivers() {
         let workspace = Arc::new(Mutex::new(Workspace::new(empty_workspace_data())));
         let (tx, rx) = watch::channel(HashMap::<String, ApiGitStatus>::new());
-        let git_status_tx = Arc::new(tx);
-        let (state_version, _svrx) = watch::channel(0u64);
-
-        // Drop the only external receiver up front so the first `is_closed()`
-        // check returns immediately (no 5s sleep, deterministic).
         drop(rx);
-
         let subscribed = Arc::new(RwLock::new(HashMap::new()));
         let client_visible = Arc::new(RwLock::new(HashMap::new()));
-        // The server holds the trigger senders; it is gone, so are they.
-        let (trigger_tx, trigger_rx) = mpsc::unbounded_channel();
-        drop(trigger_tx);
-        run_git_poll(
-            workspace,
-            git_status_tx.clone(),
-            state_version,
-            watch::Sender::new(0),
-            subscribed,
-            client_visible,
-            trigger_rx,
-        )
-        .await;
+        let (_trigger_tx, trigger_rx) = mpsc::unbounded_channel();
+        let (_index_change_tx, index_change_rx) = mpsc::unbounded_channel();
 
-        // No projects → nothing was published; the channel holds the initial map.
-        assert!(git_status_tx.borrow().is_empty());
-    }
-
-    /// The regression: a daemon starts polling before any client has
-    /// subscribed to its statuses. With the server still up (it holds the
-    /// trigger senders), the loop must keep going rather than read "no
-    /// receivers yet" as "server gone" — which stopped git status and every
-    /// GitHub fetch for the daemon's whole lifetime.
-    #[tokio::test(start_paused = true)]
-    async fn polling_survives_a_start_with_no_client_subscribed_yet() {
-        let workspace = Arc::new(Mutex::new(Workspace::new(empty_workspace_data())));
-        let git_status_tx = Arc::new(watch::Sender::new(HashMap::<String, ApiGitStatus>::new()));
-        let (state_version, _svrx) = watch::channel(0u64);
-        let (trigger_tx, trigger_rx) = mpsc::unbounded_channel();
-        let poll = tokio::spawn(run_git_poll(
-            workspace,
-            git_status_tx.clone(),
-            state_version,
-            watch::Sender::new(0),
-            Arc::new(RwLock::new(HashMap::new())),
-            Arc::new(RwLock::new(HashMap::new())),
-            trigger_rx,
-        ));
-
-        // Several cadence cycles with no receiver: still polling.
-        for _ in 0..4 {
-            tokio::time::sleep(GIT_POLL_INTERVAL).await;
-            tokio::task::yield_now().await;
+        tokio::select! {
+            _ = run_git_poll(
+                workspace,
+                Arc::new(tx),
+                watch::Sender::new(0),
+                subscribed,
+                client_visible,
+                trigger_rx,
+                GitChangeSignals {
+                    terminals: Arc::new(Mutex::new(HashMap::new())),
+                    index_change_rx,
+                },
+            ) => panic!("git poll loop exited while no client was subscribed"),
+            _ = tokio::time::sleep(GIT_POLL_INTERVAL * 3) => {}
         }
-        assert!(
-            !poll.is_finished(),
-            "polling stopped before any client came"
-        );
-
-        // The server goes away: the loop ends on its next cycle.
-        drop(trigger_tx);
-        tokio::time::sleep(GIT_POLL_INTERVAL * 2).await;
-        tokio::time::timeout(GIT_POLL_INTERVAL * 2, poll)
-            .await
-            .expect("the loop ends once the server is gone")
-            .expect("the poll task does not panic");
     }
 
     #[test]
@@ -2417,35 +2424,6 @@ mod tests {
     }
 
     #[test]
-    fn status_poll_selection_respects_tiers_and_targeted_wakes() {
-        let active = HashSet::from(["visible".to_string(), "hidden".to_string()]);
-        let relevant = HashSet::from(["visible".to_string()]);
-        let hidden = HashSet::from(["hidden".to_string()]);
-        let empty = HashSet::new();
-
-        assert_eq!(
-            select_status_poll_ids(&active, &relevant, &empty, &empty, true, true),
-            active,
-            "startup and hidden fallback cycles scan every active project"
-        );
-        assert_eq!(
-            select_status_poll_ids(&active, &relevant, &empty, &empty, true, false),
-            relevant,
-            "ordinary cadence scans only relevant projects"
-        );
-        assert_eq!(
-            select_status_poll_ids(&active, &relevant, &hidden, &empty, false, false),
-            hidden,
-            "targeted hidden refreshes do not wait for fallback cadence"
-        );
-        assert_eq!(
-            select_status_poll_ids(&active, &empty, &empty, &hidden, false, false),
-            hidden,
-            "promotion to the relevant tier refreshes immediately"
-        );
-    }
-
-    #[test]
     fn merging_targeted_statuses_retains_unpolled_and_prunes_deleted() {
         let previous = HashMap::from([
             (
@@ -2526,15 +2504,16 @@ mod tests {
             path: "/tmp".to_string(),
             layout: Some(okena_state::LayoutNode::Terminal {
                 terminal_id: Some(terminal_id.to_string()),
+                start_page: None,
                 pending_agent_resume: None,
                 minimized: false,
                 detached: false,
                 shell_type: Default::default(),
                 zoom_level: 1.0,
                 agent: false,
-                show_name_when_inactive: false,
             }),
             terminal_names: HashMap::new(),
+            status: None,
             hidden_terminals: HashMap::new(),
             worktree_info: None,
             worktree_ids: Vec::new(),
@@ -2764,11 +2743,191 @@ mod tests {
             .insert(1, HashSet::from(["shown".to_string()]));
         let relevant = streaming_project_ids(&workspace, &subscribed, &declared);
         let newly_relevant: HashSet<String> = relevant.difference(&known).cloned().collect();
-        let empty = HashSet::new();
+        let mut walk_schedule = LocalWalkSchedule::default();
+        walk_schedule.note_walked("shown", 0);
         assert_eq!(
-            select_status_poll_ids(&active, &relevant, &empty, &newly_relevant, false, false),
+            walk_schedule.select(&active, &relevant, &newly_relevant, 1, false),
             HashSet::from(["shown".to_string()])
         );
+    }
+
+    fn git(repo: &Path, args: &[&str]) {
+        let status = std::process::Command::new("git")
+            .args(["-c", "user.name=Test", "-c", "user.email=test@example.com"])
+            .args(["-c", "commit.gpgsign=false"])
+            .args(args)
+            .current_dir(repo)
+            .status()
+            .expect("run git");
+        assert!(status.success(), "git {args:?} failed");
+    }
+
+    fn committed_repo() -> tempfile::TempDir {
+        let dir = tempfile::tempdir().expect("create temp repo");
+        git(dir.path(), &["init", "-q", "-b", "main"]);
+        std::fs::write(dir.path().join("README"), "hello\n").unwrap();
+        git(dir.path(), &["add", "README"]);
+        git(dir.path(), &["commit", "-q", "-m", "init"]);
+        dir
+    }
+
+    struct PollHarness {
+        status_rx: watch::Receiver<HashMap<String, ApiGitStatus>>,
+        terminal: Arc<okena_terminal::terminal::Terminal>,
+        index_change_tx: mpsc::UnboundedSender<String>,
+        _trigger_tx: mpsc::UnboundedSender<GitPollTrigger>,
+    }
+
+    /// Start `run_git_poll` over one hidden project "p" at `repo` owning terminal "t".
+    fn start_hidden_poll(repo: &Path) -> PollHarness {
+        let mut data = workspace_data_with_projects(&[("p", "t")]);
+        data.projects[0].path = repo.to_string_lossy().into_owned();
+        data.main_window.hidden_project_ids.insert("p".to_string());
+        let workspace = Arc::new(Mutex::new(Workspace::new(data)));
+        let terminal = Arc::new(okena_terminal::terminal::Terminal::new(
+            "t".into(),
+            okena_terminal::terminal::TerminalSize {
+                cols: 80,
+                rows: 24,
+                cell_width: 8.0,
+                cell_height: 16.0,
+            },
+            Arc::new(crate::test_support::StubTransport),
+            repo.to_string_lossy().into_owned(),
+        ));
+        let terminals: TerminalsRegistry = Arc::new(Mutex::new(HashMap::new()));
+        terminals.lock().insert("t".into(), terminal.clone());
+        let (status_tx, status_rx) = watch::channel(HashMap::new());
+        let (trigger_tx, trigger_rx) = mpsc::unbounded_channel();
+        let (index_change_tx, index_change_rx) = mpsc::unbounded_channel();
+        tokio::task::spawn_local(run_git_poll(
+            workspace,
+            Arc::new(status_tx),
+            watch::Sender::new(0),
+            Arc::new(RwLock::new(HashMap::new())),
+            Arc::new(RwLock::new(HashMap::new())),
+            trigger_rx,
+            GitChangeSignals {
+                terminals,
+                index_change_rx,
+            },
+        ));
+        PollHarness {
+            status_rx,
+            terminal,
+            index_change_tx,
+            _trigger_tx: trigger_tx,
+        }
+    }
+
+    impl PollHarness {
+        /// Wait for "p"'s published line count to reach `lines_added`; returns
+        /// how much (virtual) time that took.
+        async fn wait_for_lines(&mut self, lines_added: usize) -> Duration {
+            let started = tokio::time::Instant::now();
+            loop {
+                let current = self
+                    .status_rx
+                    .borrow_and_update()
+                    .get("p")
+                    .map(|status| status.lines_added);
+                if current == Some(lines_added) {
+                    return started.elapsed();
+                }
+                self.status_rx.changed().await.expect("poll loop ended");
+            }
+        }
+
+        fn lines(&self) -> Option<usize> {
+            self.status_rx
+                .borrow()
+                .get("p")
+                .map(|status| status.lines_added)
+        }
+    }
+
+    /// The edit is made with no change signal, so only the fallback finds it.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn a_quiet_hidden_project_is_walked_only_by_the_fallback() {
+        let repo = committed_repo();
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let mut poll = start_hidden_poll(repo.path());
+                poll.wait_for_lines(0).await;
+                std::fs::write(repo.path().join("new.txt"), "a\nb\nc\n").unwrap();
+
+                tokio::time::sleep(Duration::from_secs(4 * 60)).await;
+                assert_eq!(poll.lines(), Some(0), "walked before the fallback");
+
+                let waited = poll.wait_for_lines(3).await;
+                assert!(
+                    waited <= Duration::from_secs(70),
+                    "fallback took {waited:?}"
+                );
+            })
+            .await;
+    }
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn terminal_output_gets_a_hidden_project_walked() {
+        let repo = committed_repo();
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let mut poll = start_hidden_poll(repo.path());
+                poll.wait_for_lines(0).await;
+                // One cycle so the output fingerprint has its baseline.
+                tokio::time::sleep(GIT_POLL_INTERVAL * 2).await;
+
+                std::fs::write(repo.path().join("new.txt"), "a\nb\nc\n").unwrap();
+                poll.terminal.process_output(b"$ ");
+                let waited = poll.wait_for_lines(3).await;
+                assert!(waited <= Duration::from_secs(40), "took {waited:?}");
+            })
+            .await;
+    }
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn an_index_change_gets_a_hidden_project_walked() {
+        let repo = committed_repo();
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let mut poll = start_hidden_poll(repo.path());
+                poll.wait_for_lines(0).await;
+
+                std::fs::write(repo.path().join("new.txt"), "a\nb\n").unwrap();
+                poll.index_change_tx.send("p".to_string()).unwrap();
+                let waited = poll.wait_for_lines(2).await;
+                assert!(waited <= Duration::from_secs(40), "took {waited:?}");
+            })
+            .await;
+    }
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn the_head_poll_reports_a_rewritten_index() {
+        let repo = committed_repo();
+        let mut data = workspace_data_with_projects(&[("p", "t")]);
+        data.projects[0].path = repo.path().to_string_lossy().into_owned();
+        let workspace = Arc::new(Mutex::new(Workspace::new(data)));
+        let (trigger_tx, mut trigger_rx) = mpsc::unbounded_channel();
+        let (index_change_tx, mut index_change_rx) = mpsc::unbounded_channel();
+        let poll = tokio::spawn(run_git_head_poll(
+            workspace,
+            Arc::new(RwLock::new(HashMap::new())),
+            Arc::new(RwLock::new(HashMap::new())),
+            trigger_tx,
+            index_change_tx,
+        ));
+        // Two ticks so the first snapshot is the baseline.
+        tokio::time::sleep(HEAD_POLL_INTERVAL * 3).await;
+
+        std::fs::write(repo.path().join("new.txt"), "a\n").unwrap();
+        git(repo.path(), &["add", "new.txt"]);
+        let changed = tokio::time::timeout(Duration::from_secs(10), index_change_rx.recv())
+            .await
+            .expect("index change reported");
+        assert_eq!(changed.as_deref(), Some("p"));
+        assert!(trigger_rx.try_recv().is_err(), "staging does not move HEAD");
+        poll.abort();
     }
 
     /// Build an `apply_github_result` fixture: one project, one CI outcome.
@@ -2796,15 +2955,12 @@ mod tests {
         ci_checks: HashMap<String, Option<git::CiCheckSummary>>,
         last: HashMap<String, GitStatus>,
         git_status_tx: watch::Sender<HashMap<String, ApiGitStatus>>,
-        state_version: watch::Sender<u64>,
         _rx: watch::Receiver<HashMap<String, ApiGitStatus>>,
-        _state_rx: watch::Receiver<u64>,
     }
 
     impl ApplyHarness {
         fn new() -> Self {
             let (git_status_tx, _rx) = watch::channel(HashMap::new());
-            let (state_version, _state_rx) = watch::channel(0);
             Self {
                 schedule: GithubPollSchedule::default(),
                 pr_infos: HashMap::new(),
@@ -2817,9 +2973,7 @@ mod tests {
                     },
                 )]),
                 git_status_tx,
-                state_version,
                 _rx,
-                _state_rx,
             }
         }
 
@@ -2838,7 +2992,6 @@ mod tests {
                 &mut self.ci_checks,
                 &mut self.last,
                 &self.git_status_tx,
-                &self.state_version,
             );
         }
     }
@@ -2919,6 +3072,7 @@ mod tests {
     fn repo_pr(number: u32) -> git::RepoPullRequest {
         git::RepoPullRequest {
             pr: git::PrInfo {
+                merge_queue: None,
                 url: format!("https://github.com/o/r/pull/{number}"),
                 state: git::PrState::Open,
                 number,
@@ -3002,14 +3156,11 @@ mod tests {
         repo_prs: HashMap<String, Option<Vec<git::RepoPullRequest>>>,
         last: HashMap<String, GitStatus>,
         git_status_tx: watch::Sender<HashMap<String, ApiGitStatus>>,
-        state_version: watch::Sender<u64>,
-        _state_rx: watch::Receiver<u64>,
     }
 
     impl RepoHarness {
         fn new() -> Self {
             let (git_status_tx, _) = watch::channel(HashMap::new());
-            let (state_version, _state_rx) = watch::channel(0);
             Self {
                 schedule: GithubPollSchedule::default(),
                 repo_prs: HashMap::new(),
@@ -3018,8 +3169,6 @@ mod tests {
                     .map(|(id, _)| (id, GitStatus::default()))
                     .collect(),
                 git_status_tx,
-                state_version,
-                _state_rx,
             }
         }
 
@@ -3033,7 +3182,6 @@ mod tests {
                 &mut self.repo_prs,
                 &mut self.last,
                 &self.git_status_tx,
-                &self.state_version,
             );
         }
 
@@ -3065,7 +3213,8 @@ mod tests {
         assert!(harness.schedule.pr_due("repo-prs:o/r", 13, true));
 
         // #1 merged, #3 opened: one result later the list says so.
-        let version = *harness.state_version.borrow();
+        let mut status_rx = harness.git_status_tx.subscribe();
+        status_rx.mark_unchanged();
         harness.apply(
             RepoPrsFetch::Fetched(Some(vec![repo_pr(2), repo_pr(3)])),
             13,
@@ -3073,7 +3222,7 @@ mod tests {
         assert_eq!(harness.published("repo"), Some(vec![2, 3]));
         assert_eq!(harness.published("worktree"), Some(vec![2, 3]));
         assert!(
-            *harness.state_version.borrow() > version,
+            status_rx.has_changed().expect("sender alive"),
             "clients are told"
         );
     }
@@ -3306,6 +3455,7 @@ mod tests {
 
     fn pr(number: u32, state: git::PrState) -> git::PrInfo {
         git::PrInfo {
+            merge_queue: None,
             url: format!("https://github.com/o/r/pull/{number}"),
             state,
             number,
@@ -3573,6 +3723,7 @@ mod tests {
 
     fn open_pr() -> git::PrInfo {
         git::PrInfo {
+            merge_queue: None,
             url: "https://github.com/o/r/pull/7".into(),
             state: git::PrState::Open,
             number: 7,

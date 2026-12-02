@@ -17,6 +17,7 @@ pub use context::{ServiceAsyncCx, ServiceCx, ServiceHandle};
 use crate::config::ServiceDefinition;
 use okena_terminal::TerminalsRegistry;
 use okena_terminal::backend::TerminalBackend;
+use okena_terminal::terminal::{Terminal, TerminalSize};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -33,6 +34,8 @@ pub struct ServiceManager {
     pub(super) instances: HashMap<(String, String), ServiceInstance>,
     pub(super) terminal_to_service: HashMap<String, (String, String)>,
     pub(super) project_paths: HashMap<String, String>,
+    /// Main project of each loaded project; service PTYs launch under its AI routing policy.
+    pub(super) project_roots: HashMap<String, String>,
     /// Workspace replacement epoch owning each project's persisted terminal map.
     /// Daemon write-back uses this to reject notifications from an older snapshot.
     project_writeback_owners: HashMap<String, (String, u64)>,
@@ -487,6 +490,7 @@ impl ServiceManager {
             instances: HashMap::new(),
             terminal_to_service: HashMap::new(),
             project_paths: HashMap::new(),
+            project_roots: HashMap::new(),
             project_writeback_owners: HashMap::new(),
             project_lifecycles: ProjectLifecycles::default(),
             pending_okena_launches: HashMap::new(),
@@ -501,6 +505,22 @@ impl ServiceManager {
             port_detection_active: HashMap::new(),
             port_detection_running: false,
         }
+    }
+
+    /// Register a launching terminal's model before its PTY starts. The PTY
+    /// reader publishes output as soon as it reads it, and output for a
+    /// terminal without a model is lost.
+    fn register_launch_terminal(&self, terminal_id: &str, cwd: &str) -> Arc<Terminal> {
+        let terminal = Arc::new(Terminal::new(
+            terminal_id.to_string(),
+            TerminalSize::default(),
+            self.backend.transport(),
+            cwd.to_string(),
+        ));
+        self.terminals
+            .lock()
+            .insert(terminal_id.to_string(), terminal.clone());
+        terminal
     }
 
     /// Get the current mapping of service_name -> terminal_id for a project.

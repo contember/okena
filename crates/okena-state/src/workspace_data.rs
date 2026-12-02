@@ -338,6 +338,12 @@ pub struct WorkspaceData {
     /// single-window case.
     #[serde(default)]
     pub extra_windows: Vec<WindowState>,
+    /// Checkout roots of linked worktrees the user removed from the sidebar
+    /// while the checkout stayed on disk. Worktree discovery skips these, so
+    /// untracking one sticks instead of being undone by the next scan. An
+    /// entry is pruned once its directory is gone.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dismissed_worktree_paths: Vec<String>,
 }
 
 impl WorkspaceData {
@@ -348,6 +354,7 @@ impl WorkspaceData {
     pub fn empty() -> Self {
         WorkspaceData {
             agent_session_history: Default::default(),
+            dismissed_worktree_paths: Vec::new(),
             version: default_workspace_version(),
             projects: Vec::new(),
             project_order: Vec::new(),
@@ -372,6 +379,10 @@ pub struct WorktreeMetadata {
     /// Optional color override for this worktree (when None, inherits parent's color)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub color_override: Option<FolderColor>,
+    /// Whether the user renamed this worktree. A worktree is shown under its
+    /// live git branch until renamed; after that the stored name wins.
+    #[serde(default)]
+    pub custom_name: bool,
     /// Deprecated: resolved dynamically from parent project path.
     #[serde(default, skip_serializing)]
     #[allow(dead_code)]
@@ -493,6 +504,12 @@ pub struct ProjectData {
     pub layout: Option<LayoutNode>,
     #[serde(default)]
     pub terminal_names: HashMap<String, String>,
+    /// User-set status of this project / worktree: a board column id. A manual
+    /// label, independent of any agent status its terminals report. Resolves
+    /// against the global board columns in settings; an id with no column
+    /// renders as unassigned. `None` for every project that never had one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<String>,
     #[serde(default)]
     pub hidden_terminals: HashMap<String, bool>,
     /// Optional worktree metadata (only set for worktree projects)
@@ -695,6 +712,13 @@ pub struct ProjectData {
 }
 
 impl ProjectData {
+    /// The main project of a worktree; the project itself otherwise.
+    pub fn root_project_id(&self) -> &str {
+        self.worktree_info
+            .as_ref()
+            .map_or(&self.id, |worktree| &worktree.parent_project_id)
+    }
+
     /// Get the display name for a terminal.
     /// Priority: user-set custom name > useful OSC title > directory-based fallback.
     /// Shell/runtime-generated titles are ignored in favor of the directory name.
@@ -740,7 +764,7 @@ pub fn is_bash_prompt_title(title: &str) -> bool {
 }
 
 fn is_generated_terminal_title(title: &str) -> bool {
-    is_bash_prompt_title(title) || title == "MainThread"
+    title.is_empty() || is_bash_prompt_title(title) || title == "MainThread"
 }
 
 fn default_workspace_version() -> u32 {
@@ -761,6 +785,7 @@ mod tests {
             space_id: default_space(),
             layout: None,
             terminal_names: HashMap::new(),
+            status: None,
             hidden_terminals: HashMap::new(),
             worktree_info: None,
             worktree_ids: Vec::new(),
@@ -836,12 +861,21 @@ mod tests {
         assert_eq!(
             project.terminal_display_name(
                 "t1",
-                Some("matej21@matej21-hp: ~/projects/myproject".to_string())
+                Some("alice42@alice-laptop: ~/projects/myproject".to_string())
             ),
             "myproject"
         );
         assert_eq!(
             project.terminal_display_name("t1", Some("root@server:/var/log".to_string())),
+            "myproject"
+        );
+    }
+
+    #[test]
+    fn terminal_display_name_uses_directory_for_cleared_osc_title() {
+        let project = make_project("/home/user/myproject");
+        assert_eq!(
+            project.terminal_display_name("t1", Some(String::new())),
             "myproject"
         );
     }
@@ -870,7 +904,7 @@ mod tests {
 
     #[test]
     fn is_bash_prompt_title_detection() {
-        assert!(is_bash_prompt_title("matej21@matej21-hp: ~/projects"));
+        assert!(is_bash_prompt_title("alice42@alice-laptop: ~/projects"));
         assert!(is_bash_prompt_title("root@server:/var/log"));
         assert!(is_bash_prompt_title("user@host:~"));
         assert!(!is_bash_prompt_title("MOJE_JMENO"));
@@ -901,12 +935,31 @@ mod tests {
     }
 
     #[test]
+    fn project_status_defaults_to_none_and_serializes_only_when_set() {
+        // A workspace.json written before statuses existed loads with none.
+        let json = r#"{"id": "p1", "name": "Test", "path": "/tmp/test", "layout": null}"#;
+        let project: ProjectData = serde_json::from_str(json).unwrap();
+        assert!(project.status.is_none());
+
+        // And saving it back does not grow the file for users who never set one.
+        let out = serde_json::to_string(&project).unwrap();
+        assert!(!out.contains("\"status\""));
+
+        let mut project = make_project("/tmp/test");
+        project.status = Some("review".to_string());
+        let out = serde_json::to_string(&project).unwrap();
+        let back: ProjectData = serde_json::from_str(&out).unwrap();
+        assert_eq!(back.status.as_deref(), Some("review"));
+    }
+
+    #[test]
     fn worktree_metadata_round_trips_the_checkout_root() {
         // A monorepo worktree's `project.path` is a package subdirectory, so the
         // checkout root cannot be re-derived from it after a reload.
         let metadata = WorktreeMetadata {
             parent_project_id: "p1".to_string(),
             color_override: None,
+            custom_name: false,
             main_repo_path: "/repo".to_string(),
             worktree_path: "/worktrees/feature".to_string(),
             branch_name: "feature".to_string(),
@@ -1008,6 +1061,7 @@ mod tests {
         WorkspaceData {
             version: 1,
             agent_session_history: Default::default(),
+            dismissed_worktree_paths: Vec::new(),
             projects: Vec::new(),
             project_order: Vec::new(),
             folders: Vec::new(),
@@ -1750,22 +1804,30 @@ mod tests {
         let mut a = WindowState::default();
         a.hidden_project_ids.insert("p1".to_string());
         a.project_widths.insert("p1".to_string(), 0.30);
+        a.sidebar_tree.set_project_expanded("p1", true);
+        a.sidebar_tree.set_project_expanded("p2", true);
         let mut b = WindowState::default();
         b.hidden_project_ids.insert("p1".to_string());
         b.project_widths.insert("p1".to_string(), 0.70);
+        b.sidebar_tree.collapsed_worktrees.insert("p1".into());
+        b.sidebar_tree.collapsed_terminals.insert("p1".into());
         let a_id = a.id;
         let b_id = b.id;
         data.extra_windows.push(a);
         data.extra_windows.push(b);
 
-        data.delete_project_scrub_all_windows("p1");
+        assert!(data.delete_project_scrub_all_windows("p1"));
+        assert!(!data.delete_project_scrub_all_windows("p1"));
 
         let after_a = data.window(WindowId::Extra(a_id)).unwrap();
         assert!(!after_a.hidden_project_ids.contains("p1"));
         assert!(!after_a.project_widths.contains_key("p1"));
+        assert!(!after_a.sidebar_tree.expanded_projects.contains("p1"));
+        assert!(after_a.sidebar_tree.expanded_projects.contains("p2"));
         let after_b = data.window(WindowId::Extra(b_id)).unwrap();
         assert!(!after_b.hidden_project_ids.contains("p1"));
         assert!(!after_b.project_widths.contains_key("p1"));
+        assert_eq!(after_b.sidebar_tree, Default::default());
     }
 
     #[test]
@@ -2500,6 +2562,7 @@ mod agent_session_tests {
 
     fn project() -> ProjectData {
         ProjectData {
+            status: None,
             id: "p1".into(),
             name: "p".into(),
             path: "/tmp/p".into(),
@@ -2569,6 +2632,7 @@ mod agent_session_tests {
         let mut p = project();
         p.task_ref = Some(task());
         p.worktree_info = Some(WorktreeMetadata {
+            custom_name: false,
             parent_project_id: "parent".into(),
             color_override: None,
             main_repo_path: String::new(),

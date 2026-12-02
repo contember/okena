@@ -20,30 +20,33 @@ The directory contains:
   usage-history/       # Append-only usage limit samples (shared across profiles)
     claude.jsonl
     codex.jsonl
+    grok.jsonl
 ```
 
 ---
 
 ## Usage limit history
 
-The Claude and Codex desktop widgets append each successful usage fetch to
-`usage-history/claude.jsonl` and `usage-history/codex.jsonl` under the config
+The daemon's usage poller appends each successful Claude, Codex, and Grok usage
+fetch to `usage-history/claude.jsonl`, `usage-history/codex.jsonl`, and
+`usage-history/grok.jsonl` under the config
 directory above. These files are shared across Okena profiles. Collection runs
-while the widgets are active, normally every five minutes; opening a popover can
-trigger an earlier fetch. Unchanged values are recorded too. Failed requests and
+while the provider's extension is enabled, normally every five minutes; opening a
+popover can trigger an earlier fetch. Unchanged values are recorded too. Failed requests and
 responses without recognized limits do not add samples.
 
 Each line is a versioned JSON object with `version: 1`, `recorded_at`, `provider`,
 `source`, `plan`, and `limits`. Each limit has `name`, `used_percent`,
 `window_seconds`, and nullable `reset_at`. Timestamps are Unix epoch seconds in
-UTC. `source` identifies the Codex account or the Claude credential directory;
-tokens are not stored. Claude account changes within the same credential
+UTC. `source` identifies the Codex account, the Claude credential directory, or the
+Grok user id; tokens are not stored. Claude account changes within the same credential
 directory cannot be distinguished by this source identifier.
 
 For charting, group by provider, source, and limit name; use `recorded_at` for the
 time axis and `reset_at` to distinguish quota windows. Claude includes session,
 weekly, and model-specific weekly limits; Codex includes primary, secondary,
-and code-review limits. Paid credits are not included. History persists across
+and code-review limits; Grok includes included credits and, when enabled,
+on-demand credits. Paid credits are not included. History persists across
 restarts and has no automatic retention cutoff. A write error is logged without
 interrupting the usage display.
 
@@ -102,14 +105,20 @@ If the file contains invalid JSON, Okena recovers as many fields as possible and
   "default_shell": "Default",
   "show_shell_selector": false,
   "auto_hide_single_terminal_header": false,
+  "show_terminal_name_when_inactive": false,
+  "show_active_terminal_title": false,
   "session_backend": "Auto",
   "auto_resume_agent_sessions": false,
+  "expand_terminal_list_on_open": false,
   "file_opener": "",
+  "close_file_viewer_on_open_externally": false,
   "show_focused_border": false,
   "sidebar": {
     "is_open": false,
     "auto_hide": false,
-    "width": 250
+    "width": 250,
+    "remote_layout": "mixed",
+    "host_stats": "off"
   },
   "remote_server_enabled": false,
   "remote_listen_address": "127.0.0.1",
@@ -118,8 +127,11 @@ If the file contains invalid JSON, Okena recovers as many fields as possible and
   "auto_update_enabled": true,
   "diff_view_mode": "Unified",
   "diff_ignore_whitespace": false,
+  "diff_wrap_lines": false,
   "idle_timeout_secs": 0,
   "min_column_width": 400,
+  "min_tile_width": 600,
+  "min_tile_height": 300,
   "hooks": {},
   "worktree": {
     "path_template": "../{repo}-wt/{branch}",
@@ -127,7 +139,9 @@ If the file contains invalid JSON, Okena recovers as many fields as possible and
     "default_stash": false,
     "default_fetch": true,
     "default_push": false,
-    "default_delete_branch": false
+    "default_delete_branch": false,
+    "auto_track": false,
+    "auto_track_ignore": [".claude/worktrees/agent-*"]
   }
 }
 ```
@@ -145,6 +159,9 @@ If the file contains invalid JSON, Okena recovers as many fields as possible and
 | `file_font_size` | float | `12.0` | Font size for file/diff viewer (8.0 - 24.0) |
 | `line_height` | float | `1.3` | Line height multiplier (1.0 - 3.0) |
 | `show_focused_border` | bool | `false` | Show a border around the focused terminal |
+| `hide_projects_without_terminals` | bool | `false` | Leave unpinned projects with no terminal out of the overview, e.g. once their last terminal closes. The sidebar still lists them, selecting one shows it with Start Terminal, and the per-window hidden set is unchanged. Desktop overview only |
+| `show_whats_new_after_update` | bool | `true` | On the first start after an update, post a one-time toast whose button opens What's New (also in the View menu on macOS, the title-bar menu, the About dialog and the command palette: *What's New*) |
+| `whats_new_seen_version` | string | *(absent)* | The last version the app recorded as seen. Written by the app on the first start, when it posts the toast after an update, and whenever What's New opens; omitted until then |
 
 #### Terminal
 
@@ -152,12 +169,63 @@ If the file contains invalid JSON, Okena recovers as many fields as possible and
 |-----|------|---------|-------------|
 | `cursor_style` | string | `"Block"` | Cursor shape: `"Block"`, `"Bar"`, or `"Underline"` |
 | `cursor_blink` | bool | `false` | Enable cursor blinking |
-| `scrollback_lines` | int | `10000` | Number of scrollback lines (100 - 100,000) |
+| `scrollback_lines` | int | `10000` | Number of scrollback lines (100 - 20,000). The newest 1,000 stay in the terminal grid; older lines are kept compressed in memory, never on disk |
 | `default_shell` | string | `"Default"` | Shell for new terminals. `"Default"` uses the system shell. On Linux/macOS you can also use `"Bash"`, `"Zsh"`, `"Fish"`, etc. |
 | `show_shell_selector` | bool | `false` | Show shell picker in the terminal header |
+| `show_start_page` | bool | `false` | New projects, tabs and splits open a Start Page instead of a shell. The page offers **Start Terminal** and the `start_page_buttons`; nothing runs until one is chosen. A remote daemon without Start Page support keeps starting terminals directly |
+| `start_page_buttons` | array | `[]` | Start Page buttons in display order. Each has `name` and an optional `shortcut`. Shell commands use `command` and an optional `shell` (same format as `default_shell`; `null` uses the project's shell). Set `run_directly` to `true` to launch a program directly. |
 | `auto_hide_single_terminal_header` | bool | `false` | Hide the 28px terminal header for standalone terminals. Its actions remain available from the owning project's focused-terminal menu. Multi-tab headers remain visible. |
+| `show_active_terminal_title` | bool | `false` | Show the active terminal display name followed by ` – Okena` in the native window title (including Task View and time trackers), regardless of maximization. Custom terminal names take precedence. Each window uses its own terminal; no active terminal means `Okena`. |
+| `show_terminal_name_when_inactive` | bool | `false` | Draw the terminal's name over every pane that does not have focus |
 | `idle_timeout_secs` | int | `0` | Seconds before a terminal is considered idle (0 = disabled). Plain shells only: a terminal running an agent shows working, waiting or needs input from the agent's own signals, decided by the daemon. |
 | `terminal_option_as_meta` | bool | `false` | macOS only: Option+key sends the Meta escape prefix (`ESC` + character) instead of composing a character (Option+B is `∫`). No effect on Linux/Windows, where Alt already encodes Meta. |
+
+In **Settings → Start Page → Command Buttons**, a shell command runs after the
+`terminal.on_create` hook and before the interactive shell handoff. On Windows,
+end the command without a trailing comment when targeting WSL or a custom shell,
+because the handoff is appended to the same line.
+
+Enable **Run directly** to launch the executable and arguments from the same
+**Command** field. Quote paths and arguments that contain spaces, for example
+`"C:\Program Files\Codex\codex.exe" --no-daemon`. Direct commands use the same
+Windows-style double quoting on all platforms, including remote projects.
+Use double quotes to group words. Single quotes and backslashes before spaces
+are literal. Use shell mode for pipes, redirection or variable expansion. The direct program
+owns the pane and skips shell startup hooks. If the persistent
+session must be recreated, Okena starts the saved program with the same
+arguments. With a live session, Okena attaches to it. Direct launch with psmux
+requires psmux 3.4 or newer. Standalone `;` and `\\;` arguments are reserved
+by psmux.
+
+```json
+{
+  "name": "Codex",
+  "command": "codex.exe --no-daemon",
+  "run_directly": true
+}
+```
+
+Use a version of Okena with direct launch support when opening a profile that
+contains direct command buttons or direct panes.
+
+Record a shortcut while
+adding or editing a button. The shortcut launches the configured command and shell
+in the active Start Page pane or in a new tab beside the active running terminal.
+It can also start the first terminal in a focused empty project when **Show Start Page
+for new terminals** is on. With that setting off, the shortcut still works from a
+running terminal.
+Each shortcut uses a single [key combination](#keystroke-syntax), such as
+`"shortcut": "ctrl-alt-shift-x"`. For a printable key, hold Shift with Ctrl or Alt,
+or use a platform modifier outside Windows. Function keys are also available.
+The recorder rejects shortcuts already assigned to another button or action,
+including the first key of an existing multi-step shortcut, such as Ctrl+K.
+Clear the shortcut to remove the assignment. Changing a shortcut requires a
+connected local daemon that supports command tabs.
+A shortcut edited into `settings.json` that is invalid or already taken stays
+inactive: Okena logs a warning, the button's row in Settings shows the reason, and
+Keyboard Shortcuts lists the button without a shortcut.
+The shortcuts act in Okena windows, not in a detached terminal window, which has
+no tabs to open a command in; there the key reaches the terminal program.
 
 #### Session Backend
 
@@ -165,6 +233,9 @@ If the file contains invalid JSON, Okena recovers as many fields as possible and
 |-----|------|---------|-------------|
 | `session_backend` | string | `"Auto"` | Session persistence backend. Values: `"Auto"`, `"None"`, `"Tmux"`, `"Screen"`, `"Dtach"`. Auto prefers dtach, then tmux, then screen. Not supported on Windows. |
 | `auto_resume_agent_sessions` | bool | `false` | On restore, re-run the captured AI agent session's resume command (e.g. `claude --resume <id>`) as the pane's startup command. Applies when the pane comes back **without** its process, i.e. under `session_backend: "None"` — with a live backend the agent is still running and is left alone. See [Agent Status](agent-status.md#session-resume). |
+| `expand_terminal_list_on_open` | bool | `false` | Reveal the project's **Terminals** list in the originating desktop window when a new terminal starts, or in the target window after an external terminal-focus request (for example `okena term focus` from an integration). In manual sidebar order it also expands the project's folder and worktree group. The request waits for the terminal to reach the desktop's layout. Restored sessions, switching panes in the desktop, notification clicks, and opening a Start Page before launching its terminal do not trigger it. |
+| `pane_memory` | object | `{"enabled": true, "memory_high": "12G", "memory_max": "16G", "memory_swap_max": "4G"}` | Linux: each new terminal's program, service and hook terminals included, runs in its own systemd user scope (`okena-pane-<terminal id>-<nonce>.scope`) with these `MemoryHigh` / `MemoryMax` / `MemorySwapMax` limits and `OOMPolicy=continue` (systemd 253 and newer; with `--expand-environment=no` from 254, so `$` in a pane's command reaches it unchanged), so a runaway pane is throttled, then has its largest process OOM-killed, without touching other panes. Past `memory_high` the kernel pushes the pane into swap rather than killing it; `memory_swap_max` bounds how much, so one pane cannot fill the swap every pane shares, and idle sessions can still swap out. Sizes are strings in systemd's form: a byte count, `K`/`M`/`G`/`T` (powers of 1024) or `"infinity"`; `"0"` is valid only for `memory_swap_max` (no swap), and an invalid value resets the whole `pane_memory` object to its defaults. Under a session backend the scope holds the pane's program, not the dtach master or tmux/screen server; with no startup command the program is `$SHELL` (`$SHELL -l` under tmux), so tmux's `default-command` and screen's `shell` no longer apply. A dtach session that started outside a scope (before an update, or with `enabled: false`) is moved into one when a daemon reattaches it, except for processes already in a scope of their own; memory it already holds stays charged where it was. Scopes are off, with one warning in the log, when `systemd-run` or the user manager is unavailable (macOS, Windows, no `XDG_RUNTIME_DIR`), and when the daemon runs outside the user manager (e.g. started over SSH) without lingering, since logind stops every scope at logout (`loginctl enable-linger` keeps them). The check looks at the daemon only: under `session_backend: "Tmux"` with a tmux server that outlives the user's sessions, panes in it are stopped at logout unless lingering is on. Applies to panes created after a change. Check a pane with `systemctl --user status <pid>`. |
+| `ai_proxy_enabled` | bool | `false` | Give new terminals `ANTHROPIC_BASE_URL` of the local AI proxy, which spreads `claude` requests over the accounts added in Settings → AI Proxy. See [AI proxy](ai-proxy.md). |
 
 #### Sidebar
 
@@ -173,12 +244,36 @@ If the file contains invalid JSON, Okena recovers as many fields as possible and
 | `sidebar.is_open` | bool | `false` | Whether the sidebar starts open |
 | `sidebar.auto_hide` | bool | `false` | Auto-hide the sidebar when focus leaves it |
 | `sidebar.width` | float | `250` | Sidebar width in pixels (150 - 500) |
+| `sidebar.remote_layout` | string | `"mixed"` | `"mixed"` keeps remote projects in the one list; `"separate"` shows a LOCAL section first and one REMOTE section per connected host, each with its own `+` to add a project there |
+| `sidebar.host_stats` | string | `"off"` | CPU and memory of the local machine and each remote host in the sidebar: `"off"`, `"text"` (`CPU 41%  MEM 72%` in the status bar's colours) or `"gauge"` (labels with a small vertical gauge each). Shown on the LOCAL row and each host row in `separate`, on the REMOTE connection rows otherwise |
+| `sidebar.worktree_marker` | string | `"project"` | The ring before a worktree row: `"project"` (the project colour) or `"status"` (its status column's colour). Shown in settings while the status board is enabled |
+| `sidebar.worktree_guide` | bool | `false` | Thin guide in the parent's colour down an expanded family |
+| `sidebar.worktree_attention` | bool | `false` | Bell on a worktree row while any of its terminals has an unseen bell or notification. The terminal you are looking at does not count |
+| `sidebar.show_agents` | bool | `true` | Show the cross-project AGENTS section in the sidebar. Off hides it entirely; tab indicators and agent notifications still work |
+
+#### Status Bar
+
+| Key | Type | Default | Description |
+|-----|------|---------|-------------|
+| `status_bar.style` | string | `"detailed"` | `"detailed"` spells values out, `"minimal"` keeps only bars/graphs |
+| `status_bar.show_metrics` | bool | `true` | Show the CPU and memory readout in the status bar |
+| `status_bar.metrics_graph` | bool | `true` | Draw CPU and memory as short history graphs instead of single-value bars |
+
+#### Status Board
+
+| Key | Type | Default | Description |
+|-----|------|---------|-------------|
+| `status_board.enabled` | bool | `false` | Master switch for the status board (status pill in column headers, Status in the project menu, lanes, sidebar captions, the columns editor). Off, nothing of it renders. |
+| `status_board.columns` | array | `[{"id":"todo","name":"To do"}, {"id":"in-progress","name":"In progress"}, {"id":"review","name":"Review"}, {"id":"done","name":"Done"}]` | Ordered columns a project or worktree can be sorted into (status pill, project menu → Status, lanes). `id` is the stable key stored on projects, `name` is what you see, optional `color` (`red`, `orange`, `yellow`, `lime`, `green`, `teal`, `cyan`, `blue`, `indigo`, `purple`, `pink`) tints the status pill, the lane spine and the sidebar caption. Rename freely; removing a column leaves its projects unassigned. See [status-board.md](status-board.md). |
+| `status_board.no_status_color` | string | omitted (grey) | Colour of the *No status* group: its lane spine and sidebar caption. Same palette as a column `color`. Set it in Settings > General > Status Columns, on the *No status* row. |
+| `status_board.no_status_position` | number | omitted (last) | Where the *No status* group stands in the board order: the number of columns before it (`0` = first). Past the end reads as last. Set it with the arrows on the *No status* row in Settings > General > Status Columns. |
 
 #### File Opener
 
 | Key | Type | Default | Description |
 |-----|------|---------|-------------|
 | `file_opener` | string | `""` | Editor command for opening file paths (e.g. `"code"`, `"cursor"`, `"zed"`, `"vim"`). Empty = system default |
+| `close_file_viewer_on_open_externally` | bool | `false` | Close the file viewer (modal or detached window) after its "Open externally" button hands the file to the editor |
 
 #### Diff Viewer
 
@@ -186,6 +281,7 @@ If the file contains invalid JSON, Okena recovers as many fields as possible and
 |-----|------|---------|-------------|
 | `diff_view_mode` | string | `"Unified"` | Diff display mode: `"Unified"` or `"SideBySide"` |
 | `diff_ignore_whitespace` | bool | `false` | Ignore whitespace changes in diffs |
+| `diff_wrap_lines` | bool | `false` | Wrap long lines in Unified and Split diffs instead of scrolling horizontally |
 
 #### Remote Server
 
@@ -273,6 +369,10 @@ Both are edited from Settings → Extensions and apply without a restart.
 Removing an extension drops its entries. Its files and data live under
 `<profile>/extensions/`.
 
+#### Grok Extension
+
+The daemon reads the Grok CLI session from `~/.grok/auth.json` on its own machine. `GROK_HOME` in the daemon's environment overrides that directory, matching the CLI. Enable the `grok` extension to show the usage meter. Okena only reads `auth.json` and never refreshes or writes the session. When the access token is expired or the usage API rejects it, the widget shows that the session expired. Okena never sends a request with a token that `auth.json` marks as expired; run `grok` to renew the session.
+
 #### Hooks
 
 Global lifecycle hooks run shell commands on project events. Each hook value is a shell command string (or `null` to disable).
@@ -306,6 +406,9 @@ Controls default behavior when creating and closing git worktrees:
 | `worktree.default_fetch` | bool | `true` | Fetch from remote on close |
 | `worktree.default_push` | bool | `false` | Push branch on close |
 | `worktree.default_delete_branch` | bool | `false` | Delete branch after close |
+| `worktree.auto_track` | bool | `false` | Opt-in. Add worktrees created outside Okena to the sidebar. See [worktrees](worktrees.md#worktrees-created-outside-okena) |
+| `worktree.auto_track_ignore` | string[] | `[".claude/worktrees/agent-*"]` | Globs that discovery leaves alone, over the checkout path relative to the repository root |
+| `worktree.show_hidden_when_focused` | bool | `false` | Clicking a project also shows its worktrees hidden with the eye toggle. Off: the zoom shows only the visible ones. See [worktrees](worktrees.md#sidebar-integration) |
 
 #### Spaces
 
@@ -422,7 +525,7 @@ and the key is dropped on the next save.
 
 Custom keybindings override the defaults. The file maps action names to an array of binding entries. Each entry has a `keystroke`, an optional `context`, and an `enabled` flag.
 
-Okena generates this file with defaults if it does not exist. You can view and edit bindings in-app with `Cmd+K Cmd+S` / `Ctrl+K Ctrl+S`.
+Okena stores only custom action overrides in this file; omitted actions inherit the current defaults. A new file contains an empty `bindings` map until you customize a command. Complete arrays identical to defaults are omitted on explicit saves. Startup, dialog opening and reload only read the file; they never clean or reformat it. Each custom action keeps its full binding array; use `[]` to disable all defaults for that action. You can view and edit bindings in-app with `Cmd+K Cmd+S` / `Ctrl+K Ctrl+S`.
 
 ### Format
 
@@ -451,6 +554,47 @@ Keystrokes use modifiers joined by `-`:
 
 Examples: `"cmd-shift-d"`, `"ctrl-alt-left"`, `"shift-pageup"`, `"cmd-k cmd-t"`
 
+### Platform Scoping and Search
+
+Bindings can include `"platforms": ["macos"]` or `"platforms": ["windows", "linux"]`.
+Omitting `platforms` applies a binding on every platform; an empty list applies it
+nowhere. Complete legacy default arrays without platform metadata are recognized and
+replaced with the current platform-scoped defaults. Partial or modified legacy arrays
+remain custom and are preserved. Cmd/Super defaults apply to macOS and Linux; Ctrl defaults apply to every OS.
+Bindings added in the dialog apply to the current OS. Platform restrictions affect dispatch as well as display.
+macOS keeps the existing Ctrl alternatives alongside Cmd, and Linux keeps both Ctrl
+and Super alternatives. Platform filtering must not remove previously supported
+macOS/Linux assignments. Windows defaults never use the Win modifier. Directional focus and prompt-navigation
+bindings that use Cmd/Super remain scoped to macOS/Linux; their commands remain
+assignable on Windows. On Windows the recorder rejects any Win-key assignment. Existing custom JSON entries
+containing Win are preserved for editing but stay inactive; the restriction applies
+to every stroke of a chord and also covers the `cmd` and `super` aliases. Scope
+macOS Cmd or Linux Super bindings to those platforms. Okena does not register OS-wide
+hotkeys: a binding without `context` is global across Okena contexts only, while an
+explicit context limits dispatch to that focused UI scope.
+Older Okena versions do not understand these restrictions and can drop them on save.
+
+The Keyboard Shortcuts dialog defaults to **All commands** and **Current OS only**.
+Both dropdowns show their current selection and mark the selected option when open.
+Unassigned commands have an Add button; disabled bindings remain visible as assigned.
+Use **Record shortcut** to search by pressing one key combination or a two-step
+chord. A chord prefix waits for the next key without a timeout. Escape clears the
+capture; **Text search** exits capture mode. Captured shortcuts never execute actions.
+OS-reserved shortcuts may be intercepted by the operating system before Okena sees them.
+
+**Edit in keybindings.json** opens the active profile's file and closes the dialog.
+If the file is missing, this explicit action creates it from the current custom
+overrides; opening an existing file does not rewrite it. Reopen the dialog or use
+**Reload from disk** to apply external changes. Loading and reloading are read-only.
+Use **Clean keybindings…**, then confirm **Clean keybindings** in the modal dialog, to
+remove redundant default entries and reformat the file explicitly. As with other
+saves, unrecognized JSON fields are omitted. Clean does not create a missing file.
+Cancel or closing the modal prompt leaves the file untouched. The same `gpui-component::AlertDialog` confirmation is used on Windows, macOS and
+Linux, with a blocking overlay, keyboard actions and focus trapping. Custom shortcuts, disabled bindings and explicit empty arrays
+are preserved; a concurrently edited file must be reloaded before cleaning. Invalid
+configuration keeps the current bindings active and displays an error. Inline edits
+refuse to overwrite a file changed externally while the dialog was open.
+
 ### Context Scoping
 
 Bindings without a `context` are global. Adding a context limits the binding to when that UI element is focused:
@@ -459,6 +603,7 @@ Bindings without a `context` are global. Adding a context limits the binding to 
 - `"SearchBar"` -- only when the search bar has focus
 - `"Sidebar"` -- only when the sidebar has focus
 - `"!TerminalPane"` -- everywhere except inside a terminal pane (how `FocusIslandSearch` shares `Cmd+F` with the terminal's `Search`)
+- `"DiffViewer"` -- only when Git Diff has focus. Git Diff reserves its own navigation keys (Tab, arrows, `[`, `]`, Cmd/Ctrl+F, Cmd/Ctrl+C, Cmd/Ctrl+A); the shortcut recorder refuses them for bindings in this context and for global bindings of the Git Diff actions below
 
 ### Example: Custom Bindings
 
@@ -513,6 +658,7 @@ Set `enabled` to `false` to disable a specific binding without removing it:
 | `ShowSettings` | `Cmd+,` / `Ctrl+,` | Open settings panel |
 | `OpenSettingsFile` | `Cmd+Alt+,` / `Ctrl+Alt+,` | Open settings JSON file |
 | `ShowKeybindings` | `Cmd+K Cmd+S` / `Ctrl+K Ctrl+S` | Show keybindings overlay |
+| `ShowWhatsNew` | *(none)* | Open What's New with the release notes of recent versions |
 | `ShowThemeSelector` | `Cmd+K Cmd+T` / `Ctrl+K Ctrl+T` | Open theme selector |
 | `ShowSessionManager` | `Cmd+K Cmd+W` / `Ctrl+K Ctrl+W` | Open session manager |
 | `ShowFileSearch` | `Cmd+P` / `Ctrl+P` | File search |
@@ -521,7 +667,7 @@ Set `enabled` to `false` to disable a specific binding without removing it:
 | `SplitHorizontal` | `Cmd+Shift+D` / `Ctrl+D` | Split terminal horizontally |
 | `AddTab` | `Cmd+T` / `Ctrl+Shift+T` | Add a new tab |
 | `CloseTerminal` | `Cmd+W` / `Ctrl+Shift+W` | Close the focused terminal |
-| `ExportTerminalBuffer` | — | Export the focused terminal's scrollback to a file |
+| `ExportTerminalBuffer` | — | Export the focused terminal's scrollback to a file (tmux's own buffer under a tmux session backend, otherwise the terminal's full history) |
 | `DetachTerminal` | — | Move the focused terminal into a separate window |
 | `Copy` | `Cmd+C` / `Ctrl+Shift+C` | Copy selection |
 | `Paste` | `Cmd+V` / `Ctrl+Shift+V` | Paste from clipboard |
@@ -536,6 +682,9 @@ Set `enabled` to `false` to disable a specific binding without removing it:
 | `FocusLeft/Right/Up/Down` | `Cmd+Alt+Arrow` | Directional focus navigation |
 | `ToggleFullscreen` | `Shift+Escape` (in terminal) | Toggle terminal fullscreen |
 | `TogglePaneSwitcher` | `` Cmd+` `` / `` Ctrl+` `` | Quick pane switcher |
+| `ToggleDiffLineWrap` | `Option+Z` / `Alt+Z` (in Git Diff) | Wrap long lines in Git Diff |
+| `ToggleDiffIgnoreWhitespace` | `W` (in Git Diff) | Ignore whitespace changes in Git Diff |
+| `ToggleDiffViewMode` | `S` (in Git Diff) | Switch Git Diff between Unified and Split |
 
 Okena warns on startup if it detects conflicting keybindings (same keystroke and context assigned to different actions).
 
@@ -598,6 +747,7 @@ The full set of customizable colors includes:
 - **Buttons:** `button_primary_bg`, `button_primary_fg`, `button_primary_hover`
 - **Folders:** `folder_default`, `folder_red`, `folder_orange`, `folder_yellow`, `folder_lime`, `folder_green`, `folder_teal`, `folder_cyan`, `folder_blue`, `folder_indigo`, `folder_purple`, `folder_pink`
 - **Diff:** `diff_added_bg`, `diff_removed_bg`, `diff_added_fg`, `diff_removed_fg`, `diff_hunk_header_bg`, `diff_hunk_header_fg`
+- **Merge queue:** `merge_queue_emphasis`, `merge_queue_muted`
 
 ---
 

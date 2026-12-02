@@ -20,15 +20,18 @@ use crate::api::{
         SelectionBounds as NativeSelectionBounds,
     },
 };
+use crate::client::terminal_holder::TerminalActivity as NativeTerminalActivity;
 
 /// Connection status surfaced to the RN layer.
 ///
-/// Mirrors `crate::api::connection::ConnectionStatus` (which itself collapses
-/// core's `Reconnecting { attempt }` into `Connecting`).
+/// Mirrors `crate::api::connection::ConnectionStatus`. `Reconnecting` means an
+/// established session dropped and the transport is re-dialing; `attempt` is
+/// 1-based.
 #[derive(Debug, Clone, uniffi::Enum)]
 pub enum ConnectionStatus {
     Disconnected,
     Connecting,
+    Reconnecting { attempt: u32 },
     Connected,
     Pairing,
     Error { message: String },
@@ -39,6 +42,9 @@ impl From<NativeConnectionStatus> for ConnectionStatus {
         match s {
             NativeConnectionStatus::Disconnected => ConnectionStatus::Disconnected,
             NativeConnectionStatus::Connecting => ConnectionStatus::Connecting,
+            NativeConnectionStatus::Reconnecting { attempt } => {
+                ConnectionStatus::Reconnecting { attempt }
+            }
             NativeConnectionStatus::Connected => ConnectionStatus::Connected,
             NativeConnectionStatus::Pairing => ConnectionStatus::Pairing,
             NativeConnectionStatus::Error { message } => ConnectionStatus::Error { message },
@@ -175,7 +181,7 @@ impl From<NativeServiceInfo> for ServiceInfo {
 /// AI agent status reported by a terminal (`OSC 9001`).
 #[derive(Debug, Clone, uniffi::Record)]
 pub struct AgentStatusInfo {
-    /// `working` | `blocked` | `done` | `idle`.
+    /// `working` | `blocked` | `done` | `idle` | `error` | `unknown`.
     pub lifecycle: String,
     /// Free-form text the agent set, e.g. "running tests 3/5".
     pub custom: Option<String>,
@@ -205,6 +211,10 @@ pub struct ProjectInfo {
     pub services: Vec<ServiceInfo>,
     pub folder_color: String,
     pub terminal_agent_status: HashMap<String, AgentStatusInfo>,
+    pub parent_project_id: Option<String>,
+    pub worktree_ids: Vec<String>,
+    pub pinned: bool,
+    pub last_activity_at: Option<u64>,
 }
 
 impl From<NativeProjectInfo> for ProjectInfo {
@@ -226,6 +236,10 @@ impl From<NativeProjectInfo> for ProjectInfo {
                 .into_iter()
                 .map(|(id, status)| (id, status.into()))
                 .collect(),
+            parent_project_id: p.parent_project_id,
+            worktree_ids: p.worktree_ids,
+            pinned: p.pinned,
+            last_activity_at: p.last_activity_at,
         }
     }
 }
@@ -284,6 +298,61 @@ impl From<NativeFullscreenInfo> for FullscreenInfo {
         FullscreenInfo {
             project_id: f.project_id,
             terminal_id: f.terminal_id,
+        }
+    }
+}
+
+/// Activity signals of one mirrored terminal (see
+/// `crate::client::terminal_holder::TerminalActivity`).
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct TerminalActivity {
+    pub terminal_id: String,
+    /// A BEL arrived since the terminal was last marked seen.
+    pub bell_unseen: bool,
+    /// An `OSC 9` / `OSC 777 ; notify` notification arrived since last seen.
+    pub notification_unseen: bool,
+    /// Milliseconds since the last live output; `None` when there was none.
+    pub last_output_ms_ago: Option<u64>,
+}
+
+impl TerminalActivity {
+    pub(crate) fn new(terminal_id: String, a: NativeTerminalActivity) -> Self {
+        TerminalActivity {
+            terminal_id,
+            bell_unseen: a.bell_unseen,
+            notification_unseen: a.notification_unseen,
+            last_output_ms_ago: a.last_output_ms_ago,
+        }
+    }
+}
+
+/// Payload bytes a connection has received since the app connected it (TLS,
+/// HTTP and WebSocket framing excluded).
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct TrafficInfo {
+    /// Live PTY output.
+    pub pty_bytes: u64,
+    /// Screen snapshots sent when a terminal starts streaming.
+    pub snapshot_bytes: u64,
+    /// Workspace state bodies as received.
+    pub state_bytes: u64,
+    /// Number of workspace state fetches.
+    pub state_fetches: u64,
+    /// Settings bodies.
+    pub settings_bytes: u64,
+    /// Every other WebSocket message.
+    pub event_bytes: u64,
+}
+
+impl From<okena_transport::client::TrafficStats> for TrafficInfo {
+    fn from(s: okena_transport::client::TrafficStats) -> Self {
+        Self {
+            pty_bytes: s.pty_bytes,
+            snapshot_bytes: s.snapshot_bytes,
+            state_bytes: s.state_bytes,
+            state_fetches: s.state_fetches,
+            settings_bytes: s.settings_bytes,
+            event_bytes: s.event_bytes,
         }
     }
 }

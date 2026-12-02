@@ -2,10 +2,14 @@
 
 pub mod backend;
 pub mod brief_file;
+/// Ownership guards for the shared dtach session pool.
+pub mod dtach_pool;
 pub mod input;
 /// macOS process introspection via libproc (replaces `pgrep`/`lsof`/`ps`).
 #[cfg(target_os = "macos")]
 pub mod macos_proc;
+/// Memory limits: each pane in its own systemd user scope (Linux).
+pub mod pane_scope;
 pub mod process;
 pub mod pty_manager;
 mod pty_write_queue;
@@ -23,3 +27,19 @@ use std::sync::Arc;
 /// Shared terminals registry for PTY event routing.
 /// Maps terminal ID → Terminal instance.
 pub type TerminalsRegistry = Arc<Mutex<HashMap<String, Arc<terminal::Terminal>>>>;
+
+/// Remove `terminal` from the registry unless another model has replaced it
+/// under the same id since.
+pub fn release_terminal(
+    terminals: &TerminalsRegistry,
+    terminal_id: &str,
+    terminal: &Arc<terminal::Terminal>,
+) {
+    let mut registry = terminals.lock();
+    if registry
+        .get(terminal_id)
+        .is_some_and(|registered| Arc::ptr_eq(registered, terminal))
+    {
+        registry.remove(terminal_id);
+    }
+}

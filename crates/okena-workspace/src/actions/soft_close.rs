@@ -607,13 +607,13 @@ mod tests {
     fn term(id: &str) -> LayoutNode {
         LayoutNode::Terminal {
             terminal_id: Some(id.to_string()),
+            start_page: None,
             pending_agent_resume: None,
             minimized: false,
             detached: false,
             shell_type: ShellType::Default,
             zoom_level: 1.0,
             agent: false,
-            show_name_when_inactive: false,
         }
     }
 
@@ -625,6 +625,7 @@ mod tests {
             path: "/tmp/test".to_string(),
             layout: Some(layout),
             terminal_names: HashMap::new(),
+            status: None,
             hidden_terminals: HashMap::new(),
             worktree_info: None,
             worktree_ids: Vec::new(),
@@ -662,6 +663,7 @@ mod tests {
         WorkspaceData {
             version: 1,
             agent_session_history: Default::default(),
+            dismissed_worktree_paths: Vec::new(),
             projects: vec![project_with(layout)],
             project_order: vec!["p1".to_string()],
             service_panel_heights: HashMap::new(),

@@ -19,6 +19,7 @@ use okena_transport::client::{LOCAL_DAEMON_CONNECTION_ID, LocalEndpoint, RemoteC
 use okena_workspace::persistence::config_dir;
 use rand::Rng as _;
 use serde::Deserialize;
+#[cfg(unix)]
 use sha2::{Digest, Sha256};
 use std::net::{IpAddr, Ipv4Addr};
 use std::path::{Path, PathBuf};
@@ -321,8 +322,7 @@ pub fn remember_current_executable() -> std::io::Result<PathBuf> {
 /// spawning so the fresh daemon loads it at startup (no reload needed).
 pub fn spawn_daemon() -> std::io::Result<std::process::Child> {
     let exe = remember_current_executable()?;
-    std::process::Command::new(exe)
-        .args(["--headless", UI_OWNED_FLAG])
+    okena_core::process::detach(std::process::Command::new(exe).args(["--headless", UI_OWNED_FLAG]))
         .spawn()
 }
 
@@ -616,9 +616,8 @@ where
 /// `--await-pid` pair is stripped first so it isn't passed twice.
 ///
 /// Mirrors the updater's restart pattern (`installer::restart_app`): spawn the
-/// successor, then quit. The child is detached (its handle is dropped); on Unix
-/// it survives as an orphan, on Windows as an independent process.
-pub fn spawn_replacement_daemon() -> std::io::Result<std::process::Child> {
+/// successor detached, then quit. Returns the successor's pid.
+pub fn spawn_replacement_daemon() -> std::io::Result<u32> {
     let exe = remember_current_executable()?;
     let mut args: Vec<String> = std::env::args().skip(1).collect();
     strip_restart_handoff_args(&mut args);
@@ -627,14 +626,15 @@ pub fn spawn_replacement_daemon() -> std::io::Result<std::process::Child> {
     if paths.is_some_and(|paths| paths.pending_config_restore().is_file()) {
         let old_exe = old_binary_path(&exe);
         if old_exe.is_file() {
-            return std::process::Command::new(old_exe)
-                .args(&args)
-                .arg(AWAIT_PID_FLAG)
-                .arg(my_pid.to_string())
-                .arg(COMPLETE_CONFIG_RESTORE_FLAG)
-                .arg(REVERT_TARGET_EXE_FLAG)
-                .arg(exe)
-                .spawn();
+            return okena_core::process::spawn_detached(
+                std::process::Command::new(old_exe)
+                    .args(&args)
+                    .arg(AWAIT_PID_FLAG)
+                    .arg(my_pid.to_string())
+                    .arg(COMPLETE_CONFIG_RESTORE_FLAG)
+                    .arg(REVERT_TARGET_EXE_FLAG)
+                    .arg(exe),
+            );
         }
         // The helper was cleaned up before the restart landed. Drop the request
         // instead of wedging this and every later restart on a missing binary.
@@ -646,11 +646,12 @@ pub fn spawn_replacement_daemon() -> std::io::Result<std::process::Child> {
             okena_core::profiles::clear_pending_config_restore(paths);
         }
     }
-    std::process::Command::new(exe)
-        .args(&args)
-        .arg(AWAIT_PID_FLAG)
-        .arg(my_pid.to_string())
-        .spawn()
+    okena_core::process::spawn_detached(
+        std::process::Command::new(exe)
+            .args(&args)
+            .arg(AWAIT_PID_FLAG)
+            .arg(my_pid.to_string()),
+    )
 }
 
 fn old_binary_path(exe: &Path) -> PathBuf {
@@ -688,9 +689,7 @@ pub fn complete_config_restore_if_requested() -> anyhow::Result<bool> {
 
     let mut target_args = args;
     strip_restart_handoff_args(&mut target_args);
-    std::process::Command::new(&target)
-        .args(target_args)
-        .spawn()
+    okena_core::process::spawn_detached(std::process::Command::new(&target).args(target_args))
         .map_err(|error| {
             anyhow::anyhow!(
                 "failed to launch downgraded daemon {}: {error}",
@@ -1142,12 +1141,37 @@ pub fn revoke_paired_device(endpoint: &DaemonEndpoint, id: &str) -> Result<(), S
     error_for_status(resp, "Device revocation").map(|_| ())
 }
 
+/// Run one action on the local daemon (`POST /v1/actions`) and return its payload.
+pub fn post_action(
+    endpoint: &DaemonEndpoint,
+    action: &okena_core::api::ActionRequest,
+    timeout: Duration,
+) -> Result<serde_json::Value, String> {
+    let (client, url) = endpoint.client_and_url("/v1/actions");
+    let resp = client
+        .post(&url)
+        .bearer_auth(&endpoint.token)
+        .json(action)
+        .timeout(timeout)
+        .send()
+        .map_err(|e| format!("Failed to reach the daemon: {e}"))?;
+    let body: serde_json::Value = error_for_status(resp, "Action")?
+        .json()
+        .map_err(|e| format!("Failed to parse action response: {e}"))?;
+    match body.get("error").and_then(|error| error.as_str()) {
+        Some(error) => Err(error.to_string()),
+        None => Ok(body),
+    }
+}
+
 fn blocking_client_and_url(
     host: &str,
     port: u16,
     path: &str,
     local_endpoint: Option<&LocalEndpoint>,
 ) -> (reqwest::blocking::Client, String) {
+    #[cfg(not(unix))]
+    let _ = local_endpoint;
     #[cfg(unix)]
     if let Some(LocalEndpoint::UnixSocket { path: socket_path }) = local_endpoint {
         if local_socket_dir_is_private(socket_path) {

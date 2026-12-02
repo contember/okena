@@ -9,10 +9,14 @@ use super::{ActionResult, find_first_terminal_id, spawn_uninitialized_terminals}
 use crate::workspace::focus::FocusManager;
 use crate::workspace::persistence::AppSettings;
 use crate::workspace::state::{HookTerminalStatus, WindowId, Workspace};
+use okena_core::api::WorktreeLayout;
 use okena_core::theme::FolderColor;
 use okena_terminal::TerminalsRegistry;
-use okena_terminal::backend::TerminalBackend;
+use okena_terminal::backend::{TerminalBackend, TerminalLaunchPlan};
 use okena_terminal::terminal::{Terminal, TerminalSize};
+use okena_workspace::actions::worktree::{
+    LinkedCheckout, WorktreeParentCandidate, WorktreePlacement,
+};
 use okena_workspace::context::WorkspaceCx;
 use okena_workspace::hook_monitor::HookStatus;
 use std::sync::Arc;
@@ -52,6 +56,7 @@ pub(super) fn add_project(
     window_id: WindowId,
     name: String,
     path: String,
+    start_page: bool,
     backend: &dyn TerminalBackend,
     terminals: &TerminalsRegistry,
     settings: &AppSettings,
@@ -66,6 +71,9 @@ pub(super) fn add_project(
     // they just created without re-fetching state. `spawn_uninitialized_terminals`
     // returns `{ "terminal_ids": [...] }`; we merge `project_id` into that
     // object, leaving its terminal-spawning behavior unchanged.
+    if start_page {
+        ws.defer_initial_terminals(&project_id, cx);
+    }
     match spawn_uninitialized_terminals(ws, &project_id, backend, terminals, settings, None, cx) {
         ActionResult::Ok(Some(serde_json::Value::Object(mut map))) => {
             map.insert(
@@ -82,6 +90,83 @@ pub(super) fn add_project(
     }
 }
 
+/// `AddProject` with `nest_worktree`: a path in a linked worktree goes under
+/// the project of its repository's main checkout, anything else is added like
+/// [`add_project`]. The reply names the parent (`parent_project_id`), or why a
+/// linked worktree stayed top-level (`not_nested`).
+///
+/// `resolved` is a placement worked out off the lock for the candidates it
+/// names; it is worked out again here when they no longer match, or when the
+/// caller has none.
+pub fn add_project_nesting_worktree(
+    ws: &mut Workspace,
+    window_id: WindowId,
+    name: String,
+    path: String,
+    start_page: bool,
+    resolved: Option<(Vec<WorktreeParentCandidate>, WorktreePlacement)>,
+    backend: &dyn TerminalBackend,
+    terminals: &TerminalsRegistry,
+    settings: &AppSettings,
+    cx: &mut impl WorkspaceCx,
+) -> ActionResult {
+    let placement = match resolved {
+        Some((candidates, placement)) if candidates == ws.worktree_parent_candidates() => placement,
+        _ => ws.worktree_placement(std::path::Path::new(&path)),
+    };
+    match placement {
+        WorktreePlacement::NotLinked => add_project(
+            ws, window_id, name, path, start_page, backend, terminals, settings, cx,
+        ),
+        WorktreePlacement::TopLevel { reason } => with_reply_field(
+            add_project(
+                ws, window_id, name, path, start_page, backend, terminals, settings, cx,
+            ),
+            "not_nested",
+            reason,
+        ),
+        WorktreePlacement::Nest { parent_id, found } => {
+            let worktree_path = found.worktree_path.clone();
+            let added = ws.add_found_worktree(found, &parent_id, window_id);
+            let started = start_tracked_worktree(
+                ws,
+                added,
+                &parent_id,
+                &worktree_path,
+                start_page,
+                backend,
+                terminals,
+                settings,
+                cx,
+            );
+            with_reply_field(started, "parent_project_id", parent_id)
+        }
+    }
+}
+
+/// Add `value` under `key` to a successful object reply.
+fn with_reply_field(result: ActionResult, key: &str, value: String) -> ActionResult {
+    match result {
+        ActionResult::Ok(Some(serde_json::Value::Object(mut map))) => {
+            map.insert(key.to_string(), serde_json::Value::String(value));
+            ActionResult::Ok(Some(serde_json::Value::Object(map)))
+        }
+        other => other,
+    }
+}
+
+pub(super) fn set_project_parent(
+    ws: &mut Workspace,
+    project_id: String,
+    parent_project_id: Option<String>,
+    cx: &mut impl WorkspaceCx,
+) -> ActionResult {
+    match ws.set_project_parent(&project_id, parent_project_id.as_deref(), cx) {
+        Ok(()) => ActionResult::Ok(None),
+        Err(error) => ActionResult::Err(error),
+    }
+}
+
 /// Clone `url` into `parent_dir`/`directory`, then add the checkout as a project.
 ///
 /// Blocking end-to-end: the clone runs before the project row exists. The
@@ -95,6 +180,7 @@ pub(super) fn clone_project(
     parent_dir: String,
     directory: String,
     name: String,
+    start_page: bool,
     backend: &dyn TerminalBackend,
     terminals: &TerminalsRegistry,
     settings: &AppSettings,
@@ -114,6 +200,7 @@ pub(super) fn clone_project(
         window_id,
         name,
         target.to_string_lossy().into_owned(),
+        start_page,
         backend,
         terminals,
         settings,
@@ -229,16 +316,21 @@ pub(super) fn change_project_path(
     }
 }
 
-pub(super) fn delete_project(
+/// Delete a project row. `checkout` is the project's [`LinkedCheckout`],
+/// resolved by the caller before it took the workspace lock; `None` when the
+/// project was not found then.
+pub fn delete_project(
     ws: &mut Workspace,
     focus_manager: &mut FocusManager,
     project_id: String,
+    checkout: Option<LinkedCheckout>,
     settings: &AppSettings,
     cx: &mut impl WorkspaceCx,
 ) -> ActionResult {
-    if ws.project(&project_id).is_none() {
+    let Some(project) = ws.project(&project_id) else {
         return project_not_found(&project_id);
-    }
+    };
+    let checkout = checkout.filter(|checkout| checkout.is_current(project));
     // Reject while the worktree is still being created: the optimistic create
     // registers the row and returns before its background `git worktree add`
     // finishes, so dropping the row now would race the in-flight checkout and
@@ -252,6 +344,14 @@ pub(super) fn delete_project(
     }
     if ws.is_project_closing(&project_id) {
         return ActionResult::Err("project is already being closed".to_string());
+    }
+    let Some(checkout) = checkout else {
+        return ActionResult::Err("project changed while it was being deleted".to_string());
+    };
+    // Deleting a worktree row leaves its checkout alone. Remember that, or
+    // worktree discovery would add the row straight back on its next scan.
+    if let Some(root) = checkout.root() {
+        ws.dismiss_worktree(root);
     }
     let global_hooks = settings.hooks.clone();
     ws.delete_project(focus_manager, &project_id, &global_hooks, cx);
@@ -271,12 +371,9 @@ pub(super) fn set_show_in_overview(
 
 /// Apply the SetProjectShowInOverview action against the targeted window.
 ///
-/// Reads the project's current per-window visibility from the targeted
-/// window's `hidden_project_ids`, then toggles only when the desired and
-/// current states differ. `window_id` carries through from `execute_action`
-/// so remote-bridge invocations land on whichever window currently has OS
-/// focus. For unknown extras (close-race), the read returns `None`; we treat
-/// the project as visible and the toggle delegates to the silent-no-op path.
+/// `window_id` carries through from `execute_action` so remote-bridge
+/// invocations land on whichever window currently has OS focus. Setting the
+/// state the window already has is a no-op.
 fn apply_set_project_show_in_overview(
     ws: &mut Workspace,
     focus_manager: &mut FocusManager,
@@ -288,15 +385,7 @@ fn apply_set_project_show_in_overview(
     if ws.project(project_id).is_none() {
         return ActionResult::Err(format!("project not found: {}", project_id));
     }
-    let current_hidden = ws
-        .data()
-        .window(window_id)
-        .map(|w| w.hidden_project_ids.contains(project_id))
-        .unwrap_or(false);
-    let current_visible = !current_hidden;
-    if current_visible != show {
-        ws.toggle_project_overview_visibility(focus_manager, window_id, project_id, cx);
-    }
+    ws.set_project_overview_visibility(focus_manager, window_id, project_id, show, cx);
     ActionResult::Ok(None)
 }
 
@@ -482,10 +571,14 @@ pub(super) fn create_worktree(
     project_id: String,
     branch: String,
     create_branch: bool,
+    layout: Option<WorktreeLayout>,
+    terminal_name: Option<String>,
+    start_page: bool,
     // Shell the new worktree's terminals run. `None` keeps the ordinary
     // default; the harness passes an agent command here so the worktree opens
     // with the agent already running. Applied before terminals are spawned —
-    // setting it afterwards would only affect the *next* terminal.
+    // setting it afterwards would only affect the *next* terminal. An explicit
+    // shell also skips the Start Page: the caller asked for a running agent.
     default_shell: Option<okena_terminal::shell_config::ShellType>,
     backend: &dyn TerminalBackend,
     terminals: &TerminalsRegistry,
@@ -498,6 +591,9 @@ pub(super) fn create_worktree(
     };
     let project_path = std::path::PathBuf::from(&project.path);
     let (git_root, subdir) = okena_git::resolve_git_root_and_subdir(&project_path);
+    if let Some(in_use) = okena_git::branch_in_use(&git_root, &branch, create_branch) {
+        return ActionResult::Err(ws.branch_in_use_message(&project_id, &in_use));
+    }
     let path_template = settings.worktree.path_template.clone();
     let (worktree_path, wt_project_path) =
         okena_git::compute_target_paths(&git_root, &subdir, &path_template, &branch);
@@ -515,10 +611,17 @@ pub(super) fn create_worktree(
         cx,
     ) {
         Ok(new_project_id) => {
+            if layout == Some(WorktreeLayout::Single) {
+                ws.use_single_terminal_layout(&new_project_id);
+            }
+            let explicit_shell = default_shell.is_some();
             if let Some(shell) = default_shell
                 && let Some(p) = ws.data.projects.iter_mut().find(|p| p.id == new_project_id)
             {
                 p.default_shell = Some(shell);
+            }
+            if start_page && !explicit_shell && layout.is_none() && terminal_name.is_none() {
+                ws.defer_initial_terminals(&new_project_id, cx);
             }
             let result = spawn_uninitialized_terminals(
                 ws,
@@ -529,6 +632,9 @@ pub(super) fn create_worktree(
                 None,
                 cx,
             );
+            if let Some(name) = terminal_name {
+                ws.name_first_terminal(&new_project_id, name, cx);
+            }
             let terminal_id = ws
                 .project(&new_project_id)
                 .and_then(|p| p.layout.as_ref())
@@ -549,8 +655,8 @@ pub(super) fn create_worktree(
 /// Register an already-on-disk git worktree as a tracked project under its
 /// parent. The worktree path is discovered client-side from a local git scan
 /// (same filesystem for a local daemon) and passed verbatim — the daemon
-/// creates the project, links it to the parent's worktree list, and spawns its
-/// terminal. Mirrors the old in-process `add_discovered_worktree` +
+/// creates the project, links it to the parent's worktree list, and initializes
+/// its first pane. Mirrors the old in-process `add_discovered_worktree` +
 /// `add_to_worktree_ids` GUI path.
 pub(super) fn add_discovered_worktree(
     ws: &mut Workspace,
@@ -558,21 +664,52 @@ pub(super) fn add_discovered_worktree(
     parent_project_id: String,
     worktree_path: String,
     branch: String,
+    start_page: bool,
     backend: &dyn TerminalBackend,
     terminals: &TerminalsRegistry,
     settings: &AppSettings,
     cx: &mut impl WorkspaceCx,
 ) -> ActionResult {
     if ws.project(&parent_project_id).is_none() {
-        return ActionResult::Err(format!("project not found: {}", parent_project_id));
+        return project_not_found(&parent_project_id);
     }
-    let new_id =
-        match ws.add_discovered_worktree(&worktree_path, &branch, &parent_project_id, window_id) {
-            Ok(id) => id,
-            Err(error) => return ActionResult::Err(error),
-        };
-    ws.add_to_worktree_ids(&parent_project_id, &new_id);
-    // `add_discovered_worktree` deliberately doesn't notify (caller's job).
+    let added = ws.add_discovered_worktree(&worktree_path, &branch, &parent_project_id, window_id);
+    start_tracked_worktree(
+        ws,
+        added,
+        &parent_project_id,
+        &worktree_path,
+        start_page,
+        backend,
+        terminals,
+        settings,
+        cx,
+    )
+}
+
+/// Link the worktree row `added` just made to its parent and start its first
+/// pane. Replies with `project_id` and `terminal_id`.
+fn start_tracked_worktree(
+    ws: &mut Workspace,
+    added: Result<String, String>,
+    parent_project_id: &str,
+    worktree_path: &str,
+    start_page: bool,
+    backend: &dyn TerminalBackend,
+    terminals: &TerminalsRegistry,
+    settings: &AppSettings,
+    cx: &mut impl WorkspaceCx,
+) -> ActionResult {
+    let new_id = match added {
+        Ok(id) => id,
+        Err(error) => return ActionResult::Err(error),
+    };
+    // Tracking it again is the user's answer to an earlier untrack.
+    ws.undismiss_worktree(std::path::Path::new(worktree_path));
+    ws.add_to_worktree_ids(parent_project_id, &new_id);
+    if start_page {
+        ws.defer_initial_terminals(&new_id, cx);
+    }
     ws.notify_data(cx);
     let result = spawn_uninitialized_terminals(ws, &new_id, backend, terminals, settings, None, cx);
     let terminal_id = ws
@@ -601,7 +738,7 @@ pub(super) fn rerun_hook(
     terminals: &TerminalsRegistry,
     cx: &mut impl WorkspaceCx,
 ) -> ActionResult {
-    let (command, cwd, hook_type, project_name, status) =
+    let (command, cwd, hook_type, project_name, root_project_id, status) =
         match ws.project(&project_id).and_then(|p| {
             p.hook_terminals.get(&terminal_id).map(|entry| {
                 (
@@ -609,6 +746,7 @@ pub(super) fn rerun_hook(
                     entry.cwd.clone(),
                     entry.hook_type.clone(),
                     p.name.clone(),
+                    p.root_project_id().to_owned(),
                     entry.status.clone(),
                 )
             })
@@ -620,8 +758,10 @@ pub(super) fn rerun_hook(
         return ActionResult::Err("hook is still running".to_string());
     }
     let monitor = cx.hook_monitor();
-    let shell = okena_workspace::hooks::keep_alive_hook_shell(&command);
-    let new_id = match backend.create_terminal(&cwd, Some(&shell)) {
+    let plan =
+        TerminalLaunchPlan::for_shell(okena_workspace::hooks::keep_alive_hook_shell(&command))
+            .for_project(&root_project_id);
+    let new_id = match backend.create_terminal_with_plan(&cwd, &plan) {
         Ok(id) => id,
         Err(e) => {
             let message = format!("failed to spawn hook terminal: {e}");
@@ -739,13 +879,17 @@ mod hook_action_tests {
     use super::{ActionResult, delete_project, dismiss_hook, remove_worktree_project, rerun_hook};
     use crate::workspace::focus::FocusManager;
     use crate::workspace::state::{
-        HookTerminalEntry, HookTerminalStatus, ProjectData, WindowState, Workspace, WorkspaceData,
+        HookTerminalEntry, HookTerminalStatus, LayoutNode, ProjectData, WindowState, Workspace,
+        WorkspaceData,
     };
     use okena_core::theme::FolderColor;
     use okena_terminal::TerminalsRegistry;
-    use okena_terminal::backend::TerminalBackend;
+    use okena_terminal::backend::{TerminalBackend, TerminalLaunchPlan};
     use okena_terminal::shell_config::ShellType;
     use okena_terminal::terminal::TerminalTransport;
+    use okena_workspace::actions::worktree::{
+        LinkedCheckout, WorktreeParentCandidate, WorktreePlacement,
+    };
     use okena_workspace::context::WorkspaceCx;
     use okena_workspace::hook_monitor::{HookMonitor, HookStatus};
     use okena_workspace::hooks::HookRunner;
@@ -779,6 +923,7 @@ mod hook_action_tests {
         transport: Arc<RecordingTransport>,
         next_id: AtomicUsize,
         shells: Mutex<Vec<Option<ShellType>>>,
+        plan_project_ids: Mutex<Vec<Option<String>>>,
         killed: Mutex<Vec<String>>,
         fail_create: AtomicBool,
     }
@@ -795,6 +940,18 @@ mod hook_action_tests {
             }
             let id = self.next_id.fetch_add(1, Ordering::Relaxed);
             Ok(format!("rerun-{id}"))
+        }
+
+        fn create_terminal_with_plan(
+            &self,
+            cwd: &str,
+            plan: &TerminalLaunchPlan,
+        ) -> anyhow::Result<String> {
+            self.plan_project_ids
+                .lock()
+                .unwrap()
+                .push(plan.project_id.clone());
+            self.create_terminal(cwd, Some(&plan.route))
         }
 
         fn reconnect_terminal(
@@ -869,6 +1026,7 @@ mod hook_action_tests {
             path: "/tmp/test".to_string(),
             layout: None,
             terminal_names: HashMap::new(),
+            status: None,
             hidden_terminals: HashMap::new(),
             worktree_info: None,
             worktree_ids: Vec::new(),
@@ -903,6 +1061,7 @@ mod hook_action_tests {
         Workspace::new(WorkspaceData {
             version: 1,
             agent_session_history: Default::default(),
+            dismissed_worktree_paths: Vec::new(),
             projects: vec![project],
             project_order: vec!["p1".to_string()],
             service_panel_heights: HashMap::new(),
@@ -923,6 +1082,7 @@ mod hook_action_tests {
         data.projects[0].worktree_info = Some(crate::workspace::state::WorktreeMetadata {
             parent_project_id: "parent".to_string(),
             color_override: None,
+            custom_name: false,
             main_repo_path: "/tmp/main".to_string(),
             worktree_path: "/tmp/test".to_string(),
             branch_name: "topic".to_string(),
@@ -983,6 +1143,31 @@ mod hook_action_tests {
         assert_eq!(history[0].terminal_id.as_deref(), Some("rerun-0"));
         assert!(matches!(history[0].status, HookStatus::Running));
         assert!(monitor.drain_pending_toasts().is_empty());
+    }
+
+    #[test]
+    fn rerun_hook_launches_a_worktree_hook_under_its_main_project() {
+        let mut workspace = workspace_with_worktree_hook("old-hook");
+        let backend = RecordingBackend::default();
+        let terminals: TerminalsRegistry = Default::default();
+        let mut cx = TestCx {
+            monitor: HookMonitor::new(),
+        };
+
+        let result = rerun_hook(
+            &mut workspace,
+            "p1".to_string(),
+            "old-hook".to_string(),
+            &backend,
+            &terminals,
+            &mut cx,
+        );
+
+        assert!(matches!(result, ActionResult::Ok(_)));
+        assert_eq!(
+            backend.plan_project_ids.lock().unwrap().as_slice(),
+            [Some("parent".to_string())]
+        );
     }
 
     #[test]
@@ -1098,10 +1283,12 @@ mod hook_action_tests {
         let monitor = HookMonitor::new();
         let mut cx = TestCx { monitor };
 
+        let checkout = workspace.project("p1").map(LinkedCheckout::resolve);
         let result = delete_project(
             &mut workspace,
             &mut focus_manager,
             "p1".to_string(),
+            checkout,
             &AppSettings::default(),
             &mut cx,
         );
@@ -1111,6 +1298,350 @@ mod hook_action_tests {
             ActionResult::Err(message) if message == "project is already being closed"
         ));
         assert!(workspace.project("p1").is_some());
+    }
+
+    #[test]
+    fn deleting_a_worktree_row_dismisses_its_checkout_from_discovery() {
+        let mut workspace = workspace_with_worktree_hook("hook-1");
+
+        assert!(matches!(delete_p1(&mut workspace), ActionResult::Ok(_)));
+        assert!(workspace.is_worktree_dismissed(std::path::Path::new("/tmp/test")));
+    }
+
+    #[test]
+    fn deleting_a_plain_project_dismisses_nothing() {
+        let mut workspace = workspace_with_hook("hook-1");
+
+        assert!(matches!(delete_p1(&mut workspace), ActionResult::Ok(_)));
+        assert!(workspace.data().dismissed_worktree_paths.is_empty());
+    }
+
+    #[test]
+    fn a_checkout_resolved_for_an_older_path_is_refused() {
+        let workspace = workspace_with_worktree_hook("hook-1");
+        let checkout = workspace.project("p1").map(LinkedCheckout::resolve);
+        let mut data = workspace.data().clone();
+        data.projects[0]
+            .worktree_info
+            .as_mut()
+            .unwrap()
+            .worktree_path = "/tmp/moved".into();
+        let mut workspace = Workspace::new(data);
+        let mut cx = TestCx {
+            monitor: HookMonitor::new(),
+        };
+
+        let result = delete_project(
+            &mut workspace,
+            &mut FocusManager::default(),
+            "p1".to_string(),
+            checkout,
+            &AppSettings::default(),
+            &mut cx,
+        );
+
+        assert!(matches!(
+            result,
+            ActionResult::Err(message) if message == "project changed while it was being deleted"
+        ));
+        assert!(workspace.project("p1").is_some());
+        assert!(workspace.data().dismissed_worktree_paths.is_empty());
+    }
+
+    /// A repository with one commit and a linked worktree of it. Returns the
+    /// fixture directory (remove it when done) and the worktree checkout.
+    fn linked_worktree_fixture(name: &str) -> (std::path::PathBuf, std::path::PathBuf) {
+        let git = |dir: &std::path::Path, args: &[&str]| {
+            let output = std::process::Command::new("git")
+                .current_dir(dir)
+                .args(args)
+                .output()
+                .expect("run git");
+            assert!(
+                output.status.success(),
+                "git {args:?} failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        };
+        let dir = std::env::temp_dir().join(format!("okena-dismiss-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let main = dir.join("main");
+        std::fs::create_dir_all(main.join("packages/app")).expect("create repo dir");
+        git(&main, &["init", "--initial-branch=main"]);
+        git(&main, &["config", "user.email", "test@example.com"]);
+        git(&main, &["config", "user.name", "Test"]);
+        std::fs::write(main.join("packages/app/README.md"), b"hello").expect("write file");
+        git(&main, &["add", "."]);
+        git(&main, &["commit", "-m", "init"]);
+        let worktree = dir.join("wt");
+        git(
+            &main,
+            &["worktree", "add", worktree.to_str().unwrap(), "-b", "topic"],
+        );
+        let worktree = std::fs::canonicalize(&worktree).expect("canonicalize worktree");
+        (dir, worktree)
+    }
+
+    fn delete_p1(workspace: &mut Workspace) -> ActionResult {
+        let mut cx = TestCx {
+            monitor: HookMonitor::new(),
+        };
+        let checkout = workspace.project("p1").map(LinkedCheckout::resolve);
+        delete_project(
+            workspace,
+            &mut FocusManager::default(),
+            "p1".to_string(),
+            checkout,
+            &AppSettings::default(),
+            &mut cx,
+        )
+    }
+
+    #[test]
+    fn deleting_a_linked_worktree_added_as_a_plain_project_dismisses_its_checkout() {
+        let (dir, worktree) = linked_worktree_fixture("plain");
+        let mut data = workspace_with_hook("hook-1").data().clone();
+        data.projects[0].path = worktree.to_string_lossy().into_owned();
+        let mut workspace = Workspace::new(data);
+
+        assert!(matches!(delete_p1(&mut workspace), ActionResult::Ok(_)));
+
+        assert!(workspace.is_worktree_dismissed(&worktree));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn deleting_a_worktree_row_without_a_recorded_checkout_dismisses_the_checkout_root() {
+        let (dir, worktree) = linked_worktree_fixture("subdir");
+        let subdir = worktree.join("packages/app");
+        let mut data = workspace_with_worktree_hook("hook-1").data().clone();
+        data.projects[0].path = subdir.to_string_lossy().into_owned();
+        data.projects[0]
+            .worktree_info
+            .as_mut()
+            .unwrap()
+            .worktree_path = String::new();
+        let mut workspace = Workspace::new(data);
+
+        assert!(matches!(delete_p1(&mut workspace), ActionResult::Ok(_)));
+
+        assert!(workspace.is_worktree_dismissed(&worktree));
+        assert!(!workspace.is_worktree_dismissed(&subdir));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn start_page_defers_every_pane_of_a_cloned_worktree_layout() {
+        let (dir, checkout) = linked_worktree_fixture("multiple-panes");
+        let main = dir.join("main");
+        let mut data = workspace_with_hook("hook-1").data().clone();
+        data.projects[0].path = main.to_string_lossy().into_owned();
+        data.projects[0].layout = Some(LayoutNode::Tabs {
+            active_tab: 1,
+            children: vec![LayoutNode::new_terminal(), LayoutNode::new_terminal()],
+        });
+        let mut ws = Workspace::new(data);
+        let mut cx = TestCx {
+            monitor: HookMonitor::new(),
+        };
+        let cwd = checkout.to_str().unwrap();
+        let settings = AppSettings::default();
+        let project_id = ws
+            .register_worktree_project(
+                "p1",
+                "multiple-panes",
+                &main,
+                cwd,
+                cwd,
+                &settings.hooks,
+                crate::workspace::state::WindowId::Main,
+                &mut cx,
+            )
+            .unwrap();
+        ws.defer_initial_terminals(&project_id, &mut cx);
+        let backend = RecordingBackend::default();
+        let result = super::spawn_uninitialized_terminals(
+            &mut ws,
+            &project_id,
+            &backend,
+            &Default::default(),
+            &settings,
+            None,
+            &mut cx,
+        );
+        assert!(matches!(result, ActionResult::Ok(_)));
+        assert!(backend.shells.lock().unwrap().is_empty());
+        let layout = ws.project(&project_id).unwrap().layout.as_ref().unwrap();
+        let pages: Vec<_> = (0..2)
+            .map(|i| layout.get_at_path(&[i]).unwrap().start_page().unwrap())
+            .collect();
+        assert!(pages.iter().all(|page| page.cwd == cwd));
+        assert_ne!(pages[0].id, pages[1].id);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    fn add_nesting(workspace: &mut Workspace, path: &std::path::Path) -> serde_json::Value {
+        add_nesting_resolved(workspace, path, None)
+    }
+
+    fn add_nesting_resolved(
+        workspace: &mut Workspace,
+        path: &std::path::Path,
+        resolved: Option<(Vec<WorktreeParentCandidate>, WorktreePlacement)>,
+    ) -> serde_json::Value {
+        let mut cx = TestCx {
+            monitor: HookMonitor::new(),
+        };
+        let result = super::add_project_nesting_worktree(
+            workspace,
+            crate::workspace::state::WindowId::Main,
+            "given name".to_string(),
+            path.to_string_lossy().into_owned(),
+            false,
+            resolved,
+            &RecordingBackend::default(),
+            &TerminalsRegistry::default(),
+            &AppSettings::default(),
+            &mut cx,
+        );
+        let ActionResult::Ok(Some(reply)) = result else {
+            panic!("expected a reply naming the new project");
+        };
+        reply
+    }
+
+    #[test]
+    fn adding_a_linked_worktree_as_a_project_nests_it_under_its_main_checkout() {
+        let (dir, worktree) = linked_worktree_fixture("nest-add");
+        let main = std::fs::canonicalize(dir.join("main")).unwrap();
+        let mut data = workspace_with_hook("hook-1").data().clone();
+        data.projects[0].path = main.to_string_lossy().into_owned();
+        let mut workspace = Workspace::new(data);
+
+        let reply = add_nesting(&mut workspace, &worktree);
+        assert_eq!(reply["parent_project_id"], "p1");
+        assert!(reply.get("not_nested").is_none());
+        let id = reply["project_id"].as_str().unwrap().to_string();
+        let row = workspace.project(&id).unwrap();
+        let metadata = row.worktree_info.as_ref().expect("a worktree row");
+        assert_eq!(metadata.branch_name, "topic");
+        assert_eq!(row.path, worktree.to_string_lossy());
+        assert!(!reply["terminal_id"].is_null(), "it starts a terminal");
+        assert!(workspace.project("p1").unwrap().worktree_ids.contains(&id));
+        assert!(!workspace.data().project_order.contains(&id));
+
+        // The main checkout itself is an ordinary project.
+        let reply = add_nesting(&mut workspace, &main.join("packages/app"));
+        assert!(reply.get("parent_project_id").is_none());
+        assert!(reply.get("not_nested").is_none());
+        let id = reply["project_id"].as_str().unwrap();
+        assert!(workspace.project(id).unwrap().worktree_info.is_none());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_placement_resolved_off_the_lock_is_used_only_while_its_candidates_hold() {
+        let (dir, worktree) = linked_worktree_fixture("nest-resolved");
+        let main = std::fs::canonicalize(dir.join("main")).unwrap();
+        let mut data = workspace_with_hook("hook-1").data().clone();
+        data.projects[0].path = main.to_string_lossy().into_owned();
+        let mut workspace = Workspace::new(data);
+        let stand_in = || WorktreePlacement::TopLevel {
+            reason: "resolved off the lock".to_string(),
+        };
+
+        // Candidates unchanged: the resolved placement is used as it is.
+        let current = workspace.worktree_parent_candidates();
+        let reply = add_nesting_resolved(&mut workspace, &worktree, Some((current, stand_in())));
+        assert_eq!(reply["not_nested"], "resolved off the lock");
+        let id = reply["project_id"].as_str().unwrap().to_string();
+        let mut cx = TestCx {
+            monitor: HookMonitor::new(),
+        };
+        workspace.delete_project(
+            &mut FocusManager::default(),
+            &id,
+            &HooksConfig::default(),
+            &mut cx,
+        );
+
+        // Candidates changed since: it is worked out again under the lock.
+        let reply = add_nesting_resolved(&mut workspace, &worktree, Some((Vec::new(), stand_in())));
+        assert_eq!(reply["parent_project_id"], "p1");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_linked_worktree_without_its_parent_project_is_added_top_level_with_the_reason() {
+        let (dir, worktree) = linked_worktree_fixture("nest-orphan");
+        let mut workspace = workspace_with_hook("hook-1");
+
+        let reply = add_nesting(&mut workspace, &worktree);
+        assert!(reply.get("parent_project_id").is_none());
+        let reason = reply["not_nested"].as_str().expect("why it was not nested");
+        assert!(reason.contains("no project"), "{reason}");
+        let id = reply["project_id"].as_str().unwrap();
+        let row = workspace.project(id).unwrap();
+        assert!(row.worktree_info.is_none());
+        assert_eq!(row.name, "given name");
+        assert!(workspace.data().project_order.iter().any(|p| p == id));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn adding_a_discovered_worktree_honors_start_page_and_forgets_its_dismissal() {
+        verify_discovered_worktree(false);
+        verify_discovered_worktree(true);
+    }
+
+    fn verify_discovered_worktree(start_page: bool) {
+        let (dir, worktree) = linked_worktree_fixture("track");
+        let main = std::fs::canonicalize(dir.join("main")).unwrap();
+        let mut data = workspace_with_hook("hook-1").data().clone();
+        data.projects[0].path = main.to_string_lossy().into_owned();
+        let mut workspace = Workspace::new(data);
+        let worktree_path = worktree.to_string_lossy().into_owned();
+        workspace.dismiss_worktree(&worktree_path);
+        let mut cx = TestCx {
+            monitor: HookMonitor::new(),
+        };
+
+        let backend = RecordingBackend::default();
+        let result = super::add_discovered_worktree(
+            &mut workspace,
+            crate::workspace::state::WindowId::Main,
+            "p1".to_string(),
+            worktree_path,
+            "topic".to_string(),
+            start_page,
+            &backend,
+            &TerminalsRegistry::default(),
+            &AppSettings::default(),
+            &mut cx,
+        );
+
+        let ActionResult::Ok(Some(reply)) = result else {
+            panic!("expected the new project in the reply");
+        };
+        let id = reply["project_id"].as_str().unwrap();
+        let project = workspace.project(id).unwrap();
+        let layout = project.layout.as_ref().unwrap();
+        assert_eq!(layout.start_page().is_some(), start_page);
+        assert_eq!(reply["terminal_id"].is_null(), start_page);
+        assert_eq!(
+            backend.shells.lock().unwrap().len(),
+            usize::from(!start_page)
+        );
+        assert!(
+            workspace
+                .project("p1")
+                .unwrap()
+                .worktree_ids
+                .iter()
+                .any(|child| child == id)
+        );
+        assert!(!workspace.is_worktree_dismissed(&worktree));
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -1191,6 +1722,7 @@ mod clone_project_tests {
         Workspace::new(WorkspaceData {
             version: 1,
             agent_session_history: Default::default(),
+            dismissed_worktree_paths: Vec::new(),
             projects: vec![],
             project_order: vec![],
             service_panel_heights: HashMap::new(),
@@ -1204,6 +1736,10 @@ mod clone_project_tests {
     fn git(dir: &Path, args: &[&str]) {
         let output = Command::new("git")
             .current_dir(dir)
+            // Never sign fixture commits: a global `commit.gpgsign = true`
+            // sends every parallel test through one gpg-agent, which fails
+            // some of them.
+            .args(["-c", "commit.gpgsign=false"])
             .args(args)
             .output()
             .expect("run git");
@@ -1249,6 +1785,7 @@ mod clone_project_tests {
             parent.to_string_lossy().into_owned(),
             "checkout".to_string(),
             "My Clone".to_string(),
+            false,
             &super::hook_action_tests::RecordingBackend::default(),
             &TerminalsRegistry::default(),
             &AppSettings::default(),
@@ -1291,6 +1828,7 @@ mod clone_project_tests {
             parent.to_string_lossy().into_owned(),
             "checkout".to_string(),
             "My Clone".to_string(),
+            false,
             &super::hook_action_tests::RecordingBackend::default(),
             &TerminalsRegistry::default(),
             &AppSettings::default(),
@@ -1313,6 +1851,7 @@ mod clone_project_tests {
             "/tmp".to_string(),
             "../escape".to_string(),
             "Escape".to_string(),
+            false,
             &super::hook_action_tests::RecordingBackend::default(),
             &TerminalsRegistry::default(),
             &AppSettings::default(),
@@ -1338,6 +1877,7 @@ mod set_show_in_overview_tests {
         WorkspaceData {
             version: 1,
             agent_session_history: Default::default(),
+            dismissed_worktree_paths: Vec::new(),
             projects: vec![],
             project_order: vec![],
             service_panel_heights: HashMap::new(),
@@ -1356,6 +1896,7 @@ mod set_show_in_overview_tests {
             path: "/tmp/test".to_string(),
             layout: None,
             terminal_names: HashMap::new(),
+            status: None,
             hidden_terminals: HashMap::new(),
             worktree_info: None,
             worktree_ids: Vec::new(),

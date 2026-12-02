@@ -1,13 +1,17 @@
 use crate::client::handler::MobileConnectionHandler;
-use crate::client::terminal_holder::TerminalHolder;
+use crate::client::terminal_holder::{TerminalActivity, TerminalHolder};
 
-use okena_core::api::{ActionRequest, ApiFullscreen, ApiLayoutNode, StateResponse};
+use okena_core::api::{
+    ActionRequest, ApiFullscreen, ApiLayoutNode, ApiTerminalAttention, ApiUsage, ApiUsageProvider,
+    StateResponse,
+};
 use okena_transport::client::{
-    ConnectionEvent, ConnectionStatus, RemoteClient, RemoteConnectionConfig, WsClientMessage,
-    make_prefixed_id,
+    ConnectionEvent, ConnectionStatus, RemoteClient, RemoteConnectionConfig, StateSyncPolicy,
+    TrafficStats, WsClientMessage, make_prefixed_id,
 };
 use parking_lot::RwLock;
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, OnceLock};
 
 static MANAGER: OnceLock<ConnectionManager> = OnceLock::new();
@@ -15,14 +19,60 @@ static MANAGER: OnceLock<ConnectionManager> = OnceLock::new();
 pub struct ConnectionManager {
     runtime: Arc<tokio::runtime::Runtime>,
     connections: RwLock<HashMap<String, MobileConnection>>,
+    /// The app is in the background: connections defer state fetches.
+    in_background: std::sync::atomic::AtomicBool,
 }
+
+/// Least time between two state fetches on the phone. A busy workspace bumps
+/// the state several times a second (agent status edges, finished commands,
+/// git); each fetch downloads the whole snapshot.
+const STATE_SYNC_MIN_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
 
 struct MobileConnection {
     client: RwLock<RemoteClient<MobileConnectionHandler>>,
     handler: Arc<MobileConnectionHandler>,
     status: RwLock<ConnectionStatus>,
     state_cache: RwLock<Option<StateResponse>>,
+    /// Bumped on every stored usage change so pollers can skip unchanged
+    /// snapshots cheaply (`usage_revision`).
+    usage_revision: AtomicU32,
     _event_task: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl MobileConnection {
+    fn store_usage(&self, usage: Option<ApiUsage>) {
+        let mut client = self.client.write();
+        if client.usage() == usage.as_ref() {
+            return;
+        }
+        client.set_usage(usage);
+        self.usage_revision.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Store a snapshot that arrived outside the WS stream (the refresh POST
+    /// response). It only replaces a snapshot the stream already delivered and
+    /// never an even newer one, so it can neither resurrect usage after a
+    /// disconnect nor overwrite a `usage_changed` push that overtook it.
+    fn store_usage_if_newer(&self, usage: ApiUsage) {
+        let mut client = self.client.write();
+        let Some(current) = client.usage() else {
+            return;
+        };
+        if current == &usage || current.generated_at > usage.generated_at {
+            return;
+        }
+        client.set_usage(Some(usage));
+        self.usage_revision.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// Whether `usage` shows a fetch running for `provider` (any provider when
+/// `None`).
+fn usage_fetch_running(usage: &ApiUsage, provider: Option<ApiUsageProvider>) -> bool {
+    usage
+        .providers
+        .iter()
+        .any(|entry| entry.fetching && provider.is_none_or(|wanted| entry.provider == wanted))
 }
 
 fn merge_layout_presentation(server: &ApiLayoutNode, local: &ApiLayoutNode) -> ApiLayoutNode {
@@ -232,6 +282,29 @@ fn apply_terminal_presentation(
     }
 }
 
+/// Terminals whose bell / notification timestamp moved between two states:
+/// `(terminal_id, bell, notification)`. A terminal absent from `previous` had
+/// none yet, so any stamp it now has is new. Only movement counts, so the
+/// phone never compares the server's clock with its own; the first state of a
+/// connection is the baseline and raises nothing.
+fn new_attention(
+    previous: &HashMap<String, ApiTerminalAttention>,
+    next: &HashMap<String, ApiTerminalAttention>,
+) -> Vec<(String, bool, bool)> {
+    let moved = |before: Option<u64>, now: Option<u64>| now > before;
+    let mut raised: Vec<(String, bool, bool)> = next
+        .iter()
+        .filter_map(|(terminal_id, now)| {
+            let before = previous.get(terminal_id).copied().unwrap_or_default();
+            let bell = moved(before.bell_at, now.bell_at);
+            let notification = moved(before.notification_at, now.notification_at);
+            (bell || notification).then(|| (terminal_id.clone(), bell, notification))
+        })
+        .collect();
+    raised.sort();
+    raised
+}
+
 fn merge_state_presentation(next: &mut StateResponse, previous: &StateResponse) {
     for project in &mut next.projects {
         let Some(previous_project) = previous.projects.iter().find(|old| old.id == project.id)
@@ -321,8 +394,53 @@ impl ConnectionManager {
             ConnectionManager {
                 runtime: Arc::new(runtime),
                 connections: RwLock::new(HashMap::new()),
+                in_background: std::sync::atomic::AtomicBool::new(false),
             }
         });
+    }
+
+    /// The global singleton, or `None` before `init()`. The C ABI in
+    /// `crate::render` uses this so a native caller can never panic the app.
+    pub fn try_get() -> Option<&'static ConnectionManager> {
+        MANAGER.get()
+    }
+
+    /// Ids of all live connections.
+    pub fn connection_ids(&self) -> Vec<String> {
+        self.connections.read().keys().cloned().collect()
+    }
+
+    /// Unprefixed ids of the terminals a connection currently mirrors, or
+    /// `None` for an unknown connection.
+    pub fn terminal_ids(&self, conn_id: &str) -> Option<Vec<String>> {
+        let connections = self.connections.read();
+        let conn = connections.get(conn_id)?;
+        let terminals = conn.handler.terminals().read();
+        let mut ids: Vec<String> = terminals
+            .keys()
+            .map(|k| okena_transport::client::strip_prefix(k, conn_id))
+            .collect();
+        ids.sort();
+        Some(ids)
+    }
+
+    /// Activity signals of every terminal a connection mirrors, keyed by the
+    /// unprefixed terminal id. Empty for an unknown connection.
+    pub fn terminal_activity(&self, conn_id: &str) -> Vec<(String, TerminalActivity)> {
+        let connections = self.connections.read();
+        let Some(conn) = connections.get(conn_id) else {
+            return Vec::new();
+        };
+        let terminals = conn.handler.terminals().read();
+        terminals
+            .iter()
+            .map(|(k, holder)| {
+                (
+                    okena_transport::client::strip_prefix(k, conn_id),
+                    holder.activity(),
+                )
+            })
+            .collect()
     }
 
     /// Get the global singleton. Panics if `init()` hasn't been called.
@@ -421,6 +539,19 @@ impl ConnectionManager {
         let (event_tx, event_rx) = async_channel::bounded::<ConnectionEvent>(256);
 
         let client = RemoteClient::new(config, self.runtime.clone(), handler.clone(), event_tx);
+        // The phone shows one terminal at a time: stream nothing until the UI
+        // names what is on screen (`set_streamed_terminals`), instead of
+        // downloading every terminal's output on connect.
+        client.set_streamed_terminals(Some(Vec::new()));
+        // Coalesce state fetches, hold them in the background, and skip the
+        // settings, which the app does not use.
+        client.set_state_sync(StateSyncPolicy {
+            min_interval: STATE_SYNC_MIN_INTERVAL,
+            deferred: self.in_background.load(Ordering::Relaxed),
+            fetch_settings: false,
+        });
+        // The app shows no host metrics; skip the 2 s `system_stats` push.
+        client.set_system_stats_push(false);
 
         // Spawn event processor task
         let conn_id_clone = conn_id.clone();
@@ -432,6 +563,7 @@ impl ConnectionManager {
             handler,
             status,
             state_cache,
+            usage_revision: AtomicU32::new(0),
             _event_task: None,
         };
 
@@ -463,6 +595,100 @@ impl ConnectionManager {
         }
     }
 
+    /// Retry a connection right away with a fresh attempt budget.
+    ///
+    /// - `Reconnecting`: abort the in-flight attempt / backoff sleep and dial
+    ///   now; terminals and cached state stay.
+    /// - `Connecting` or `Error`: restart the whole connect (health → token →
+    ///   WS), again keeping terminals and cached state.
+    /// - `Connected`: probe the session; a dead socket reconnects within a few
+    ///   seconds, a live one is left alone.
+    /// - `Pairing` / `Disconnected`: nothing to retry.
+    pub fn reconnect_now(&self, conn_id: &str) {
+        let connections = self.connections.read();
+        if let Some(conn) = connections.get(conn_id) {
+            Self::retry_connection(conn_id, conn);
+        }
+    }
+
+    fn retry_connection(conn_id: &str, conn: &MobileConnection) {
+        let status = conn.status.read().clone();
+        match status {
+            ConnectionStatus::Reconnecting { attempt } => {
+                log::info!("[{conn_id}] retry now (was reconnecting, attempt {attempt})");
+                conn.client.read().reconnect_now();
+            }
+            ConnectionStatus::Connecting | ConnectionStatus::Error(_) => {
+                log::info!("[{conn_id}] retry now: restarting connect");
+                *conn.status.write() = ConnectionStatus::Connecting;
+                conn.client.write().reconnect();
+            }
+            ConnectionStatus::Connected => {
+                conn.client.read().probe_connection();
+            }
+            ConnectionStatus::Pairing | ConnectionStatus::Disconnected => {}
+        }
+    }
+
+    /// The app came to the foreground: resume reconnecting and retry every
+    /// connection immediately (see [`Self::reconnect_now`]). The kick goes out
+    /// before the resume so a loop waiting in the background starts its next
+    /// attempt with a fresh budget.
+    pub fn on_app_foreground(&self) {
+        let connections = self.connections.read();
+        for (conn_id, conn) in connections.iter() {
+            log::info!(
+                "[{conn_id}] app foreground, status {:?}",
+                *conn.status.read()
+            );
+            Self::retry_connection(conn_id, conn);
+            conn.client.read().set_reconnect_paused(false);
+        }
+    }
+
+    /// The app went to the background: stop dialing. An established session
+    /// is kept (and keeps its keepalive); if it dies, the reconnect loop waits
+    /// for the foreground instead of burning its budget on attempts that
+    /// Android's Doze would drop anyway.
+    pub fn on_app_background(&self) {
+        let connections = self.connections.read();
+        for (conn_id, conn) in connections.iter() {
+            log::info!("[{conn_id}] app background, pausing reconnects");
+            conn.client.read().set_reconnect_paused(true);
+        }
+    }
+
+    /// Stream PTY output only for these terminals (unprefixed ids): the ones
+    /// on screen. Survives reconnects; the rest keep their last content until
+    /// streamed again, when the server sends a fresh snapshot.
+    pub fn set_streamed_terminals(&self, conn_id: &str, terminal_ids: Vec<String>) {
+        let connections = self.connections.read();
+        if let Some(conn) = connections.get(conn_id) {
+            conn.client
+                .read()
+                .set_streamed_terminals(Some(terminal_ids));
+        }
+    }
+
+    /// The app went to (or left) the background. In the background no state is
+    /// fetched; a state that changed meanwhile is fetched once on return.
+    /// Unlike [`Self::on_app_background`] this also applies while the Android
+    /// connection service keeps the session alive.
+    pub fn set_app_in_background(&self, background: bool) {
+        self.in_background.store(background, Ordering::Relaxed);
+        for conn in self.connections.read().values() {
+            conn.client.read().set_state_sync_deferred(background);
+        }
+    }
+
+    /// Payload bytes a connection has received since it was created.
+    pub fn traffic_stats(&self, conn_id: &str) -> Option<TrafficStats> {
+        let connections = self.connections.read();
+        connections
+            .get(conn_id)
+            .map(|conn| conn.client.read().traffic_stats())
+    }
+
     /// Pair with the remote server using a pairing code.
     pub fn pair(&self, conn_id: &str, code: &str) {
         let connections = self.connections.read();
@@ -478,6 +704,9 @@ impl ConnectionManager {
             conn.client.write().disconnect();
             *conn.status.write() = ConnectionStatus::Disconnected;
             *conn.state_cache.write() = None;
+            // `RemoteClient::disconnect` already dropped the usage snapshot;
+            // bump the revision so pollers notice it is gone.
+            conn.usage_revision.fetch_add(1, Ordering::Relaxed);
         }
     }
 
@@ -507,7 +736,54 @@ impl ConnectionManager {
             .and_then(|conn| conn.client.read().config().pinned_cert_sha256.clone())
     }
 
-    /// Get the cached remote state.
+    /// Latest agent usage snapshot pushed by the server, if any.
+    pub fn get_usage(&self, conn_id: &str) -> Option<ApiUsage> {
+        let connections = self.connections.read();
+        connections
+            .get(conn_id)
+            .and_then(|conn| conn.client.read().usage().cloned())
+    }
+
+    /// Changes whenever the stored usage snapshot changes (0 = never set).
+    pub fn usage_revision(&self, conn_id: &str) -> u32 {
+        let connections = self.connections.read();
+        connections
+            .get(conn_id)
+            .map(|conn| conn.usage_revision.load(Ordering::Relaxed))
+            .unwrap_or(0)
+    }
+
+    /// Store a usage snapshot for a connection, as `usage_changed` does.
+    #[cfg(test)]
+    pub fn set_usage(&self, conn_id: &str, usage: Option<ApiUsage>) {
+        let connections = self.connections.read();
+        if let Some(conn) = connections.get(conn_id) {
+            conn.store_usage(usage);
+        }
+    }
+
+    /// Ask the daemon to refetch usage (`POST /v1/usage/refresh`). The daemon
+    /// throttles per provider; the fresh result arrives as `usage_changed`.
+    /// Returns whether a fetch is running for the requested provider(s) per the
+    /// snapshot the POST answers with (`false` when the request was throttled),
+    /// and stores that snapshot when it is newer than the cached one.
+    pub async fn request_usage_refresh(
+        &self,
+        conn_id: &str,
+        provider: Option<ApiUsageProvider>,
+    ) -> anyhow::Result<bool> {
+        let (config, token) = self.http_auth(conn_id)?;
+        let usage =
+            okena_transport::remote_action::request_usage_refresh_async(&config, &token, provider)
+                .await
+                .map_err(anyhow::Error::msg)?;
+        let running = usage_fetch_running(&usage, provider);
+        if let Some(conn) = self.connections.read().get(conn_id) {
+            conn.store_usage_if_newer(usage);
+        }
+        Ok(running)
+    }
+
     pub fn get_state(&self, conn_id: &str) -> Option<StateResponse> {
         let connections = self.connections.read();
         connections
@@ -675,6 +951,19 @@ impl ConnectionManager {
         );
     }
 
+    /// The connection config and bearer token for HTTP requests to its server.
+    pub fn http_auth(&self, conn_id: &str) -> anyhow::Result<(RemoteConnectionConfig, String)> {
+        let connections = self.connections.read();
+        let conn = connections
+            .get(conn_id)
+            .ok_or_else(|| anyhow::anyhow!("Connection not found: {}", conn_id))?;
+        let config = conn.client.read().config().clone();
+        let token = config
+            .effective_auth_token()
+            .ok_or_else(|| anyhow::anyhow!("No auth token for connection: {}", conn_id))?;
+        Ok((config, token))
+    }
+
     /// Send an action to the remote server via POST /v1/actions.
     pub async fn send_action(&self, conn_id: &str, action: ActionRequest) -> anyhow::Result<()> {
         self.send_action_with_response(conn_id, action).await?;
@@ -687,18 +976,7 @@ impl ConnectionManager {
         conn_id: &str,
         action: ActionRequest,
     ) -> anyhow::Result<String> {
-        let (config, token) = {
-            let connections = self.connections.read();
-            let conn = connections
-                .get(conn_id)
-                .ok_or_else(|| anyhow::anyhow!("Connection not found: {}", conn_id))?;
-            let config = conn.client.read().config().clone();
-            let token = config
-                .effective_auth_token()
-                .ok_or_else(|| anyhow::anyhow!("No auth token for connection: {}", conn_id))?;
-            (config, token)
-        };
-
+        let (config, token) = self.http_auth(conn_id)?;
         let response = okena_transport::remote_action::post_action_async(&config, &token, action)
             .await
             .map_err(anyhow::Error::msg)?;
@@ -723,6 +1001,7 @@ impl ConnectionManager {
 
             match event {
                 ConnectionEvent::StatusChanged { status, .. } => {
+                    log::info!("[{conn_id}] status {status:?}");
                     *conn.status.write() = status;
                 }
                 ConnectionEvent::TokenObtained {
@@ -763,11 +1042,34 @@ impl ConnectionManager {
                 ConnectionEvent::StateReceived { mut state, .. } => {
                     let mut cache = conn.state_cache.write();
                     if let Some(previous) = cache.as_ref() {
+                        // Bells and notifications of terminals the phone does
+                        // not stream reach it only through the state. One a
+                        // terminal already showed in its own output since the
+                        // last state is the same event, maybe already seen.
+                        let raised =
+                            new_attention(&previous.terminal_attention, &state.terminal_attention);
+                        let terminals = conn.handler.terminals().read();
+                        let mut local: HashMap<&str, (bool, bool)> = terminals
+                            .iter()
+                            .map(|(id, holder)| (id.as_str(), holder.take_local_attention()))
+                            .collect();
+                        for (terminal_id, bell, notification) in raised {
+                            let prefixed = make_prefixed_id(&conn_id, &terminal_id);
+                            if let Some(holder) = terminals.get(&prefixed) {
+                                let (bell_here, notification_here) =
+                                    local.remove(prefixed.as_str()).unwrap_or_default();
+                                holder.raise_attention(
+                                    bell && !bell_here,
+                                    notification && !notification_here,
+                                );
+                            }
+                        }
+                        drop(terminals);
                         merge_state_presentation(&mut state, previous);
                     } else {
                         state.fullscreen_terminal = None;
                     }
-                    *cache = Some(state);
+                    *cache = Some(*state);
                 }
                 ConnectionEvent::SettingsChanged { .. } => {}
                 ConnectionEvent::SubscriptionMappings { mappings, .. } => {
@@ -780,8 +1082,12 @@ impl ConnectionManager {
                         }
                     }
                 }
+                ConnectionEvent::UsageChanged { usage, .. } => {
+                    conn.store_usage(Some(usage));
+                }
                 ConnectionEvent::SystemStatsChanged { .. }
-                | ConnectionEvent::TerminalFocusRequested { .. } => {}
+                | ConnectionEvent::PresentationRequested { .. }
+                | ConnectionEvent::AppRestartRequested { .. } => {}
                 ConnectionEvent::ServerWarning { message, .. } => {
                     log::warn!("Server warning for {}: {}", conn_id, message);
                 }
@@ -803,8 +1109,40 @@ mod tests {
     use okena_core::shell::ShellType;
     use okena_core::types::SplitDirection;
 
+    fn attention(bell_at: Option<u64>, notification_at: Option<u64>) -> ApiTerminalAttention {
+        ApiTerminalAttention {
+            bell_at,
+            notification_at,
+        }
+    }
+
+    #[test]
+    fn only_moved_attention_stamps_raise() {
+        let previous = HashMap::from([
+            ("t1".to_string(), attention(Some(10), None)),
+            ("t2".to_string(), attention(Some(10), Some(20))),
+        ]);
+        let next = HashMap::from([
+            // Bell rang again.
+            ("t1".to_string(), attention(Some(15), None)),
+            // Unchanged.
+            ("t2".to_string(), attention(Some(10), Some(20))),
+            // New terminal with a notification.
+            ("t3".to_string(), attention(None, Some(5))),
+        ]);
+        assert_eq!(
+            new_attention(&previous, &next),
+            vec![
+                ("t1".to_string(), true, false),
+                ("t3".to_string(), false, true),
+            ]
+        );
+        assert!(new_attention(&next, &next).is_empty());
+    }
+
     fn terminal(id: &str, minimized: bool, shell_type: ShellType) -> ApiLayoutNode {
         ApiLayoutNode::Terminal {
+            start_page: None,
             terminal_id: Some(id.to_string()),
             minimized,
             detached: false,
@@ -812,7 +1150,6 @@ mod tests {
             cols: None,
             rows: None,
             agent: false,
-            show_name_when_inactive: false,
         }
     }
 
@@ -825,6 +1162,7 @@ mod tests {
             show_in_overview: true,
             layout: Some(layout),
             terminal_names: HashMap::new(),
+            status: None,
             terminal_agent_status: HashMap::new(),
             git_status: None,
             folder_color: Default::default(),
@@ -864,6 +1202,8 @@ mod tests {
             spaces: Vec::new(),
             active_space: okena_core::spaces::default_space_id(),
             state_version: 1,
+            supports_start_page: false,
+            supports_command_tabs: false,
             projects,
             focused_project_id: None,
             fullscreen_terminal: None,
@@ -872,6 +1212,11 @@ mod tests {
             windows: Vec::new(),
             hooks: Vec::new(),
             extensions: Vec::new(),
+            claude_dialogs: Default::default(),
+            claude_sessions: Vec::new(),
+            claude_pr_links: Default::default(),
+            live_terminal_ids: Vec::new(),
+            terminal_attention: Default::default(),
         }
     }
 
@@ -955,6 +1300,7 @@ mod tests {
         assert!(matches!(
             &children[0],
             ApiLayoutNode::Terminal {
+                start_page: None,
                 terminal_id: Some(id),
                 minimized: true,
                 ..
@@ -1033,6 +1379,89 @@ mod tests {
             mgr.get_status(&conn_id),
             ConnectionStatus::Connecting
         ));
+
+        mgr.remove_connection(&conn_id);
+    }
+
+    #[test]
+    fn usage_is_stored_per_connection_with_a_revision() {
+        ConnectionManager::init();
+        let mgr = ConnectionManager::get();
+        let first = mgr.add_connection(UNREACHABLE_HOST, 19103, None, true, None);
+        let second = mgr.add_connection(UNREACHABLE_HOST, 19104, None, true, None);
+        assert_eq!(mgr.get_usage(&first), None);
+        assert_eq!(mgr.usage_revision(&first), 0);
+
+        let usage = ApiUsage {
+            generated_at: 42.0,
+            ..ApiUsage::default()
+        };
+        mgr.set_usage(&first, Some(usage.clone()));
+        assert_eq!(mgr.get_usage(&first), Some(usage.clone()));
+        assert_eq!(mgr.usage_revision(&first), 1);
+        assert_eq!(mgr.get_usage(&second), None, "usage is per connection");
+
+        mgr.set_usage(&first, Some(usage));
+        assert_eq!(
+            mgr.usage_revision(&first),
+            1,
+            "identical snapshot keeps the revision"
+        );
+
+        mgr.disconnect(&first);
+        assert_eq!(mgr.get_usage(&first), None, "disconnect drops the snapshot");
+        assert_eq!(mgr.usage_revision(&first), 2);
+        assert_eq!(mgr.usage_revision("missing"), 0);
+
+        mgr.remove_connection(&first);
+        mgr.remove_connection(&second);
+    }
+
+    fn usage_with(generated_at: f64, fetching: &[(&str, bool)]) -> ApiUsage {
+        let providers: Vec<serde_json::Value> = fetching
+            .iter()
+            .map(|(provider, fetching)| {
+                serde_json::json!({ "provider": provider, "status": "ok", "fetching": fetching })
+            })
+            .collect();
+        serde_json::from_value(serde_json::json!({
+            "providers": providers,
+            "generated_at": generated_at,
+        }))
+        .expect("valid usage snapshot")
+    }
+
+    #[test]
+    fn usage_fetch_running_honours_the_requested_provider() {
+        let usage = usage_with(1.0, &[("claude", false), ("codex", true)]);
+        assert!(usage_fetch_running(&usage, None));
+        assert!(usage_fetch_running(&usage, Some(ApiUsageProvider::Codex)));
+        assert!(!usage_fetch_running(&usage, Some(ApiUsageProvider::Claude)));
+
+        let idle = usage_with(1.0, &[("claude", false), ("codex", false)]);
+        assert!(!usage_fetch_running(&idle, None));
+        assert!(!usage_fetch_running(&ApiUsage::default(), None));
+    }
+
+    #[test]
+    fn refresh_snapshot_only_replaces_an_older_streamed_one() {
+        ConnectionManager::init();
+        let mgr = ConnectionManager::get();
+        let conn_id = mgr.add_connection(UNREACHABLE_HOST, 19105, None, true, None);
+        let store = |usage: ApiUsage| {
+            mgr.connections.read()[&conn_id].store_usage_if_newer(usage);
+        };
+
+        store(usage_with(10.0, &[("claude", true)]));
+        assert_eq!(mgr.get_usage(&conn_id), None, "nothing streamed yet");
+
+        mgr.set_usage(&conn_id, Some(usage_with(10.0, &[("claude", false)])));
+        store(usage_with(5.0, &[("claude", true)]));
+        assert_eq!(mgr.get_usage(&conn_id).map(|u| u.generated_at), Some(10.0));
+
+        store(usage_with(11.0, &[("claude", true)]));
+        assert_eq!(mgr.get_usage(&conn_id).map(|u| u.generated_at), Some(11.0));
+        assert_eq!(mgr.usage_revision(&conn_id), 2);
 
         mgr.remove_connection(&conn_id);
     }

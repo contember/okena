@@ -31,15 +31,17 @@ okena-views-extensions = { path = "../okena-views-extensions" }
 # Extension system
 okena-extensions = { path = "../okena-extensions" }
 okena-ext-updater = { path = "../okena-ext-updater" }
+# Daemon usage mirror the Claude/Codex usage widgets read.
+okena-usage = { path = "../okena-usage" }
 
 # UI Framework (from Zed repo)
-gpui = { git = "https://github.com/zed-industries/zed", package = "gpui" }
+gpui = { workspace = true }
 
 # UI Components. The grammars are for the harness document editor
 # (`views/harness/editor.rs`): gpui-component declares no default features, so
 # without these its code editor has no highlighting at all. JSON comes with
 # `tree-sitter` itself.
-gpui-component = { git = "https://github.com/longbridge/gpui-component", package = "gpui-component", features = [
+gpui-component = { workspace = true, features = [
     "tree-sitter-markdown-inline",
     "tree-sitter-yaml",
     "tree-sitter-bash",
@@ -59,12 +61,13 @@ serde_json = "1.0"
 # System info (status bar memory/cpu readout)
 sysinfo = "0.33"
 
-# Native desktop notifications (OSC 9 / OSC 777 terminal alerts).
-notify-rust = "4"
-
 # Utilities
 uuid = { version = "1.10", features = ["v4"] }
 dirs = "5.0"
+# Fuzzy matching for the project switcher (same matcher as file search).
+nucleo-matcher = "0.3"
+# Grapheme clusters for the stacked status-lane spine label.
+unicode-segmentation = "1"
 
 # Logging
 log = "0.4"
@@ -79,5 +82,12 @@ anyhow = "1.0"
 # Time handling (cross-platform, thread-safe)
 time = { version = "0.3", features = ["local-offset"] }
 
+[target.'cfg(not(windows))'.dependencies]
+notify-rust = "4"
+
+[target.'cfg(windows)'.dependencies]
+tauri-winrt-notification = "0.7.2"
+windows-registry = "0.6"
+
 [dev-dependencies]
-gpui = { git = "https://github.com/zed-industries/zed", package = "gpui", features = ["test-support"] }
+gpui = { workspace = true, features = ["test-support"] }

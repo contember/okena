@@ -1,4 +1,4 @@
-use okena_core::api::StateResponse;
+use okena_core::api::{ApiWindow, StateResponse};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
@@ -39,6 +39,14 @@ pub enum WsClientMessage {
     /// Declare which projects this client renders, as a full replacement set.
     /// Server-side ids (unprefixed) — scopes the server's `gh` PR/CI fan-out.
     SetVisibleProjects { project_ids: Vec<String> },
+    /// Declare this client's windows, as a full replacement list. Server-side
+    /// project ids (unprefixed) — `GET /v1/state` lists them.
+    SetWindows { windows: Vec<ApiWindow> },
+    /// Whether the server should push `system_stats_changed` to this client.
+    SetSystemStats { enabled: bool },
+    /// Application-level keepalive (`{"type":"ping"}`); the server answers
+    /// `pong`. Sent by the session itself to detect dead connections.
+    Ping,
 }
 
 /// Error type distinguishing auth failures from transient network errors.
@@ -70,10 +78,11 @@ pub enum ConnectionEvent {
         connection_id: String,
         cert_fingerprint: Option<String>,
     },
-    /// Remote state snapshot received
+    /// Remote state snapshot received. Boxed: the snapshot dwarfs every
+    /// other variant (`clippy::large_enum_variant`).
     StateReceived {
         connection_id: String,
-        state: StateResponse,
+        state: Box<StateResponse>,
     },
     /// Daemon-authoritative settings snapshot changed.
     SettingsChanged {
@@ -100,6 +109,12 @@ pub enum ConnectionEvent {
         connection_id: String,
         stats: okena_core::api::ApiSystemStats,
     },
+    /// Agent usage (Claude Code / Codex) measured on the server's machine.
+    /// Full snapshot; arrives right after connecting and on every change.
+    UsageChanged {
+        connection_id: String,
+        usage: okena_core::api::ApiUsage,
+    },
     /// A daemon-originated toast to display on this client (e.g. a remote
     /// lifecycle-hook failure). The daemon has no surface, so it forwards these
     /// over the WebSocket and the client renders them via its `ToastManager`.
@@ -107,11 +122,18 @@ pub enum ConnectionEvent {
         connection_id: String,
         toast: okena_core::api::ApiToast,
     },
-    /// One-shot request for the desktop client to focus and raise an exact
-    /// terminal. IDs are server-local and are prefixed by the manager.
-    TerminalFocusRequested {
+    /// One-shot presentation request (terminal focus, project visibility,
+    /// fullscreen) for the desktop client. IDs are server-local and are
+    /// prefixed by the manager.
+    PresentationRequested {
         connection_id: String,
-        request: okena_core::api::ApiTerminalFocusRequest,
+        request: okena_core::ws::ClientPresentationRequest,
+    },
+    /// The daemon is restarting into an installed update and asks this desktop
+    /// to relaunch once the replacement is up.
+    AppRestartRequested {
+        connection_id: String,
+        request: okena_core::api::ApiAppRestartRequest,
     },
     /// Token was refreshed — save new token and update timestamp
     TokenRefreshed {

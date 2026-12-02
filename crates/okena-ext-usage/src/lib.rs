@@ -7,11 +7,11 @@ mod bar;
 pub mod claude;
 mod codex;
 mod copilot;
+mod pool_summary;
+mod pool_usage;
 pub mod selection;
 mod settings;
 mod util;
-
-pub use claude::resolve_claude_dir;
 
 use gpui::{AnyView, AppContext as _};
 use okena_extensions::{ExtensionInstance, ExtensionManifest, ExtensionRegistration};

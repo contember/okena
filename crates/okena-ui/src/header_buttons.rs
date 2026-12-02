@@ -5,7 +5,6 @@
 
 use crate::theme::ThemeColors;
 use gpui::*;
-use gpui_component::tooltip::Tooltip;
 
 /// All available header actions for terminal panes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -104,15 +103,12 @@ pub fn header_button_base(
     size: ButtonSize,
     t: &ThemeColors,
     tooltip_override: Option<&'static str>,
-    gpui_action: Option<Box<dyn Action>>,
+    gpui_action: Option<crate::shortcuts::ActionShortcut>,
 ) -> Stateful<Div> {
     let tooltip_text = tooltip_override.unwrap_or_else(|| action.tooltip());
-    header_button_plain(action, id_suffix, size, t).tooltip(move |_window, cx| {
-        let mut tooltip = Tooltip::new(tooltip_text);
-        if let Some(ref action) = gpui_action {
-            tooltip = tooltip.action(action.as_ref(), None);
-        }
-        tooltip.build(_window, cx)
+    header_button_plain(action, id_suffix, size, t).tooltip(move |window, cx| match &gpui_action {
+        Some(shortcut) => shortcut.tooltip(tooltip_text, window, cx),
+        None => crate::shortcuts::action_tooltip(tooltip_text, None, window, cx),
     })
 }
 
@@ -128,6 +124,7 @@ pub fn header_button_plain(
 
     let base = div()
         .id(format!("{}-{}", action.id_prefix(), id_suffix))
+        .debug_selector(|| format!("{}-{}", action.id_prefix(), id_suffix))
         .cursor_pointer()
         .w(px(size.button))
         .h(px(size.button))

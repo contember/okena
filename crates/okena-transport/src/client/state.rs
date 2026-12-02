@@ -172,6 +172,8 @@ mod tests {
             spaces: Vec::new(),
             active_space: okena_core::spaces::default_space_id(),
             state_version: 1,
+            supports_start_page: false,
+            supports_command_tabs: false,
             projects,
             focused_project_id: None,
             fullscreen_terminal: None,
@@ -180,6 +182,11 @@ mod tests {
             windows: vec![],
             hooks: Vec::new(),
             extensions: Vec::new(),
+            claude_dialogs: Default::default(),
+            claude_sessions: Vec::new(),
+            claude_pr_links: Default::default(),
+            live_terminal_ids: Vec::new(),
+            terminal_attention: Default::default(),
         }
     }
 
@@ -188,6 +195,7 @@ mod tests {
             None
         } else if terminal_ids.len() == 1 {
             Some(ApiLayoutNode::Terminal {
+                start_page: None,
                 terminal_id: Some(terminal_ids[0].to_string()),
                 minimized: false,
                 detached: false,
@@ -195,7 +203,6 @@ mod tests {
                 cols: None,
                 rows: None,
                 agent: false,
-                show_name_when_inactive: false,
             })
         } else {
             Some(ApiLayoutNode::Split {
@@ -204,6 +211,7 @@ mod tests {
                 children: terminal_ids
                     .iter()
                     .map(|tid| ApiLayoutNode::Terminal {
+                        start_page: None,
                         terminal_id: Some(tid.to_string()),
                         minimized: false,
                         detached: false,
@@ -211,7 +219,6 @@ mod tests {
                         cols: None,
                         rows: None,
                         agent: false,
-                        show_name_when_inactive: false,
                     })
                     .collect(),
             })
@@ -224,6 +231,7 @@ mod tests {
             show_in_overview: true,
             layout,
             terminal_names: Default::default(),
+            status: None,
             terminal_agent_status: Default::default(),
             git_status: None,
             folder_color: Default::default(),
@@ -412,6 +420,7 @@ mod tests {
             active_tab: 0,
             children: vec![
                 ApiLayoutNode::Terminal {
+                    start_page: None,
                     terminal_id: Some("t1".to_string()),
                     minimized: false,
                     detached: false,
@@ -419,9 +428,9 @@ mod tests {
                     cols: None,
                     rows: None,
                     agent: false,
-                    show_name_when_inactive: false,
                 },
                 ApiLayoutNode::Terminal {
+                    start_page: None,
                     terminal_id: None,
                     minimized: false,
                     detached: false,
@@ -429,13 +438,13 @@ mod tests {
                     cols: None,
                     rows: None,
                     agent: false,
-                    show_name_when_inactive: false,
                 },
                 ApiLayoutNode::Split {
                     direction: SplitDirection::Vertical,
                     sizes: vec![50.0, 50.0],
                     children: vec![
                         ApiLayoutNode::Terminal {
+                            start_page: None,
                             terminal_id: Some("t2".to_string()),
                             minimized: false,
                             detached: false,
@@ -443,9 +452,9 @@ mod tests {
                             cols: None,
                             rows: None,
                             agent: false,
-                            show_name_when_inactive: false,
                         },
                         ApiLayoutNode::Terminal {
+                            start_page: None,
                             terminal_id: Some("t3".to_string()),
                             minimized: false,
                             detached: false,
@@ -453,7 +462,6 @@ mod tests {
                             cols: None,
                             rows: None,
                             agent: false,
-                            show_name_when_inactive: false,
                         },
                     ],
                 },
@@ -476,6 +484,7 @@ mod tests {
                 sizes: vec![50.0, 50.0],
                 children: vec![
                     ApiLayoutNode::Terminal {
+                        start_page: None,
                         terminal_id: Some("t1".into()),
                         minimized: false,
                         detached: false,
@@ -483,9 +492,9 @@ mod tests {
                         cols: Some(120),
                         rows: Some(40),
                         agent: false,
-                        show_name_when_inactive: false,
                     },
                     ApiLayoutNode::Terminal {
+                        start_page: None,
                         terminal_id: Some("t2".into()),
                         minimized: false,
                         detached: false,
@@ -493,11 +502,11 @@ mod tests {
                         cols: None,
                         rows: None,
                         agent: false,
-                        show_name_when_inactive: false,
                     },
                 ],
             }),
             terminal_names: Default::default(),
+            status: None,
             terminal_agent_status: Default::default(),
             git_status: None,
             folder_color: FolderColor::default(),
