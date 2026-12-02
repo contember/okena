@@ -2899,11 +2899,6 @@ fn first_proc_child(pid: u32) -> Option<u32> {
         .and_then(|s| s.trim().parse().ok())
 }
 
-#[cfg(not(unix))]
-fn first_proc_child(_pid: u32) -> Option<u32> {
-    None
-}
-
 /// The environment a terminal launches with.
 ///
 /// `OKENA_TERMINAL_ID` belongs here, with everything else that has to reach
