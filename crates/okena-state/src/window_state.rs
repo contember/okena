@@ -97,6 +97,10 @@ pub struct SidebarTreeState {
     pub collapsed_worktrees: HashSet<String>,
     #[serde(default, skip_serializing_if = "HashSet::is_empty")]
     pub collapsed_terminals: HashSet<String>,
+    /// Agent sessions whose sub-agents are folded away in the Agents list,
+    /// by the id of the session at the top of the group.
+    #[serde(default, skip_serializing_if = "HashSet::is_empty")]
+    pub collapsed_agent_groups: HashSet<String>,
 }
 
 impl SidebarTreeState {
@@ -104,6 +108,7 @@ impl SidebarTreeState {
         self.expanded_projects.is_empty()
             && self.collapsed_worktrees.is_empty()
             && self.collapsed_terminals.is_empty()
+            && self.collapsed_agent_groups.is_empty()
     }
 
     pub fn set_project_expanded(&mut self, project_id: &str, expanded: bool) -> bool {
@@ -120,11 +125,12 @@ impl SidebarTreeState {
         project_changed || terminals_changed
     }
 
-    fn project_sets_mut(&mut self) -> [&mut HashSet<String>; 3] {
+    fn project_sets_mut(&mut self) -> [&mut HashSet<String>; 4] {
         [
             &mut self.expanded_projects,
             &mut self.collapsed_worktrees,
             &mut self.collapsed_terminals,
+            &mut self.collapsed_agent_groups,
         ]
     }
 
@@ -517,6 +523,7 @@ mod tests {
                 expanded_projects: HashSet::from(["checkout".into()]),
                 collapsed_worktrees: HashSet::from(["parent".into()]),
                 collapsed_terminals: HashSet::from(["checkout".into()]),
+                collapsed_agent_groups: HashSet::from(["session".into()]),
             },
             os_bounds: Some(WindowBounds {
                 origin_x: 100.0,

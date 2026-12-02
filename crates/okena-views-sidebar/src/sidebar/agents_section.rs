@@ -508,7 +508,9 @@ impl Sidebar {
 
         let t = theme(cx);
         let attention = child_states.iter().any(|c| c.wants_attention());
-        let folded = self.collapsed_agent_groups.contains(&root.info.id);
+        let folded = self
+            .sidebar_tree(cx)
+            .is_some_and(|tree| tree.collapsed_agent_groups.contains(&root.info.id));
         let fold_id = root.info.id.clone();
         // A quiet frame: the cards inside carry the family's colour on their
         // accent bars, so the frame itself needs none.
@@ -556,7 +558,7 @@ impl Sidebar {
                     .on_click(cx.listener({
                         let fold_id = fold_id.clone();
                         move |this, _, _window, cx| {
-                            this.toggle_agent_group(&fold_id);
+                            this.toggle_agent_group(&fold_id, cx);
                             cx.stop_propagation();
                             cx.notify();
                         }
@@ -594,11 +596,20 @@ impl Sidebar {
         agent_order::order_live(&live, &workspace.data().project_order, sort_mode)
     }
 
-    /// Fold or unfold the sub-agents under the agent `id`.
-    pub(super) fn toggle_agent_group(&mut self, id: &str) {
-        if !self.collapsed_agent_groups.remove(id) {
-            self.collapsed_agent_groups.insert(id.to_string());
-        }
+    /// Fold or unfold the sub-agents under the agent `id`. Kept in the
+    /// window's sidebar tree, so a fold outlasts a restart like the rest of it.
+    pub(super) fn toggle_agent_group(&mut self, id: &str, cx: &mut Context<Self>) {
+        self.workspace.update(cx, |ws, cx| {
+            ws.update_sidebar_tree(
+                self.window_id,
+                |tree| {
+                    if !tree.collapsed_agent_groups.remove(id) {
+                        tree.collapsed_agent_groups.insert(id.to_owned());
+                    }
+                },
+                cx,
+            );
+        });
     }
 
     /// Place the agent `dragged` at `drop`: pin it there, move it within the

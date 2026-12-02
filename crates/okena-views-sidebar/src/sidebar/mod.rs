@@ -322,9 +322,6 @@ pub struct Sidebar {
     /// The agent whose menu is open (pin / rename), and where it was
     /// right-clicked.
     pub(super) agent_menu: Option<(String, Point<Pixels>)>,
-    /// Agents whose sub-agents are folded away under their card, in the
-    /// Agents list. Per sidebar and not persisted, like `collapsed_worktrees`.
-    pub(crate) collapsed_agent_groups: HashSet<String>,
     pub(super) overflow_button_bounds: Bounds<Pixels>,
 }
 
@@ -445,7 +442,6 @@ impl Sidebar {
             space_overflow_menu: None,
             space_menu: None,
             agent_menu: None,
-            collapsed_agent_groups: HashSet::new(),
             overflow_button_bounds: Bounds::default(),
         }
     }
@@ -562,7 +558,7 @@ impl Sidebar {
         self.terminal_click_detector.check(terminal_id.to_string())
     }
 
-    fn sidebar_tree<'a>(
+    pub(super) fn sidebar_tree<'a>(
         &self,
         cx: &'a App,
     ) -> Option<&'a okena_workspace::state::SidebarTreeState> {
