@@ -1,12 +1,13 @@
 //! The sidebar "AGENTS" section — a flat, cross-project list of panes running
 //! an AI coding agent that reports its status via `OSC 9001`.
 //!
-//! This is the multi-agent "mission control": every active agent at a glance,
-//! sorted by attention (blocked → done → working → idle), regardless of which
-//! project it lives in. Clicking a row jumps straight to that pane. The section
-//! hides itself when no agent is active, and can be turned off entirely with
-//! the `sidebar.show_agents` setting. Per-pane indicators still live on the
-//! tab itself (see `okena-views-terminal`).
+//! It covers the agents no agent session owns, such as a `claude` started by
+//! hand in a project; sessions have their own cards in the Agents list. Rows
+//! are sorted by attention (blocked → done → working → idle), regardless of
+//! which project they live in, and clicking one jumps to that pane. The
+//! section hides itself when no such agent is active, and the
+//! `sidebar.show_agents` setting turns it off entirely. Per-pane indicators
+//! still live on the tab itself (see `okena-views-terminal`).
 
 use gpui::*;
 use gpui_component::tooltip::Tooltip;
@@ -72,13 +73,23 @@ impl Sidebar {
         div().children(children).into_any_element()
     }
 
-    /// Collect every non-hook terminal across all projects that currently has an
-    /// agent status, sorted by lifecycle priority (blocked first), then project.
+    /// Collect every non-hook terminal in the active space that currently has
+    /// an agent status, sorted by lifecycle priority (blocked first), then
+    /// project.
+    ///
+    /// Agent sessions are left out: the Agents list draws each as a card, and
+    /// the Projects list nests them under their worktree, so listing their
+    /// panes here too showed every session twice, with two status sources
+    /// that could disagree. What is left is what only this section shows: an
+    /// agent started by hand in an ordinary project.
     fn collect_agents(&self, cx: &mut Context<Self>) -> Vec<SidebarAgentInfo> {
         let workspace = self.workspace.read(cx);
         let terminals = self.terminals.lock();
         let mut agents: Vec<SidebarAgentInfo> = Vec::new();
-        for project in workspace.projects() {
+        for project in workspace.projects_in_active_space() {
+            if project.agent_role().is_some() {
+                continue;
+            }
             let Some(layout) = project.layout.as_ref() else {
                 continue;
             };

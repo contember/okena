@@ -34,14 +34,16 @@ shown verbatim.
 - **Tab** — the pane's icon is recolored by lifecycle (blocked = red, error =
   terminal red, working = yellow, done = green, idle = muted). Hovering the tab shows the agent's
   free-form status text.
-- **Sidebar → AGENTS** — a flat, cross-project list of every pane currently
-  reporting a status, sorted by attention (blocked → error → done → working →
+- **Sidebar → AGENTS** — a flat, cross-project list of every pane in the
+  active space that reports a status and belongs to no agent session (a
+  `claude` started by hand in a project); sessions have their own cards in
+  the Agents list and under their worktree. Sorted by attention (blocked → error → done → working →
   idle), then by project, then by terminal. The title is not a sort key, so
   rows don't swap places while agents retitle their panes.
   Each row shows the lifecycle dot, the terminal name, its project, and the
   free-form text. Click a row to jump straight to that pane. The section hides
-  itself when no agent is active, and **Settings → General → Show Agents in
-  Sidebar** (`sidebar.show_agents`, default on) turns it off entirely — the tab
+  itself when no agent is active, and **Settings → General → Sidebar → Show
+  Agents Outside Sessions** (`sidebar.show_agents`, default on) turns it off entirely — the tab
   indicator and notifications are unaffected.
 
   The list is deliberately cross-project, so a row can point at a project the
