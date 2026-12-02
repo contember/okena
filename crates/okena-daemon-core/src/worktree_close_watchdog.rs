@@ -101,6 +101,7 @@ mod tests {
             path: std::env::temp_dir().to_string_lossy().into_owned(),
             layout: None,
             terminal_names: HashMap::from([(terminal_id.into(), "Before remove".into())]),
+            status: None,
             hidden_terminals: Default::default(),
             worktree_info: None,
             worktree_ids: Vec::new(),
@@ -146,6 +147,7 @@ mod tests {
         let mut workspace = Workspace::new(WorkspaceData {
             version: 1,
             agent_session_history: Default::default(),
+            dismissed_worktree_paths: Vec::new(),
             projects: vec![project],
             project_order: vec!["worktree".into()],
             folders: Vec::new(),

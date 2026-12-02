@@ -143,9 +143,11 @@ fn acquire_instance_lock_at(lock_path: PathBuf) -> Result<LockGuard> {
     file.sync_data()?;
 
     Ok(LockGuard {
+        #[cfg(not(windows))]
         path: lock_path,
+        #[cfg(not(windows))]
         identity,
-        file: Some(file),
+        file,
     })
 }
 
@@ -153,21 +155,28 @@ pub fn instance_lock_pid(content: &str) -> Option<u32> {
     content.trim().split(':').next()?.parse().ok()
 }
 
-/// Guard that keeps the OS lock held and removes only its own lock file.
+/// Guard that holds the OS lock and clears the owner record on release.
 pub struct LockGuard {
+    #[cfg(not(windows))]
     path: PathBuf,
+    #[cfg(not(windows))]
     identity: String,
-    file: Option<File>,
+    file: File,
 }
 
 impl Drop for LockGuard {
     fn drop(&mut self) {
+        #[cfg(not(windows))]
         if std::fs::read_to_string(&self.path).is_ok_and(|content| content == self.identity) {
             let _ = std::fs::remove_file(&self.path);
         }
-        if let Some(file) = self.file.take() {
-            let _ = fs2::FileExt::unlock(&file);
+        #[cfg(windows)]
+        {
+            // An open observer can keep a deleted file in delete-pending state.
+            // Keep the path reopenable and clear its owner while we still hold the lock.
+            let _ = self.file.set_len(0);
         }
+        let _ = fs2::FileExt::unlock(&self.file);
     }
 }
 
@@ -263,14 +272,13 @@ pub(crate) fn validate_workspace_data(
     // This must run BEFORE clearing terminal IDs so we can check WSL backend availability.
     #[cfg(windows)]
     for project in &mut data.projects {
-        if project.default_shell.is_none() {
-            if let Some((distro, _)) =
+        if project.default_shell.is_none()
+            && let Some((distro, _)) =
                 okena_terminal::shell_config::parse_wsl_unc_path(&project.path)
-            {
-                project.default_shell = Some(okena_terminal::shell_config::ShellType::Wsl {
-                    distro: Some(distro),
-                });
-            }
+        {
+            project.default_shell = Some(okena_terminal::shell_config::ShellType::Wsl {
+                distro: Some(distro),
+            });
         }
     }
 
@@ -441,7 +449,8 @@ pub(crate) fn validate_workspace_data(
         });
     }
 
-    // Drop per-window references (hidden set, widths, folder-collapse, filter)
+    // Drop per-window references (hidden set, widths, sidebar tree, folder-collapse,
+    // filter)
     // to projects/folders that no longer exist. In-app deletes scrub eagerly;
     // this is the load-time safety net for state that bypassed that path.
     data.scrub_orphan_window_state();
@@ -849,6 +858,9 @@ fn prefix_local_daemon_terminal_ids(layout: &mut LayoutNode) {
 }
 
 fn prefix_local_daemon_window_state_refs(window: &mut WindowState) {
+    window
+        .sidebar_tree
+        .remap_project_ids(prefix_local_daemon_id);
     window.hidden_project_ids = window
         .hidden_project_ids
         .drain()
@@ -1388,6 +1400,7 @@ pub fn default_workspace() -> WorkspaceData {
     WorkspaceData {
         version: WORKSPACE_VERSION,
         agent_session_history: Default::default(),
+        dismissed_worktree_paths: Vec::new(),
         projects: vec![ProjectData {
             id: project_id.clone(),
             name: "Default".to_string(),
@@ -1395,6 +1408,7 @@ pub fn default_workspace() -> WorkspaceData {
             space_id: okena_core::spaces::DEFAULT_SPACE_ID.to_string(),
             layout: Some(LayoutNode::new_terminal()),
             terminal_names: HashMap::new(),
+            status: None,
             hidden_terminals: HashMap::new(),
             worktree_info: None,
             worktree_ids: Vec::new(),
@@ -1438,7 +1452,7 @@ pub fn default_workspace() -> WorkspaceData {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::state::{FolderData, SplitDirection};
+    use crate::state::{FolderData, SidebarTreeState, SplitDirection};
 
     fn test_lock_path() -> PathBuf {
         std::env::temp_dir().join(format!("okena-lock-test-{}", uuid::Uuid::new_v4()))
@@ -1454,11 +1468,32 @@ mod tests {
         };
         assert!(error.to_string().contains("Another Okena instance"));
 
+        #[cfg(windows)]
+        let observer = File::open(&path).expect("concurrent observer opens lock file");
         drop(first);
+        #[cfg(not(windows))]
         assert!(!path.exists(), "owner removes its lock file");
+        #[cfg(windows)]
+        assert!(
+            std::fs::read(&path)
+                .expect("owner record is readable")
+                .is_empty()
+        );
+
         let second = acquire_instance_lock_at(path.clone()).expect("lock after release");
         drop(second);
+        #[cfg(not(windows))]
         assert!(!path.exists());
+        #[cfg(windows)]
+        {
+            assert!(
+                std::fs::read(&path)
+                    .expect("owner record is readable")
+                    .is_empty()
+            );
+            drop(observer);
+            std::fs::remove_file(path).expect("remove test lock file");
+        }
     }
 
     #[test]
@@ -1482,13 +1517,13 @@ mod tests {
         });
         let project_layout = LayoutNode::Terminal {
             terminal_id: Some("remote:local-daemon:t1".to_string()),
+            start_page: None,
             pending_agent_resume: None,
             minimized: true,
             detached: false,
             shell_type: Default::default(),
             zoom_level: 1.25,
             agent: false,
-            show_name_when_inactive: false,
         };
         let layout = ClientWindowLayout {
             version: WINDOW_LAYOUT_VERSION,
@@ -1597,6 +1632,11 @@ mod tests {
         main.project_widths.insert("p2".to_string(), 0.4);
         main.folder_filter = Some("f1".to_string());
         main.folder_collapsed.insert("f2".to_string(), true);
+        main.sidebar_tree.set_project_expanded("p1", true);
+        main.sidebar_tree.collapsed_worktrees.insert("p2".into());
+        main.sidebar_tree
+            .collapsed_terminals
+            .insert("remote:server:p3".into());
         main.hidden_project_ids
             .insert("remote:server:p3".to_string());
         let mut layout = ClientWindowLayout {
@@ -1607,13 +1647,13 @@ mod tests {
                 "p1".to_string(),
                 LayoutNode::Terminal {
                     terminal_id: Some("t1".to_string()),
+                    start_page: None,
                     pending_agent_resume: None,
                     minimized: true,
                     detached: false,
                     shell_type: Default::default(),
                     zoom_level: 1.5,
                     agent: false,
-                    show_name_when_inactive: false,
                 },
             )]),
             service_panel_heights: HashMap::from([("p1".to_string(), 200.0)]),
@@ -1654,6 +1694,19 @@ mod tests {
                 .get("remote:local-daemon:f2")
                 .copied(),
             Some(true),
+        );
+        let tree = &layout.main_window.sidebar_tree;
+        assert_eq!(
+            tree.expanded_projects,
+            std::collections::HashSet::from(["remote:local-daemon:p1".into()])
+        );
+        assert_eq!(
+            tree.collapsed_worktrees,
+            std::collections::HashSet::from(["remote:local-daemon:p2".into()])
+        );
+        assert_eq!(
+            tree.collapsed_terminals,
+            std::collections::HashSet::from(["remote:server:p3".into()])
         );
         let restored = layout
             .project_layouts
@@ -1802,6 +1855,79 @@ mod tests {
         );
     }
 
+    // Written by the v0.45.0 encoders. A failing comparison means the on-disk
+    // format changed: confirm the change is intended before regenerating.
+    const V0_45_WINDOW_LAYOUT: &str = include_str!("../tests/fixtures/v0.45.0/window-layout.json");
+    const V0_45_WORKSPACE: &str = include_str!("../tests/fixtures/v0.45.0/workspace.json");
+
+    /// Fields this fork writes that v0.45.0 did not: a project's or folder's
+    /// space, and each window's agents overview. Everything else must come
+    /// back exactly as v0.45.0 wrote it.
+    const FORK_ADDED_KEYS: &[&str] = &[
+        "space_id",
+        "agent_sort_mode",
+        "agent_layout",
+        "agents_show_info",
+        "projects_show_info",
+        "projects_show_agents",
+        "agents_overview",
+    ];
+
+    /// `saved` keeps every key and value of `fixture`; the only keys it adds
+    /// are the fork's own ([`FORK_ADDED_KEYS`]).
+    fn assert_same_json(saved: &str, fixture: &str) {
+        let saved: serde_json::Value = serde_json::from_str(saved).unwrap();
+        let fixture: serde_json::Value = serde_json::from_str(fixture).unwrap();
+        assert_eq!(without_fork_keys(saved), fixture);
+    }
+
+    fn without_fork_keys(value: serde_json::Value) -> serde_json::Value {
+        use serde_json::Value;
+        match value {
+            Value::Object(map) => Value::Object(
+                map.into_iter()
+                    .filter(|(key, _)| !FORK_ADDED_KEYS.contains(&key.as_str()))
+                    .map(|(key, value)| (key, without_fork_keys(value)))
+                    .collect(),
+            ),
+            Value::Array(items) => Value::Array(items.into_iter().map(without_fork_keys).collect()),
+            other => other,
+        }
+    }
+
+    #[test]
+    fn v0_45_window_layout_loads_and_saves_unchanged() {
+        let path = test_window_layout_path();
+        std::fs::write(&path, V0_45_WINDOW_LAYOUT).unwrap();
+
+        let loaded = load_window_layout_at(&path, || {
+            panic!("legacy workspace must not be loaded when the client file exists")
+        })
+        .unwrap();
+
+        let _ = std::fs::remove_file(path);
+        // An empty tree is the sidebar default: projects collapsed, worktree
+        // and Terminals groups expanded.
+        for window in std::iter::once(&loaded.main_window).chain(&loaded.extra_windows) {
+            assert_eq!(window.sidebar_tree, SidebarTreeState::default());
+        }
+        assert_same_json(
+            &serde_json::to_string_pretty(&loaded).unwrap(),
+            V0_45_WINDOW_LAYOUT,
+        );
+    }
+
+    #[test]
+    fn v0_45_workspace_loads_and_saves_unchanged() {
+        let content = migrate_legacy_json(V0_45_WORKSPACE).unwrap();
+        let loaded = migrate_workspace(serde_json::from_str(&content).unwrap());
+
+        for window in std::iter::once(&loaded.main_window).chain(&loaded.extra_windows) {
+            assert_eq!(window.sidebar_tree, SidebarTreeState::default());
+        }
+        assert_same_json(&encode_workspace(&loaded).unwrap(), V0_45_WORKSPACE);
+    }
+
     #[test]
     fn missing_window_layout_uses_workspace_migration() {
         let path = test_window_layout_path();
@@ -1842,6 +1968,7 @@ mod tests {
             path: "/tmp/test".to_string(),
             layout: Some(LayoutNode::new_terminal()),
             terminal_names: HashMap::new(),
+            status: None,
             hidden_terminals: HashMap::new(),
             worktree_info: None,
             worktree_ids: Vec::new(),
@@ -1883,6 +2010,7 @@ mod tests {
         WorkspaceData {
             version: WORKSPACE_VERSION,
             agent_session_history: Default::default(),
+            dismissed_worktree_paths: Vec::new(),
             projects,
             project_order: order.into_iter().map(String::from).collect(),
             service_panel_heights: HashMap::new(),
@@ -1911,7 +2039,9 @@ mod tests {
             // fixture built from it writes rows the registry can never match
             // and the recovery under test never runs. Start from the resolved
             // path, which is what a checkout anywhere else already is.
-            let root = std::fs::canonicalize(&root).expect("resolve fixture root");
+            // Resolve Windows short names too. Dunce keeps the resulting
+            // drive path compatible with the Git CLI.
+            let root = dunce::canonicalize(&root).expect("resolve fixture root");
             Self { root }
         }
 
@@ -1920,7 +2050,10 @@ mod tests {
         }
 
         fn git(&self, args: &[&str]) {
+            // The user's global config may sign commits; parallel tests then
+            // all queue on one gpg-agent, which fails some of them.
             let output = std::process::Command::new("git")
+                .args(["-c", "commit.gpgsign=false"])
                 .args(args)
                 .output()
                 .expect("run git");
@@ -1966,6 +2099,7 @@ mod tests {
         WorktreeMetadata {
             parent_project_id: parent_id.to_string(),
             color_override: None,
+            custom_name: false,
             main_repo_path: repo.to_string_lossy().into_owned(),
             worktree_path: String::new(),
             branch_name: "some-branch".to_string(),
@@ -2007,7 +2141,7 @@ mod tests {
             zoom_level: 1.0,
             agent: false,
             pending_agent_resume: None,
-            show_name_when_inactive: false,
+            start_page: None,
         }
     }
 
@@ -2132,13 +2266,13 @@ mod tests {
         let mut project = make_project("p1");
         project.layout = Some(LayoutNode::Terminal {
             terminal_id: Some("tid1".to_string()),
+            start_page: None,
             pending_agent_resume: None,
             minimized: true,
             detached: true,
             shell_type: okena_terminal::shell_config::ShellType::Default,
             zoom_level: 1.0,
             agent: false,
-            show_name_when_inactive: false,
         });
         project
             .service_terminals
@@ -2184,22 +2318,22 @@ mod tests {
             children: vec![
                 LayoutNode::Terminal {
                     terminal_id: Some("tid0".to_string()),
+                    start_page: None,
                     pending_agent_resume: None,
                     minimized: false,
                     detached: false,
                     shell_type: okena_terminal::shell_config::ShellType::Default,
                     zoom_level: 1.0,
-                    show_name_when_inactive: false,
                     agent: false,
                 },
                 LayoutNode::Terminal {
                     terminal_id: Some("tid1".to_string()),
+                    start_page: None,
                     pending_agent_resume: None,
                     minimized: false,
                     detached: false,
                     shell_type: okena_terminal::shell_config::ShellType::Default,
                     zoom_level: 1.0,
-                    show_name_when_inactive: false,
                     agent: false,
                 },
             ],
@@ -2341,23 +2475,23 @@ mod tests {
             children: vec![
                 LayoutNode::Terminal {
                     terminal_id: Some("regular-term".to_string()),
+                    start_page: None,
                     pending_agent_resume: None,
                     minimized: false,
                     detached: false,
                     shell_type: okena_terminal::shell_config::ShellType::Default,
                     zoom_level: 1.0,
                     agent: false,
-                    show_name_when_inactive: false,
                 },
                 LayoutNode::Terminal {
                     terminal_id: Some("hook-term".to_string()),
+                    start_page: None,
                     pending_agent_resume: None,
                     minimized: false,
                     detached: false,
                     shell_type: okena_terminal::shell_config::ShellType::Default,
                     zoom_level: 1.0,
                     agent: false,
-                    show_name_when_inactive: false,
                 },
             ],
         });
@@ -2457,6 +2591,7 @@ mod tests {
         let data = WorkspaceData {
             version: 0,
             agent_session_history: Default::default(),
+            dismissed_worktree_paths: Vec::new(),
             projects: vec![],
             project_order: vec![],
             service_panel_heights: HashMap::new(),
@@ -2828,6 +2963,7 @@ mod tests {
         let data = WorkspaceData {
             version: WORKSPACE_VERSION,
             agent_session_history: Default::default(),
+            dismissed_worktree_paths: Vec::new(),
             projects: vec![],
             project_order: vec![],
             service_panel_heights: HashMap::new(),
@@ -2909,12 +3045,12 @@ mod tests {
             let mut project = make_project("p1");
             project.layout = Some(LayoutNode::Terminal {
                 terminal_id: terminal_id.map(str::to_string),
+                start_page: None,
                 pending_agent_resume: Some(agent_session(session_id)),
                 minimized: false,
                 detached: false,
                 shell_type: Default::default(),
                 zoom_level: 1.0,
-                show_name_when_inactive: false,
                 agent: false,
             });
             let data = make_workspace(vec![project], vec!["p1"], vec![]);
@@ -2997,13 +3133,13 @@ mod tests {
         let mut project = make_project("p1");
         project.layout = Some(LayoutNode::Terminal {
             terminal_id: Some("t1".to_string()),
+            start_page: None,
             pending_agent_resume: None,
             minimized: false,
             detached: false,
             shell_type: okena_terminal::shell_config::ShellType::Default,
             zoom_level: 1.0,
             agent: false,
-            show_name_when_inactive: false,
         });
         // t1 is in layout, t2 and t3 are orphaned
         project
@@ -3048,6 +3184,7 @@ mod tests {
         p.worktree_info = Some(crate::state::WorktreeMetadata {
             parent_project_id: parent_id.to_string(),
             color_override: None,
+            custom_name: false,
             main_repo_path: "/tmp/repo".to_string(),
             worktree_path: format!("/tmp/worktrees/{}", id),
             branch_name: String::new(),
@@ -3064,6 +3201,7 @@ mod tests {
         wt_project.worktree_info = Some(WorktreeMetadata {
             parent_project_id: "p1".to_string(),
             color_override: None,
+            custom_name: false,
             main_repo_path: "/tmp/test".to_string(),
             worktree_path: String::new(),
             branch_name: "some-branch".to_string(),
@@ -3090,6 +3228,7 @@ mod tests {
         wt_project.worktree_info = Some(WorktreeMetadata {
             parent_project_id: "p1".to_string(),
             color_override: None,
+            custom_name: false,
             main_repo_path: "/tmp/test".to_string(),
             worktree_path: String::new(),
             branch_name: "some-branch".to_string(),
@@ -3121,6 +3260,7 @@ mod tests {
         wt_project.worktree_info = Some(WorktreeMetadata {
             parent_project_id: "p1".to_string(),
             color_override: None,
+            custom_name: false,
             main_repo_path: "/tmp/test".to_string(),
             worktree_path: String::new(),
             branch_name: "some-branch".to_string(),
@@ -3154,6 +3294,7 @@ mod tests {
         wt_project.worktree_info = Some(WorktreeMetadata {
             parent_project_id: "p1".to_string(),
             color_override: None,
+            custom_name: false,
             main_repo_path: "/tmp/test".to_string(),
             worktree_path: checkout.to_string_lossy().into_owned(),
             branch_name: "some-branch".to_string(),
@@ -3198,8 +3339,8 @@ mod tests {
             .find(|project| project.id == "wt1")
             .expect("legacy monorepo worktree kept");
         assert_eq!(
-            wt.worktree_info.as_ref().unwrap().worktree_path,
-            checkout.to_string_lossy()
+            Path::new(&wt.worktree_info.as_ref().unwrap().worktree_path),
+            checkout
         );
     }
 
@@ -3243,8 +3384,8 @@ mod tests {
             .find(|project| project.id == "outer1")
             .expect("live worktree kept");
         assert_eq!(
-            outer_row.worktree_info.as_ref().unwrap().worktree_path,
-            outer.to_string_lossy()
+            Path::new(&outer_row.worktree_info.as_ref().unwrap().worktree_path),
+            outer
         );
     }
 
@@ -3309,6 +3450,7 @@ mod tests {
         wt.worktree_info = Some(WorktreeMetadata {
             parent_project_id: "p1".to_string(),
             color_override: None,
+            custom_name: false,
             main_repo_path: "/tmp/test".to_string(),
             worktree_path: String::new(),
             branch_name: "some-branch".to_string(),
@@ -3466,6 +3608,7 @@ mod tests {
         wt.worktree_info = Some(WorktreeMetadata {
             parent_project_id: "p1".to_string(),
             color_override: None,
+            custom_name: false,
             main_repo_path: "/tmp/test".to_string(),
             worktree_path: String::new(),
             branch_name: "some-branch".to_string(),
@@ -3494,19 +3637,20 @@ mod tests {
         wt.worktree_info = Some(WorktreeMetadata {
             parent_project_id: "p1".to_string(),
             color_override: None,
+            custom_name: false,
             main_repo_path: "/tmp/test".to_string(),
             worktree_path: String::new(),
             branch_name: "b".to_string(),
         });
         wt.layout = Some(LayoutNode::Terminal {
             terminal_id: Some("stale-layout".to_string()),
+            start_page: None,
             pending_agent_resume: None,
             minimized: false,
             detached: false,
             shell_type: Default::default(),
             zoom_level: 1.0,
             agent: false,
-            show_name_when_inactive: false,
         });
         wt.service_terminals
             .insert("service".to_string(), "stale-service".to_string());
@@ -3574,6 +3718,7 @@ mod tests {
         worktree.worktree_info = Some(WorktreeMetadata {
             parent_project_id: "p1".to_string(),
             color_override: None,
+            custom_name: false,
             main_repo_path: "C:\\repo".to_string(),
             worktree_path: worktree.path.clone(),
             branch_name: "feature".to_string(),
@@ -3583,13 +3728,13 @@ mod tests {
         });
         worktree.layout = Some(LayoutNode::Terminal {
             terminal_id: Some("layout".to_string()),
+            start_page: None,
             pending_agent_resume: None,
             minimized: false,
             detached: false,
             shell_type: ShellType::Default,
             zoom_level: 1.0,
             agent: false,
-            show_name_when_inactive: false,
         });
         worktree
             .service_terminals
@@ -3634,19 +3779,20 @@ mod tests {
         worktree.worktree_info = Some(WorktreeMetadata {
             parent_project_id: "p1".to_string(),
             color_override: None,
+            custom_name: false,
             main_repo_path: "C:\\repo".to_string(),
             worktree_path: worktree.path.clone(),
             branch_name: "feature".to_string(),
         });
         worktree.layout = Some(LayoutNode::Terminal {
             terminal_id: Some("layout".to_string()),
+            start_page: None,
             pending_agent_resume: None,
             minimized: false,
             detached: false,
             shell_type: ShellType::Default,
             zoom_level: 1.0,
             agent: false,
-            show_name_when_inactive: false,
         });
         let mut data = make_workspace(
             vec![make_project("p1"), worktree],

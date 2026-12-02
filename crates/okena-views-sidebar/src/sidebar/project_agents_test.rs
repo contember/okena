@@ -117,7 +117,7 @@ fn the_cursor_reaches_agents_in_display_order(cx: &mut TestAppContext) {
 #[gpui::test]
 fn collapsing_a_repos_worktrees_hides_its_agents(cx: &mut TestAppContext) {
     let sidebar = sidebar(cx, true);
-    sidebar.update(cx, |s, _| s.toggle_worktrees_collapsed("repo"));
+    sidebar.update(cx, |s, cx| s.toggle_worktrees_collapsed("repo", cx));
     assert_eq!(rows(&sidebar, cx), ["project:repo"]);
 }
 

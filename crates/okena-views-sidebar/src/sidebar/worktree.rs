@@ -94,6 +94,11 @@ impl Sidebar {
                         project_id: parent_id.clone(),
                         branch,
                         create_branch: true,
+                        window: None,
+                        layout: None,
+                        terminal_name: None,
+                        wait: false,
+                        start_page: false,
                     },
                     cx,
                 );

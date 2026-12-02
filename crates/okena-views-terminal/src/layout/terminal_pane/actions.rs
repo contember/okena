@@ -371,7 +371,9 @@ impl PathQuoting {
             ShellType::PowerShell { .. } => Self::PowerShell,
             #[cfg(target_os = "windows")]
             ShellType::Wsl { .. } => Self::Posix,
-            ShellType::Custom { path, .. } => Self::for_program(path),
+            ShellType::Custom { path, .. } | ShellType::Program { path, .. } => {
+                Self::for_program(path)
+            }
             // Unresolved `Default` is whatever the OS spawns: ComSpec, i.e. cmd.exe.
             ShellType::Default => {
                 if cfg!(target_os = "windows") {
@@ -871,6 +873,7 @@ mod tests {
 
     /// Names a shell must hand back byte for byte. Control characters are
     /// refused outright, so none appears here.
+    #[cfg(unix)]
     const ROUND_TRIP_PATHS: [&str; 13] = [
         "/tmp/a b.txt",
         "/tmp/it's.txt",

@@ -174,6 +174,7 @@ fn renaming_a_terminal_keeps_the_spaces_typed(cx: &mut TestAppContext) {
     let mut data = workspace_data();
     let mut solo = project(serde_json::json!({ "id": "solo", "name": "solo", "path": "/s" }));
     solo.layout = Some(okena_workspace::state::LayoutNode::Terminal {
+        start_page: None,
         terminal_id: Some("t1".into()),
         minimized: false,
         detached: false,
@@ -181,13 +182,12 @@ fn renaming_a_terminal_keeps_the_spaces_typed(cx: &mut TestAppContext) {
         zoom_level: 1.0,
         agent: false,
         pending_agent_resume: None,
-        show_name_when_inactive: false,
     });
     data.projects.push(solo);
     data.project_order.push("solo".into());
     let (sidebar, actions, vcx) = draw(cx, data, SidebarList::Projects);
     sidebar.update_in(vcx, |s, window, cx| {
-        s.toggle_expanded("solo");
+        s.toggle_expanded("solo", cx);
         s.start_rename("solo".into(), "t1".into(), "zsh".into(), window, cx);
     });
     type_a_name_with_spaces(vcx);

@@ -22,6 +22,15 @@ impl SettingsPanel {
                 false,
                 cx,
             )))
+            .child(section_header("Discovery", &t, cx))
+            .child(section_container(&t).child(self.render_toggle(
+                "wt-auto-track",
+                "Track worktrees created outside Okena",
+                wt.auto_track,
+                false,
+                |state, val, cx| state.set_worktree_auto_track(val, cx),
+                cx,
+            )))
             .child(section_header("Close Defaults", &t, cx))
             .child(
                 section_container(&t)
@@ -66,5 +75,15 @@ impl SettingsPanel {
                         cx,
                     )),
             )
+            .child(section_header("Project Focus", &t, cx))
+            .child(section_container(&t).child(Self::render_toggle_with_desc(
+                "wt-show-hidden-when-focused",
+                "Show hidden worktrees",
+                "Focusing a project also shows its worktrees hidden with the eye toggle",
+                wt.show_hidden_when_focused,
+                false,
+                |state, val, cx| state.set_worktree_show_hidden_when_focused(val, cx),
+                cx,
+            )))
     }
 }

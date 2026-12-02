@@ -5,6 +5,12 @@ indicator, a dedicated **Agents** section in the sidebar that lists every active
 agent across all projects, a matching field in the [remote API](remote.md), and a
 desktop notification when an agent finishes or gets blocked.
 
+Two sequences feed it. Programs that speak the **Program Status Protocol**
+([`OSC 7501`](#the-program-status-protocol-osc-7501)) report natively — Claude
+Code does once Okena answers its support probe. Okena's private
+[`OSC 9001`](#the-wire-format-osc-9001) carries the rest, plus the session
+identity used for resume.
+
 Claude Code is supported out of the box via a [bundled plugin](#claude-code-integration).
 The protocol is agent-agnostic and the resume logic is per-harness, so adding
 another agent is additive — but today Claude Code is the only one that ships
@@ -25,14 +31,18 @@ shown verbatim.
 
 ## What you see
 
-- **Tab** — the pane's icon is recolored by lifecycle (blocked = red, working =
-  yellow, done = green, idle = muted). Hovering the tab shows the agent's
+- **Tab** — the pane's icon is recolored by lifecycle (blocked = red, error =
+  terminal red, working = yellow, done = green, idle = muted). Hovering the tab shows the agent's
   free-form status text.
 - **Sidebar → AGENTS** — a flat, cross-project list of every pane currently
-  reporting a status, sorted by attention (blocked → done → working → idle).
+  reporting a status, sorted by attention (blocked → error → done → working →
+  idle), then by project, then by terminal. The title is not a sort key, so
+  rows don't swap places while agents retitle their panes.
   Each row shows the lifecycle dot, the terminal name, its project, and the
   free-form text. Click a row to jump straight to that pane. The section hides
-  itself when no agent is active.
+  itself when no agent is active, and **Settings → General → Show Agents in
+  Sidebar** (`sidebar.show_agents`, default on) turns it off entirely — the tab
+  indicator and notifications are unaffected.
 
   The list is deliberately cross-project, so a row can point at a project the
   current window isn't showing (hidden set, folder filter). Clicking then zooms
@@ -47,7 +57,7 @@ shown verbatim.
   for any pane that has a tab bar. A pane *not* in a tab group (a new project,
   or any leaf of a plain split) therefore shows its agent only in AGENTS and in
   the notification.
-- **Notification** — entering `blocked` or `done` raises a desktop notification
+- **Notification** — entering `blocked`, `error` or `done` raises a desktop notification
   (+ sound), suppressed for the pane you're actively looking at. Gated by the
   normal notification settings.
 
@@ -65,19 +75,66 @@ persisted.)
 
 ### Stale status
 
-A status is removed only by an explicit `st=clear` or by the pane going away.
+An `OSC 7501` record in `working` or `blocked` ends at the next shell prompt
+(`OSC 133 ; A`), and `RIS` (`ESC c`) removes every record, so a program that
+dies mid-turn under a shell with prompt marks does not stay tinted. The rest of
+this section is about `OSC 9001`.
+
+A `9001` status is removed only by an explicit `st=clear` or by the pane going away.
 Nothing ties it to the pane's process, so an agent that dies without sending
 `clear` — a crash, `kill -9`, an `exit` that skips its `SessionEnd` hook —
 leaves the tab tinted and the pane listed in AGENTS indefinitely. Closing the
 pane, or having an agent report again in it, clears it.
 
+Agent status is the agent's own report and changes by itself. The manual
+label you sort projects and worktrees by — the [status board](status-board.md)
+— is a separate thing; both show at once.
+
 ## The data model
 
 | Field | Meaning |
 |-------|---------|
-| `lifecycle` | One of `working`, `blocked`, `done`, `idle`. Drives color / sort / notifications. |
+| `lifecycle` | One of `working`, `blocked`, `done`, `idle`, `error`. Drives color / sort / notifications. A client deserializes a value from a newer daemon as `unknown` (muted, never notifies). |
 | `custom` | Optional free-form text, e.g. `"running tests 3/5"`. Shown in the tab tooltip and the AGENTS row, flattened to one line and clipped. |
 | `labels` | Optional flat `{ "key": "value" }` map of extras. Carried on the wire; no UI renders them yet. The three reserved session keys are stripped out before this map is built. Raw terminal output can still contain the original OSC sequence. |
+
+## The Program Status Protocol (OSC 7501)
+
+The general-purpose protocol from the
+[spec](https://mitchellh.com/writing/program-status-osc7501): any program can
+report `idle`, `working`, `blocked`, `done` or `error` over its pty.
+
+```
+ESC ] 7501 ; state=blocked:kind=permission:app=terraform:msg=<base64> ST
+ESC ] 7501 ; ? ST        # support probe; Okena replies ESC ] 7501 ; ? ST
+```
+
+- **Probe.** Programs (Claude Code among them) emit reports only after the
+  terminal answers `?`. Only the pty owner — the daemon — answers, the same as
+  `XTVERSION`. Under `session_backend = tmux` / `screen` the probe never reaches
+  Okena, so there `OSC 9001` is the only path. dtach passes it through.
+- **Records.** A pane holds up to 256 records keyed by `id` (`a/b/c`, no `id` =
+  the root record); the least recently updated is evicted. Each report replaces
+  its record whole. `state=clear` removes the addressed record and everything
+  beneath it, or every record when it has no `id`.
+- **Effective status.** The record with the highest attention priority, newest
+  on a tie, becomes the pane's agent status: `msg` (else `title`) is `custom`;
+  `app` (inherited from the nearest ancestor), `kind`, `progress` and `title`
+  are `labels`.
+- **Precedence over `9001`.** While a pane has any `7501` record it wins over the
+  `9001` status, which keeps being tracked underneath and shows again once the
+  records are gone. `9001` still captures the session identity either way, so
+  Claude Code with the bundled plugin reports status once, not twice.
+- **Lifetime.** `working` / `blocked` end at `OSC 133 ; A`; `done` / `error`
+  stay until replaced or cleared. `RIS` removes all records. Process exit is not
+  tracked: Okena sees only the pane's shell exit, not a program's inside it.
+- **Validation.** A report is checked whole before any record changes. It is
+  discarded for a missing or unknown `state`, an invalid `id`, a key over 16
+  bytes, a sequence over 4096 bytes, or a `title` / `msg` that is over its limit
+  (192 / 2048 bytes decoded), not base64 or carries control characters. A
+  malformed pair or an invalid `kind` / `progress` / `app` is dropped and the
+  rest applies. Bidi overrides and invisible formatting characters are removed
+  from `title` / `msg`.
 
 ## The wire format (OSC 9001)
 
@@ -89,7 +146,7 @@ ESC ] 9001 ; st=<state> [ ; tid=<terminal-id> ] [ ; msg=<base64> ] [ ; lbl=<base
 
 - `ESC` is `\033` (0x1B); `ST` is the string terminator `ESC \` (`\033\\`). A
   `BEL` (`\007`) terminator is also accepted.
-- `st=` — `working` | `blocked` | `done` | `idle`, or `clear` to remove any
+- `st=` — `working` | `blocked` | `done` | `idle` | `error`, or `clear` to remove any
   status. An unknown/missing `st` leaves the current status untouched.
 - `tid=` — the pane the status is *for*, from `$OKENA_TERMINAL_ID`. A pane drops
   a sequence addressed to a different id (see "Choosing the output device").
@@ -288,10 +345,23 @@ The plugin maps Claude Code's lifecycle hooks to agent states:
 | `UserPromptSubmit` | `working` | You submit a prompt — the agent starts working. |
 | `PreToolUse` | `working` | The agent is about to run a tool — work resumes. |
 | `PostToolUse` | `working` | A tool finished — work continues. |
-| `Notification` | `blocked` | Claude needs permission or input. |
+| `Notification` (`permission_prompt`, `elicitation_dialog`, `elicitation_url_dialog`) | `blocked` | Claude needs permission or input. |
 | `Stop` | `done` | The agent finished its turn. |
+| `StopFailure` | `error` | An API error (rate limit, auth, overload) ended the turn instead. The status text is the error message Claude Code shows, else the error code. |
 | `SessionStart` | `clear` | A new/resumed session — reset any stale status. |
 | `SessionEnd` | `clear` | The agent exited — drop it from the Agents list. |
+
+`Notification` is narrowed by a `matcher` on its `notification_type`. Claude
+Code also sends `idle_prompt` ("Claude is waiting for your input") once a
+finished turn has gone 60 s without input, and other informational types such
+as `auth_success`. Mapping those to `blocked` would turn every finished agent
+red a minute after `done`, so they leave the status as it is.
+
+`StopFailure` fires *instead of* `Stop` when an API error ends the turn; without
+it the pane stays `working` forever. Interrupting a turn (Esc) fires neither,
+and Claude Code has no hook for it, so an interrupted agent keeps the status it
+had — `working`, or `blocked` when you dismissed a permission prompt — until
+its next prompt.
 
 `PreToolUse` / `PostToolUse` are the recovery edges that the obvious four-hook
 mapping is missing: when Claude is `blocked` waiting on you and you answer
@@ -355,10 +425,13 @@ you get the indicator, but no persistence and no resume, with no error.
       { "hooks": [ { "type": "command", "command": "OKENA_AGENT=claude-code okena-agent-status working" } ] }
     ],
     "Notification": [
-      { "hooks": [ { "type": "command", "command": "OKENA_AGENT=claude-code okena-agent-status blocked" } ] }
+      { "matcher": "permission_prompt|elicitation_dialog|elicitation_url_dialog", "hooks": [ { "type": "command", "command": "OKENA_AGENT=claude-code okena-agent-status blocked" } ] }
     ],
     "Stop": [
       { "hooks": [ { "type": "command", "command": "OKENA_AGENT=claude-code okena-agent-status done" } ] }
+    ],
+    "StopFailure": [
+      { "hooks": [ { "type": "command", "command": "OKENA_AGENT=claude-code okena-agent-status error" } ] }
     ],
     "SessionStart": [
       { "hooks": [ { "type": "command", "command": "OKENA_AGENT=claude-code okena-agent-status clear" } ] }

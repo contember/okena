@@ -152,6 +152,7 @@ impl WorkspaceReplacementCompletion {
 fn prepare_layout_terminals(
     node: &mut LayoutNode,
     project_id: &str,
+    root_project_id: &str,
     cwd: &str,
     // What an ordinary pane and the agent's pane inherit: in an agent session
     // only the agent's pane runs the session's launch.
@@ -170,6 +171,10 @@ fn prepare_layout_terminals(
         LayoutNode::Terminal {
             terminal_id: None,
             agent: true,
+            ..
+        } => {}
+        LayoutNode::Terminal {
+            start_page: Some(_),
             ..
         } => {}
         LayoutNode::Terminal {
@@ -197,6 +202,7 @@ fn prepare_layout_terminals(
                         .clone()
                         .resolve_default(project_default_shell, &settings.default_shell),
                 )
+                .for_project(root_project_id)
             } else {
                 effective_terminal_launch(
                     shell_type.clone(),
@@ -212,6 +218,7 @@ fn prepare_layout_terminals(
                     None,
                     env,
                 )
+                .for_project(root_project_id)
             };
             launches.push(PreparedTerminalLaunch::new(
                 project_id.to_string(),
@@ -227,6 +234,7 @@ fn prepare_layout_terminals(
                 prepare_layout_terminals(
                     child,
                     project_id,
+                    root_project_id,
                     cwd,
                     project_default_shell,
                     agent_shell,
@@ -297,10 +305,12 @@ pub fn prepare_workspace_replacement(
         );
         let session_shell = project.inherited_shell(false).cloned();
         let agent_shell = project.inherited_shell(true).cloned();
+        let root_project_id = project.root_project_id().to_owned();
         if let Some(layout) = &mut project.layout {
             prepare_layout_terminals(
                 layout,
                 &project.id,
+                &root_project_id,
                 &project.path,
                 session_shell.as_ref(),
                 agent_shell.as_ref(),
@@ -317,6 +327,7 @@ pub fn prepare_workspace_replacement(
             uuid::Uuid::new_v4().to_string(),
             &project.hooks,
             &project.id,
+            &root_project_id,
             &project.name,
             &project.path,
             folder.map(|folder| folder.id.as_str()),
@@ -1016,6 +1027,7 @@ mod tests {
             path: std::env::temp_dir().to_string_lossy().into_owned(),
             layout: None,
             terminal_names: HashMap::from([(hook_id.to_string(), "old hook".to_string())]),
+            status: None,
             hidden_terminals: HashMap::new(),
             worktree_info: None,
             worktree_ids: Vec::new(),
@@ -1064,6 +1076,7 @@ mod tests {
         WorkspaceData {
             version: 1,
             agent_session_history: Default::default(),
+            dismissed_worktree_paths: Vec::new(),
             projects,
             project_order,
             service_panel_heights: HashMap::new(),
@@ -1083,7 +1096,7 @@ mod tests {
             zoom_level: 1.0,
             agent,
             pending_agent_resume: None,
-            show_name_when_inactive: false,
+            start_page: None,
         }
     }
 
@@ -1275,6 +1288,25 @@ mod tests {
     }
 
     #[test]
+    fn start_page_restoration_reserves_no_terminal_process() {
+        let mut incoming = project("incoming", "old-hook", None);
+        incoming.layout = Some(LayoutNode::new_start_page(okena_core::api::StartPage {
+            id: "waiting".into(),
+            cwd: "/project/subdir".into(),
+        }));
+        let prepared = prepare_workspace_replacement(data(incoming), &AppSettings::default());
+        assert!(prepared.ordinary.is_empty());
+        let page = prepared.data.projects[0]
+            .layout
+            .as_ref()
+            .unwrap()
+            .start_page()
+            .unwrap();
+        assert_eq!(page.id, "waiting");
+        assert_eq!(page.cwd, "/project/subdir");
+    }
+
+    #[test]
     fn replacement_kills_stale_hooks_and_runs_project_open_lifecycle() {
         let backend = Arc::new(RecordingBackend {
             next_id: AtomicUsize::new(1),
@@ -1331,13 +1363,13 @@ mod tests {
         let mut cx = TestCx { runner, monitor };
         let terminal_node = |id: &str| LayoutNode::Terminal {
             terminal_id: Some(id.to_string()),
+            start_page: None,
             pending_agent_resume: None,
             shell_type: ShellType::Default,
             minimized: false,
             detached: false,
             zoom_level: 1.0,
             agent: false,
-            show_name_when_inactive: false,
         };
 
         let mut outgoing = project("old", "outgoing-hook", None);
@@ -1433,13 +1465,13 @@ mod tests {
         failed.path = failed_cwd.to_string_lossy().into_owned();
         failed.layout = Some(LayoutNode::Terminal {
             terminal_id: None,
+            start_page: None,
             pending_agent_resume: None,
             shell_type: ShellType::Default,
             minimized: false,
             detached: false,
             zoom_level: 1.0,
             agent: false,
-            show_name_when_inactive: false,
         });
         let mut successful = project(
             "successful",
@@ -1449,13 +1481,13 @@ mod tests {
         successful.path = successful_cwd.to_string_lossy().into_owned();
         successful.layout = Some(LayoutNode::Terminal {
             terminal_id: None,
+            start_page: None,
             pending_agent_resume: None,
             shell_type: ShellType::Default,
             minimized: false,
             detached: false,
             zoom_level: 1.0,
             agent: false,
-            show_name_when_inactive: false,
         });
 
         let result = replace_workspace_with(

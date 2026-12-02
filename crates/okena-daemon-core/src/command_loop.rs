@@ -38,7 +38,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
 /// Shortest gap between two clone-progress publishes. Each one takes the
@@ -50,9 +50,10 @@ use okena_app_core::remote_snapshot::build_state_response;
 #[cfg(test)]
 use okena_app_core::workspace::actions::execute::apply_loaded_session;
 use okena_app_core::workspace::actions::execute::{
-    PreparedContentSearch, begin_workspace_replacement, cleanup_stale_prepared_terminal_launches,
-    cleanup_stale_workspace_replacement, clear_failed_terminal_launch_reservations,
-    ensure_terminal, ensure_workspace_replacement_allowed, execute_action,
+    PreparedContentSearch, add_project_nesting_worktree, begin_workspace_replacement,
+    cleanup_stale_prepared_terminal_launches, cleanup_stale_workspace_replacement,
+    clear_failed_terminal_launch_reservations, delete_project, ensure_terminal,
+    ensure_workspace_replacement_allowed, execute_action,
     execute_prepared_content_search_with_cancellation, fail_workspace_replacement,
     finish_workspace_replacement, import_workspace_data, load_session_data_for_shell,
     materialize_prepared_terminal_launches, materialize_workspace_replacement,
@@ -60,9 +61,13 @@ use okena_app_core::workspace::actions::execute::{
     publish_prepared_terminal_launches, reserve_uninitialized_terminal_launches,
     spawn_uninitialized_terminals,
 };
-use okena_core::api::{ActionRequest, ApiGitStatus, ApiServiceInfo, ApiWindow, CommandResult};
+use okena_core::api::{
+    ActionRequest, ApiGitStatus, ApiServiceInfo, ApiWindow, CommandResult, WorktreeLayout,
+};
+use okena_core::claude_remote::{ApiClaudeStartupDialog, ClaudeTerminalInfo};
 use okena_core::git_poll::{GitPollTrigger, git_poll_trigger_for_action};
 use okena_remote_server::bridge::{BridgeMessage, BridgeReceiver, RemoteCommand};
+use okena_remote_server::claude_remote::ClaudeRemoteHub;
 use okena_services::config::{PreparedProjectConfig, prepare_project_config};
 use okena_services::manager::{
     ComposeProjectIdentity, ServiceKind, ServiceLoadStatus, ServiceManager,
@@ -74,7 +79,7 @@ use okena_workspace::actions::project::ProjectDirectoryRenamePlan;
 use okena_workspace::actions::soft_close::{
     begin_soft_close_flow, close_now_flow, probe_busy, undo_soft_close_flow,
 };
-use okena_workspace::actions::worktree::WorktreeRemovalPlan;
+use okena_workspace::actions::worktree::{LinkedCheckout, WorktreeRemovalPlan, worktree_placement};
 use okena_workspace::context::WorkspaceCx;
 use okena_workspace::focus::FocusManager;
 use okena_workspace::persistence::AppSettings;
@@ -84,25 +89,11 @@ use okena_workspace::state::{
 use parking_lot::Mutex;
 use tokio::sync::{Semaphore, oneshot, watch};
 
+use crate::claude_remote::PaneEnv as ClaudePaneEnv;
 use crate::daemon_config::{DaemonConfig, get_settings_schema};
 use crate::service_cx::ServiceReactorRef;
 use crate::soft_close::SoftCloseDeadlines;
 use crate::workspace_cx::DaemonWorkspaceCx;
-
-/// Parse a wire-format window id into a [`WindowId`].
-///
-/// GPUI-free copy of the GUI's `remote_commands::parse_window_id`. `"main"`
-/// maps to [`WindowId::Main`]; any other string is parsed as a UUID and, on
-/// success, wrapped in [`WindowId::Extra`]. A malformed UUID returns `None` so
-/// the caller can reject the action with an "invalid window id" error rather
-/// than silently routing it to the wrong window.
-fn parse_window_id(s: &str) -> Option<WindowId> {
-    if s == "main" {
-        Some(WindowId::Main)
-    } else {
-        uuid::Uuid::parse_str(s).ok().map(WindowId::Extra)
-    }
-}
 
 fn claim_input_resize_owner(action: &ActionRequest, owner_id: &str) {
     let terminal_id = match action {
@@ -286,12 +277,21 @@ fn apply_scrollback_after_committed_settings_change(
 fn refresh_claude_pty_env_after_committed_settings_change(
     outcome: &SettingsUpdateOutcome,
     settings: &Arc<Mutex<AppSettings>>,
-    backend: &dyn TerminalBackend,
+    backend: &Arc<dyn TerminalBackend>,
+    claude_pane_env: &Arc<ClaudePaneEnv>,
 ) {
     if outcome.committed {
-        backend.set_extra_env(okena_workspace::claude_env::claude_pty_env_for_settings(
-            &settings.lock(),
-        ));
+        backend.set_launch_environment(claude_pane_env.launch_environment(&settings.lock()));
+    }
+}
+
+fn apply_pane_memory_after_committed_settings_change(
+    outcome: &SettingsUpdateOutcome,
+    settings: &Arc<Mutex<AppSettings>>,
+    backend: &Arc<dyn TerminalBackend>,
+) {
+    if outcome.committed {
+        backend.set_pane_memory_limits(settings.lock().pane_memory.clone());
     }
 }
 
@@ -764,15 +764,13 @@ async fn flush_project_runtime_teardown(
             for teardown in &teardown_sessions {
                 backend.kill_session(teardown);
             }
-            if backend.flush_teardown_with_timeout(Duration::from_secs(5), &teardown_terminal_ids) {
-                Ok(())
-            } else {
-                Err("terminal teardown did not release project paths in time; checkout preserved")
-            }
+            backend.flush_teardown_with_timeout(Duration::from_secs(5), &teardown_terminal_ids)
         })
         .await
         .map_err(|error| format!("terminal teardown task failed: {error}"))?
-        .map_err(str::to_string)
+        .map_err(|error| {
+            format!("terminal teardown did not release project paths: {error}; checkout preserved")
+        })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -968,6 +966,7 @@ async fn recover_quiesced_project_runtime(
 }
 
 struct PreparedServiceOwner {
+    root_project_id: String,
     project_path: String,
     data_replacement_epoch: u64,
     service_state: ServiceProjectStateToken,
@@ -978,14 +977,19 @@ fn snapshot_service_owner(
     workspace: &Arc<Mutex<Workspace>>,
     service_manager: &Arc<Mutex<ServiceManager>>,
 ) -> Option<PreparedServiceOwner> {
-    let (project_path, data_replacement_epoch) = {
+    let (root_project_id, project_path, data_replacement_epoch) = {
         let workspace = workspace.lock();
-        workspace
-            .project(project_id)
-            .map(|project| (project.path.clone(), workspace.data_replacement_epoch()))
+        workspace.project(project_id).map(|project| {
+            (
+                project.root_project_id().to_owned(),
+                project.path.clone(),
+                workspace.data_replacement_epoch(),
+            )
+        })
     }?;
     let service_state = service_manager.lock().project_state_token(project_id);
     Some(PreparedServiceOwner {
+        root_project_id,
         project_path,
         data_replacement_epoch,
         service_state,
@@ -1144,6 +1148,7 @@ where
     // reconnecting their ids here would race their asynchronous teardown.
     let status = manager.load_project_services_prepared_without_auto_start(
         project_id,
+        &owner.root_project_id,
         &owner.project_path,
         prepared,
         &mut cx,
@@ -1188,11 +1193,15 @@ fn recover_project_services_for_backend_migration(
 ) {
     let project_owner = {
         let workspace = workspace.lock();
-        workspace
-            .project(project_id)
-            .map(|project| (project.path.clone(), workspace.data_replacement_epoch()))
+        workspace.project(project_id).map(|project| {
+            (
+                project.root_project_id().to_owned(),
+                project.path.clone(),
+                workspace.data_replacement_epoch(),
+            )
+        })
     };
-    let Some((project_path, data_replacement_epoch)) = project_owner else {
+    let Some((root_project_id, project_path, data_replacement_epoch)) = project_owner else {
         return;
     };
     if !std::path::Path::new(&project_path).exists() {
@@ -1206,7 +1215,12 @@ fn recover_project_services_for_backend_migration(
     let mut manager = service_manager.lock();
     let mut cx = reactor_ref.cx();
     manager.set_project_writeback_owner(project_id, &project_path, data_replacement_epoch);
-    manager.load_project_services_for_backend_migration(project_id, &project_path, &mut cx);
+    manager.load_project_services_for_backend_migration(
+        project_id,
+        &root_project_id,
+        &project_path,
+        &mut cx,
+    );
 }
 
 struct TerminalBackendMigrationGuard {
@@ -2345,12 +2359,14 @@ pub(crate) fn spawn_background_worktree_removal(
             // `kill` is asynchronous for local PTYs. Do not race destructive
             // removal with a process that may still own the checkout CWD: a
             // bounded failure restores the project instead of deleting it.
-            if !teardown_backend
+            if let Err(error) = teardown_backend
                 .flush_teardown_with_timeout(Duration::from_secs(5), &teardown_terminal_ids)
             {
                 return (
                     plan,
-                    Err("terminal teardown did not release the worktree in time; checkout preserved".to_string()),
+                    Err(format!(
+                        "terminal teardown did not release the worktree: {error}; checkout preserved"
+                    )),
                     None,
                     None,
                 );
@@ -2673,6 +2689,7 @@ fn spawn_merge_worktree_close(
         let project_name = project.name.clone();
         let project_path = project.path.clone();
         let project_hooks = project.hooks.clone();
+        let root_project_id = project.root_project_id().to_owned();
         let main_repo_path = ws.worktree_parent_path(&project_id).unwrap_or_default();
         let folder = ws.folder_for_project_or_parent(&project_id);
         let folder_id = folder.map(|folder| folder.id.clone());
@@ -2681,6 +2698,7 @@ fn spawn_merge_worktree_close(
         cx.notify();
         (
             ws.data_replacement_epoch(),
+            root_project_id,
             project_name,
             project_path,
             project_hooks,
@@ -2706,6 +2724,7 @@ fn spawn_merge_worktree_close(
         };
         let (
             operation_epoch,
+            root_project_id,
             project_name,
             project_path,
             project_hooks,
@@ -2732,6 +2751,7 @@ fn spawn_merge_worktree_close(
                         fetch,
                         push,
                         &blocking_project_id,
+                        &root_project_id,
                         &project_name,
                         &project_path,
                         &branch,
@@ -2904,6 +2924,17 @@ fn spawn_merge_worktree_close(
     CommandResult::Ok(Some(serde_json::json!({ "pending": true })))
 }
 
+/// Fails while a Docker Compose container still points inside one of the
+/// roots: checked before a checkout is removed or renamed. A parameter of the
+/// loop so tests answer it instead of the host's Docker.
+pub type ComposeContainerInspection = fn(&[PathBuf]) -> Result<(), String>;
+
+/// The daemon's [`ComposeContainerInspection`]: a fresh `docker ps -a`.
+pub fn inspect_docker_compose_containers(roots: &[PathBuf]) -> Result<(), String> {
+    okena_services::docker_compose::ensure_no_compose_containers_under(roots)
+        .map_err(|error| error.to_string())
+}
+
 /// GPUI-free remote command loop for the headless daemon.
 ///
 /// Processes [`RemoteCommand`]s off the [`BridgeReceiver`] until every bridge
@@ -2935,6 +2966,10 @@ pub async fn daemon_command_loop(
     extension_host: Option<Arc<okena_extension_host::host::ExtensionHost>>,
     // Back into this loop, for extension actions that start agent sessions.
     self_bridge: Option<okena_remote_server::bridge::BridgeSender>,
+    claude_pane_env: Arc<ClaudePaneEnv>,
+    claude_hub: Weak<ClaudeRemoteHub>,
+    ai_proxy_poll: crate::ai_proxy::AiProxyPoll,
+    inspect_compose_containers: ComposeContainerInspection,
 ) {
     // Single dormant "main" FocusManager. The loop is single-threaded, so it
     // owns the FM directly instead of resolving a per-window entity like the
@@ -2955,7 +2990,7 @@ pub async fn daemon_command_loop(
     let context_index = Arc::new(crate::context::open_index());
 
     loop {
-        let BridgeMessage { command, reply } = match bridge_rx.recv().await {
+        let BridgeMessage { command, mut reply } = match bridge_rx.recv().await {
             Ok(m) => m,
             Err(_) => break,
         };
@@ -2980,6 +3015,22 @@ pub async fn daemon_command_loop(
         };
 
         let command = match command {
+            // Talks to the AI proxy over its management socket (and may start
+            // it), so it runs off the loop.
+            RemoteCommand::Action(ActionRequest::AiProxy { request }) => {
+                let ai_proxy_poll = ai_proxy_poll.clone();
+                let changes_accounts = crate::ai_proxy::changes_accounts(&request);
+                runtime.spawn(async move {
+                    let state = crate::ai_proxy::execute(request).await;
+                    if changes_accounts {
+                        ai_proxy_poll.refresh();
+                    }
+                    if let Some(reply) = reply {
+                        let _ = reply.send(CommandResult::Ok(serde_json::to_value(state).ok()));
+                    }
+                });
+                continue;
+            }
             RemoteCommand::Action(ActionRequest::SearchContent {
                 project_id,
                 query,
@@ -3566,6 +3617,7 @@ pub async fn daemon_command_loop(
                     ActionRequest::GetSettings => daemon_config.get_settings(),
                     ActionRequest::GetSettingsSchema => get_settings_schema(),
                     ActionRequest::SetSettings { patch } => {
+                        let ai_proxy_before = crate::ai_proxy::ProxySettings::of(&settings.lock());
                         let outcome = set_settings_with_backend_migration(
                             patch,
                             &mut daemon_config,
@@ -3584,8 +3636,22 @@ pub async fn daemon_command_loop(
                         refresh_claude_pty_env_after_committed_settings_change(
                             &outcome,
                             &settings,
-                            backend.as_ref(),
+                            &backend,
+                            &claude_pane_env,
                         );
+                        apply_pane_memory_after_committed_settings_change(
+                            &outcome, &settings, &backend,
+                        );
+                        if outcome.committed {
+                            crate::ai_proxy::apply_settings_change(
+                                &ai_proxy_before,
+                                &settings,
+                                &backend,
+                                &claude_pane_env,
+                                &runtime,
+                                &ai_proxy_poll,
+                            );
+                        }
                         apply_scrollback_after_committed_settings_change(
                             &outcome, &settings, &terminals,
                         );
@@ -3818,8 +3884,18 @@ pub async fn daemon_command_loop(
                         terminal_id,
                     } => {
                         let grace = settings.lock().terminal_close_grace_secs;
+                        let waiting = workspace
+                            .lock()
+                            .project(&project_id)
+                            .and_then(|project| project.layout.as_ref())
+                            .and_then(|layout| {
+                                layout
+                                    .find_terminal_path(&terminal_id)
+                                    .and_then(|path| layout.get_at_path(&path))
+                            })
+                            .is_some_and(|node| node.start_page().is_some());
 
-                        if grace == 0 {
+                        if grace == 0 || waiting {
                             // Feature off → immediate close (unchanged behavior).
                             // Snapshot settings BEFORE locking the workspace.
                             let app_settings = settings.lock().clone();
@@ -3930,6 +4006,7 @@ pub async fn daemon_command_loop(
                     // seed the layout + fire on_project_open + spawn PTYs under a
                     // brief lock. On failure the row is rolled back and toasted.
                     ActionRequest::CloneProject {
+                        start_page,
                         url,
                         parent_dir,
                         directory,
@@ -4095,6 +4172,12 @@ pub async fn daemon_command_loop(
                                                         &app_settings.hooks,
                                                         &mut cx,
                                                     );
+                                                    if start_page {
+                                                        ws.defer_initial_terminals(
+                                                            &new_id_task,
+                                                            &mut cx,
+                                                        );
+                                                    }
                                                     // Clear creating BEFORE spawning —
                                                     // spawn_uninitialized_terminals no-ops
                                                     // while the project is creating.
@@ -4180,11 +4263,26 @@ pub async fn daemon_command_loop(
                     // run the git on a blocking thread with NO lock held, then do the
                     // fast workspace mutation (register project + fire on_worktree_create
                     // + spawn PTYs) under the lock.
+                    // `window` is desktop placement, pushed by the server after
+                    // success; the daemon only rejects a malformed id.
+                    ActionRequest::CreateWorktree {
+                        window: Some(ref raw),
+                        ..
+                    } if WindowId::from_wire(raw).is_none() => {
+                        CommandResult::Err(format!("invalid window id: {raw}"))
+                    }
                     ActionRequest::CreateWorktree {
                         project_id,
                         branch,
                         create_branch,
+                        window: _,
+                        layout,
+                        terminal_name,
+                        wait,
+                        start_page,
                     } => {
+                        let defer_terminal =
+                            start_page && !wait && layout.is_none() && terminal_name.is_none();
                         // Phase 0: resolve paths. Read settings first, then the
                         // workspace (settings-before-workspace lock order), and drop
                         // both before the blocking git runs.
@@ -4202,10 +4300,22 @@ pub async fn daemon_command_loop(
                                 (git_root, worktree_path, wt_project_path)
                             })
                         };
+                        // Refused here, before the optimistic row: a background
+                        // failure reaches a caller without `wait` only as a toast.
+                        let prepared =
+                            prepared.map(|(git_root, worktree_path, wt_project_path)| {
+                                match okena_git::branch_in_use(&git_root, &branch, create_branch) {
+                                    Some(in_use) => Err(workspace
+                                        .lock()
+                                        .branch_in_use_message(&project_id, &in_use)),
+                                    None => Ok((git_root, worktree_path, wt_project_path)),
+                                }
+                            });
 
                         match prepared {
                             None => CommandResult::Err(format!("project not found: {project_id}")),
-                            Some((git_root, worktree_path, wt_project_path)) => {
+                            Some(Err(error)) => CommandResult::Err(error),
+                            Some(Ok((git_root, worktree_path, wt_project_path))) => {
                                 // OPTIMISTIC CREATE (symmetric with the optimistic close):
                                 // register the worktree row NOW — deferred hooks, no
                                 // terminals, layout stays None so the client renders the
@@ -4258,6 +4368,10 @@ pub async fn daemon_command_loop(
                                         let branch = branch.clone();
                                         let worktree_path = worktree_path.clone();
                                         let new_id_task = new_id.clone();
+                                        let wt_project_path_task = wt_project_path.clone();
+                                        // `wait`: the task answers once the worktree is
+                                        // ready or rolled back.
+                                        let waiter = if wait { reply.take() } else { None };
                                         tokio::task::spawn_local(async move {
                                             let git = {
                                                 let git_root = git_root.clone();
@@ -4265,32 +4379,37 @@ pub async fn daemon_command_loop(
                                                 let target =
                                                     std::path::PathBuf::from(&worktree_path);
                                                 tokio::task::spawn_blocking(move || {
-                                                let (result, default_branch) = if create_branch {
-                                                    let default = okena_git::get_default_branch(&git_root);
-                                                    (
+                                                    if !create_branch {
+                                                        return okena_git::create_worktree(
+                                                            &git_root, &branch, &target, false,
+                                                        );
+                                                    }
+                                                    let default =
+                                                        okena_git::get_default_branch(&git_root);
+                                                    let created =
                                                         okena_git::create_worktree_with_start_point(
-                                                            &git_root, &branch, &target, default.as_deref(),
-                                                        ),
-                                                        default,
-                                                    )
-                                                } else {
-                                                    (
-                                                        okena_git::create_worktree(&git_root, &branch, &target, false),
-                                                        None,
-                                                    )
-                                                };
-                                                if result.is_ok()
-                                                    && let Some(default_branch) = default_branch
-                                                {
-                                                    okena_git::fetch_and_fast_forward(
-                                                        &git_root,
-                                                        &target,
-                                                        &default_branch,
-                                                    );
-                                                }
-                                                result
-                                            })
-                                            .await
+                                                            &git_root,
+                                                            &branch,
+                                                            &target,
+                                                            default.as_deref(),
+                                                        );
+                                                    // Only a branch started from the default is freshened:
+                                                    // fast-forwarding an existing local or remote branch
+                                                    // would move it onto the default.
+                                                    if matches!(
+                                                        created,
+                                                        Ok(okena_git::WorktreeBranch::Created)
+                                                    ) && let Some(default_branch) = default
+                                                    {
+                                                        okena_git::fetch_and_fast_forward(
+                                                            &git_root,
+                                                            &target,
+                                                            &default_branch,
+                                                        );
+                                                    }
+                                                    created.map(drop)
+                                                })
+                                                .await
                                             };
                                             let stale = workspace.lock().data_replacement_epoch()
                                                 != operation_epoch;
@@ -4311,6 +4430,12 @@ pub async fn daemon_command_loop(
                                                         })
                                                         .await;
                                                 }
+                                                if let Some(waiter) = waiter {
+                                                    let _ = waiter.send(CommandResult::Err(
+                                                        "the workspace was replaced while the worktree was being created"
+                                                            .to_string(),
+                                                    ));
+                                                }
                                                 return;
                                             }
                                             match git {
@@ -4322,18 +4447,30 @@ pub async fn daemon_command_loop(
                                                             &hook_monitor,
                                                         );
                                                         let mut ws = workspace.lock();
-                                                        // Seeds the layout from the parent, then fires on_worktree_create.
+                                                        if layout == Some(WorktreeLayout::Single) {
+                                                            ws.use_single_terminal_layout(
+                                                                &new_id_task,
+                                                            );
+                                                        }
+                                                        // Seeds the layout from the parent unless set
+                                                        // above, then fires on_worktree_create.
                                                         ws.fire_worktree_hooks(
                                                             &new_id_task,
                                                             &app_settings.hooks,
                                                             &mut cx,
                                                         );
+                                                        if defer_terminal {
+                                                            ws.defer_initial_terminals(
+                                                                &new_id_task,
+                                                                &mut cx,
+                                                            );
+                                                        }
                                                         // Clear creating BEFORE spawning — spawn_uninitialized_terminals
                                                         // no-ops while is_creating (guards against spawning into a
                                                         // not-yet-checked-out worktree). The checkout is done here, so the
                                                         // dir exists and the PTYs must actually spawn.
                                                         ws.finish_creating_project(&new_id_task);
-                                                        let _ = spawn_uninitialized_terminals(
+                                                        let spawned = spawn_uninitialized_terminals(
                                                             &mut ws,
                                                             &new_id_task,
                                                             &*backend,
@@ -4342,7 +4479,24 @@ pub async fn daemon_command_loop(
                                                             None,
                                                             &mut cx,
                                                         );
+                                                        if let Some(name) = terminal_name {
+                                                            ws.name_first_terminal(
+                                                                &new_id_task,
+                                                                name,
+                                                                &mut cx,
+                                                            );
+                                                        }
                                                         ws.notify_data(&mut cx);
+                                                        if let Some(waiter) = waiter {
+                                                            let _ = waiter.send(
+                                                                created_worktree_reply(
+                                                                    &ws,
+                                                                    &new_id_task,
+                                                                    &wt_project_path_task,
+                                                                    spawned,
+                                                                ),
+                                                            );
+                                                        }
                                                     }
                                                 }
                                                 result => {
@@ -4366,7 +4520,7 @@ pub async fn daemon_command_loop(
                                                     // Roll the optimistic row back. Clear creating
                                                     // FIRST — remove_stale_worktree skips creating
                                                     // projects.
-                                                    {
+                                                    let terminal_ids = {
                                                         let mut cx = DaemonWorkspaceCx::new(
                                                             &workspace_tick,
                                                             &hook_runner,
@@ -4374,12 +4528,24 @@ pub async fn daemon_command_loop(
                                                         );
                                                         let mut ws = workspace.lock();
                                                         ws.finish_creating_project(&new_id_task);
-                                                        ws.remove_stale_worktree(&new_id_task);
+                                                        ws.remove_stale_worktree(
+                                                            &new_id_task,
+                                                            &mut cx,
+                                                        );
                                                         ws.notify_data(&mut cx);
+                                                        ws.drain_pending_terminal_kills()
+                                                    };
+                                                    for terminal_id in terminal_ids {
+                                                        backend.kill(&terminal_id);
+                                                        terminals.lock().remove(&terminal_id);
                                                     }
                                                     log::error!(
                                                         "worktree-create: {branch} failed: {msg}"
                                                     );
+                                                    if let Some(waiter) = waiter {
+                                                        let _ = waiter
+                                                            .send(CommandResult::Err(msg.clone()));
+                                                    }
                                                     if let Some(hm) = &hook_monitor {
                                                         hm.push_toast(okena_state::Toast::error(
                                                             msg,
@@ -4576,10 +4742,7 @@ pub async fn daemon_command_loop(
                                         &service_tick,
                                         &deadlines,
                                         &runtime,
-                                        |roots| {
-                                            okena_services::docker_compose::ensure_no_compose_containers_under(&roots)
-                                                .map_err(|error| error.to_string())
-                                        },
+                                        move |roots| inspect_compose_containers(&roots),
                                         |plan, force| plan.remove(force),
                                     )
                                     .await;
@@ -4656,10 +4819,7 @@ pub async fn daemon_command_loop(
                                         &service_tick,
                                         &deadlines,
                                         &runtime,
-                                        |roots| {
-                                            okena_services::docker_compose::ensure_no_compose_containers_under(&roots)
-                                                .map_err(|error| error.to_string())
-                                        },
+                                        move |roots| inspect_compose_containers(&roots),
                                         |plan, force| plan.remove(force),
                                     )
                                     .await
@@ -4718,12 +4878,7 @@ pub async fn daemon_command_loop(
                                 &service_tick,
                                 &deadlines,
                                 &runtime,
-                                |roots| {
-                                    okena_services::docker_compose::ensure_no_compose_containers_under(
-                                        &roots,
-                                    )
-                                    .map_err(|error| error.to_string())
-                                },
+                                move |roots| inspect_compose_containers(&roots),
                                 |plan| plan.execute(),
                             )
                             .await;
@@ -4737,18 +4892,87 @@ pub async fn daemon_command_loop(
                         continue;
                     }
 
+                    // ── Add a project that may nest: read repositories off the lock ──
+                    ActionRequest::AddProject {
+                        start_page,
+                        name,
+                        path,
+                        nest_worktree: true,
+                    } => {
+                        let app_settings = settings.lock().clone();
+                        let candidates = workspace.lock().worktree_parent_candidates();
+                        let placement = {
+                            let path = path.clone();
+                            let candidates = candidates.clone();
+                            runtime
+                                .spawn_blocking(move || {
+                                    worktree_placement(std::path::Path::new(&path), &candidates)
+                                })
+                                .await
+                                .ok()
+                        };
+                        run_main_workspace_mutation(
+                            &workspace,
+                            &backend,
+                            &terminals,
+                            &workspace_tick,
+                            &hook_runner,
+                            &hook_monitor,
+                            |ws, deferred_backend, cx| {
+                                add_project_nesting_worktree(
+                                    ws,
+                                    WindowId::Main,
+                                    name,
+                                    path,
+                                    start_page,
+                                    placement.map(|placement| (candidates, placement)),
+                                    deferred_backend,
+                                    &terminals,
+                                    &app_settings,
+                                    cx,
+                                )
+                                .into_command_result()
+                            },
+                        )
+                    }
+
+                    // ── Delete project: resolve its checkout off the lock ────────
+                    ActionRequest::DeleteProject { project_id } => {
+                        let app_settings = settings.lock().clone();
+                        delete_project_resolved_off_lock(
+                            project_id,
+                            &workspace,
+                            &mut focus_manager,
+                            &backend,
+                            &terminals,
+                            &app_settings,
+                            &workspace_tick,
+                            &hook_runner,
+                            &hook_monitor,
+                            &runtime,
+                        )
+                        .await
+                    }
+
                     // ── Default: workspace-scoped action ─────────────────────────
                     action => {
                         let git_poll_trigger = git_poll_trigger_for_action(&action);
-                        let presentation_only_window =
-                            matches!(&action, ActionRequest::FocusTerminal { .. });
+                        let presentation_only_window = matches!(
+                            &action,
+                            ActionRequest::FocusTerminal { .. }
+                                | ActionRequest::SetProjectLayout { .. }
+                                | ActionRequest::SetOverviewStatusLanes { .. }
+                        );
                         // Resolve the action's explicit target window (if any)
                         // BEFORE moving `action` into `execute_action`. The daemon
-                        // serves only the synthetic main window. FocusTerminal may
-                        // carry an extra UI window through daemon-side validation.
+                        // serves only the synthetic main window. FocusTerminal,
+                        // SetProjectLayout and SetOverviewStatusLanes run here for
+                        // an extra UI window too; the
+                        // other per-window actions are only validated, and the
+                        // server pushes them to the desktop that owns the window.
                         let parsed_target = match action.target_window() {
                             None => Ok(None),
-                            Some(s) => match parse_window_id(s) {
+                            Some(s) => match WindowId::from_wire(s) {
                                 Some(wid) => Ok(Some(wid)),
                                 None => Err(s.to_string()),
                             },
@@ -4759,7 +4983,10 @@ pub async fn daemon_command_loop(
                                 CommandResult::Err(format!("invalid window id: {bad}"))
                             }
                             Ok(Some(WindowId::Extra(uuid))) if !presentation_only_window => {
-                                CommandResult::Err(format!("window not found: {uuid}"))
+                                validate_extra_window_action(&action, &workspace.lock())
+                                    .unwrap_or_else(|| {
+                                        CommandResult::Err(format!("window not found: {uuid}"))
+                                    })
                             }
                             Ok(_) => {
                                 // Snapshot app settings to thread into the gpui-free
@@ -4843,6 +5070,19 @@ pub async fn daemon_command_loop(
 
             // ── GetState: full workspace snapshot ────────────────────────────
             RemoteCommand::GetState => {
+                // Taken before the state locks: the hub has its own lock.
+                let (claude_dialogs, claude_sessions, claude_pr_links) = claude_hub
+                    .upgrade()
+                    .map(|hub| {
+                        // Terminals close through many paths; this sees all of them.
+                        hub.retain_terminals(&known_terminal_ids(&terminals, &workspace));
+                        (
+                            hub.dialog_counts(),
+                            hub.session_terminals(),
+                            hub.session_pr_links(),
+                        )
+                    })
+                    .unwrap_or_default();
                 // Lock order: workspace first, then service manager (kept
                 // consistent across the loop). The whole arm is synchronous, so
                 // both guards drop before the next `recv().await`.
@@ -4863,6 +5103,8 @@ pub async fn daemon_command_loop(
                         })
                         .collect()
                 };
+                let mut live_terminal_ids: Vec<String> = size_map.keys().cloned().collect();
+                live_terminal_ids.sort();
 
                 // Agent status is runtime-only and lives on the terminal
                 // registry, so gather it alongside the terminal sizes.
@@ -4899,8 +5141,9 @@ pub async fn daemon_command_loop(
 
                 // The daemon serves a SINGLE synthetic main window (ported from
                 // the former GUI-headless windows resolver). No GUI, so it's always
-                // "active", has no per-window focus/fullscreen/bounds, and no
-                // hidden set — every project in `project_order` is visible.
+                // "active" and has no per-window focus/fullscreen/bounds. Its
+                // hidden set is the daemon's own (`SetProjectShowInOverview`);
+                // desktops keep separate per-window hidden sets.
                 let visible_project_ids: Vec<String> = ws
                     .visible_projects(WindowId::Main, None, false)
                     .iter()
@@ -4940,6 +5183,26 @@ pub async fn daemon_command_loop(
                     windows,
                     hooks,
                 );
+                resp.claude_dialogs = claude_dialogs;
+                resp.claude_sessions = claude_sessions;
+                resp.claude_pr_links = claude_pr_links;
+                resp.live_terminal_ids = live_terminal_ids;
+                resp.terminal_attention = {
+                    let registry = terminals.lock();
+                    registry
+                        .iter()
+                        .filter_map(|(id, term)| match term.attention() {
+                            (None, None) => None,
+                            (bell_at, notification_at) => Some((
+                                id.clone(),
+                                okena_core::api::ApiTerminalAttention {
+                                    bell_at,
+                                    notification_at,
+                                },
+                            )),
+                        })
+                        .collect()
+                };
                 if let Some(host) = &extension_host {
                     resp.extensions = host.snapshot();
                 }
@@ -5005,12 +5268,107 @@ pub async fn daemon_command_loop(
                     None => CommandResult::Err(format!("terminal not found: {terminal_id}")),
                 }
             }
+
+            // ── ClaudeTerminalInfo ───────────────────────────────────────────
+            RemoteCommand::ClaudeTerminalInfo {
+                terminal_id,
+                probe_foreground,
+                read_screen,
+            } => {
+                let terminal = terminals.lock().get(&terminal_id).cloned();
+                match terminal {
+                    Some(terminal) => {
+                        let info = ClaudeTerminalInfo {
+                            session: terminal.agent_session(),
+                            lifecycle: terminal.agent_status().map(|status| status.lifecycle),
+                            foreground_command: None,
+                            shell_idle: false,
+                            startup_dialog: read_screen
+                                .then(|| ApiClaudeStartupDialog::detect(&terminal.visible_text()))
+                                .flatten(),
+                        };
+                        if !probe_foreground {
+                            serialize_terminal_info(info)
+                        } else {
+                            let backend = backend.clone();
+                            // The foreground probe forks tmux or scans /proc.
+                            spawn_blocking_command_with(reply, &runtime, move || {
+                                let shell_pid = backend.get_foreground_shell_pid(&terminal_id);
+                                serialize_terminal_info(ClaudeTerminalInfo {
+                                    foreground_command: shell_pid
+                                        .and_then(okena_terminal::terminal::foreground_command),
+                                    shell_idle: shell_pid.is_some_and(shell_is_idle),
+                                    ..info
+                                })
+                            });
+                            continue;
+                        }
+                    }
+                    None => CommandResult::Err(format!("terminal not found: {terminal_id}")),
+                }
+            }
         };
 
         if let Some(reply) = reply {
             let _ = reply.send(result);
         }
     }
+}
+
+/// The pane's shell is known to run nothing. A shell replaced by
+/// `exec claude` is `claude` itself, which may run no child either.
+fn shell_is_idle(shell_pid: u32) -> bool {
+    okena_terminal::terminal::process_name(shell_pid).is_some_and(|name| name != "claude")
+        && okena_terminal::terminal::has_no_child_processes(shell_pid)
+}
+
+/// The `wait` reply of `CreateWorktree`: the ready worktree and its terminals,
+/// first terminal first, or why they did not start.
+fn created_worktree_reply(
+    ws: &Workspace,
+    project_id: &str,
+    path: &str,
+    spawned: okena_app_core::workspace::actions::execute::ActionResult,
+) -> CommandResult {
+    if let okena_app_core::workspace::actions::execute::ActionResult::Err(error) = spawned {
+        return CommandResult::Err(format!(
+            "worktree created at {path}, but its terminals did not start: {error}"
+        ));
+    }
+    // Layout terminals only: hook terminals (`on_worktree_create`) run their own command.
+    let terminal_ids = ws
+        .project(project_id)
+        .and_then(|project| project.layout.as_ref())
+        .map(|layout| layout.collect_terminal_ids())
+        .unwrap_or_default();
+    CommandResult::Ok(Some(serde_json::json!({
+        "project_id": project_id,
+        "path": path,
+        "pending": false,
+        "terminal_id": terminal_ids.first(),
+        "terminal_ids": terminal_ids,
+    })))
+}
+
+fn serialize_terminal_info(info: ClaudeTerminalInfo) -> CommandResult {
+    match serde_json::to_value(info) {
+        Ok(v) => CommandResult::Ok(Some(v)),
+        Err(e) => CommandResult::Err(format!("failed to serialize terminal info: {e}")),
+    }
+}
+
+/// Every terminal the daemon still has: the registry plus the workspace's
+/// panes, which after a restart join the registry only once a client attaches.
+fn known_terminal_ids(
+    terminals: &TerminalsRegistry,
+    workspace: &Arc<Mutex<Workspace>>,
+) -> HashSet<String> {
+    let mut terminal_ids: HashSet<String> = terminals.lock().keys().cloned().collect();
+    let ws = workspace.lock();
+    for project in &ws.data().projects {
+        terminal_ids.extend(ws.all_terminal_ids_for_project(&project.id));
+    }
+    terminal_ids
 }
 
 /// Load replacement data on the blocking pool, then atomically apply it.
@@ -5384,6 +5742,10 @@ impl TerminalBackend for DeferredKillBackend<'_> {
         self.backend.get_shell_pid(terminal_id)
     }
 
+    fn has_live_terminal(&self, terminal_id: &str) -> bool {
+        self.backend.has_live_terminal(terminal_id)
+    }
+
     fn get_foreground_shell_pid(&self, terminal_id: &str) -> Option<u32> {
         self.backend.get_foreground_shell_pid(terminal_id)
     }
@@ -5395,6 +5757,39 @@ impl TerminalBackend for DeferredKillBackend<'_> {
     fn get_batch_service_pids(&self, terminal_ids: &[&str]) -> HashMap<String, Vec<u32>> {
         self.backend.get_batch_service_pids(terminal_ids)
     }
+}
+
+/// Validate a per-window action aimed at a desktop's extra window without
+/// applying it: the window's state lives on that desktop. `None` for an action
+/// the daemon has no desktop-side counterpart for.
+fn validate_extra_window_action(action: &ActionRequest, ws: &Workspace) -> Option<CommandResult> {
+    let (project_id, terminal_id) = match action {
+        ActionRequest::SetProjectShowInOverview { project_id, .. }
+        | ActionRequest::SetStatusLanes { project_id, .. } => (project_id, None),
+        ActionRequest::SetFullscreen {
+            project_id,
+            terminal_id,
+            ..
+        } => (project_id, terminal_id.as_deref()),
+        _ => return None,
+    };
+    let Some(project) = ws.project(project_id) else {
+        return Some(CommandResult::Err(format!(
+            "project not found: {project_id}"
+        )));
+    };
+    if let Some(terminal_id) = terminal_id
+        && project
+            .layout
+            .as_ref()
+            .and_then(|layout| layout.find_terminal_path(terminal_id))
+            .is_none()
+    {
+        return Some(CommandResult::Err(format!(
+            "terminal not found: {terminal_id}"
+        )));
+    }
+    Some(CommandResult::Ok(None))
 }
 
 /// Run a workspace-scoped action against the synthetic main window.
@@ -5414,21 +5809,84 @@ fn run_main_workspace_action(
     hook_runner: &Option<okena_hooks::HookRunner>,
     hook_monitor: &Option<okena_hooks::HookMonitor>,
 ) -> CommandResult {
+    run_main_workspace_mutation(
+        workspace,
+        backend,
+        terminals,
+        workspace_tick,
+        hook_runner,
+        hook_monitor,
+        |ws, deferred_backend, cx| {
+            execute_action(
+                action,
+                ws,
+                WindowId::Main,
+                focus_manager,
+                deferred_backend,
+                terminals,
+                app_settings,
+                cx,
+            )
+            .into_command_result()
+        },
+    )
+}
+
+/// Delete a project, resolving the linked checkout it leaves for worktree
+/// discovery to skip before taking the workspace lock: that reads the
+/// repository. `delete_project` refuses the result if the project's paths
+/// changed in between.
+#[allow(clippy::too_many_arguments)]
+async fn delete_project_resolved_off_lock(
+    project_id: String,
+    workspace: &Arc<Mutex<Workspace>>,
+    focus_manager: &mut FocusManager,
+    backend: &Arc<dyn TerminalBackend>,
+    terminals: &TerminalsRegistry,
+    app_settings: &AppSettings,
+    workspace_tick: &watch::Sender<u64>,
+    hook_runner: &Option<okena_hooks::HookRunner>,
+    hook_monitor: &Option<okena_hooks::HookMonitor>,
+    runtime: &tokio::runtime::Handle,
+) -> CommandResult {
+    let project = workspace.lock().project(&project_id).cloned();
+    let checkout = match project {
+        Some(project) => runtime
+            .spawn_blocking(move || LinkedCheckout::resolve(&project))
+            .await
+            .ok(),
+        None => None,
+    };
+    run_main_workspace_mutation(
+        workspace,
+        backend,
+        terminals,
+        workspace_tick,
+        hook_runner,
+        hook_monitor,
+        |ws, _backend, cx| {
+            delete_project(ws, focus_manager, project_id, checkout, app_settings, cx)
+                .into_command_result()
+        },
+    )
+}
+
+/// Run `mutate` under the workspace lock, then tear down the terminals it
+/// closed once the lock is released.
+fn run_main_workspace_mutation(
+    workspace: &Arc<Mutex<Workspace>>,
+    backend: &Arc<dyn TerminalBackend>,
+    terminals: &TerminalsRegistry,
+    workspace_tick: &watch::Sender<u64>,
+    hook_runner: &Option<okena_hooks::HookRunner>,
+    hook_monitor: &Option<okena_hooks::HookMonitor>,
+    mutate: impl FnOnce(&mut Workspace, &DeferredKillBackend, &mut DaemonWorkspaceCx) -> CommandResult,
+) -> CommandResult {
     let deferred_backend = DeferredKillBackend::new(&**backend);
     let (result, queued_terminal_ids) = {
         let mut cx = DaemonWorkspaceCx::new(workspace_tick, hook_runner, hook_monitor);
         let mut ws = workspace.lock();
-        let result = execute_action(
-            action,
-            &mut ws,
-            WindowId::Main,
-            focus_manager,
-            &deferred_backend,
-            terminals,
-            app_settings,
-            &mut cx,
-        )
-        .into_command_result();
+        let result = mutate(&mut ws, &deferred_backend, &mut cx);
         (result, ws.drain_pending_terminal_kills())
     };
 
@@ -5482,7 +5940,10 @@ fn finalize_soft_close_now(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_support::{StubBackend, StubTransport, default_settings, empty_workspace_data};
+    use crate::test_support::{
+        RecordingBackend, StubBackend, StubTransport, default_settings, empty_workspace_data,
+        plain_project,
+    };
     use okena_core::api::StateResponse;
     use okena_terminal::session_backend::SessionBackend;
     use std::collections::HashSet;
@@ -5510,6 +5971,9 @@ mod tests {
         settings: Arc<Mutex<AppSettings>>,
         daemon_config: DaemonConfig,
         agent_activity: Arc<crate::agent_activity::AgentActivityTracker>,
+        hook_runner: Option<okena_hooks::HookRunner>,
+        hook_monitor: Option<okena_hooks::HookMonitor>,
+        inspect_compose_containers: ComposeContainerInspection,
     }
 
     impl Harness {
@@ -5519,8 +5983,8 @@ mod tests {
                 self.backend,
                 self.workspace,
                 self.workspace_tick,
-                None,
-                None,
+                self.hook_runner,
+                self.hook_monitor,
                 self.terminals,
                 self.state_version,
                 self.git_status_tx,
@@ -5535,6 +5999,10 @@ mod tests {
                 Default::default(),
                 None,
                 None,
+                Arc::new(ClaudePaneEnv::resolve()),
+                Weak::new(),
+                crate::ai_proxy::AiProxyPoll::default(),
+                self.inspect_compose_containers,
             ))
         }
     }
@@ -5664,6 +6132,10 @@ mod tests {
             settings,
             daemon_config,
             agent_activity: Default::default(),
+            hook_runner: None,
+            hook_monitor: None,
+            // No Compose containers: the host's Docker must not decide a test.
+            inspect_compose_containers: |_| Ok(()),
         }
     }
 
@@ -5729,8 +6201,14 @@ mod tests {
             self.events.lock().push("flush".to_string());
         }
 
-        fn set_extra_env(&self, _env: Vec<(String, Option<String>)>) {
+        fn set_launch_environment(&self, _environment: okena_terminal::backend::LaunchEnvironment) {
             self.events.lock().push("env".to_string());
+        }
+
+        fn set_pane_memory_limits(&self, limits: okena_terminal::pane_scope::PaneMemoryLimits) {
+            self.events
+                .lock()
+                .push(format!("memory:{}:{}", limits.enabled, limits.memory_max));
         }
 
         fn supports_session_backend_reconfiguration(&self) -> bool {
@@ -6021,9 +6499,14 @@ mod tests {
     #[test]
     fn claude_pty_env_refreshes_only_after_committed_settings_changes() {
         let events = Arc::new(Mutex::new(Vec::new()));
-        let backend =
-            RecordingMigrationBackend::new(events.clone(), SessionBackend::None, false, false);
+        let backend: Arc<dyn TerminalBackend> = Arc::new(RecordingMigrationBackend::new(
+            events.clone(),
+            SessionBackend::None,
+            false,
+            false,
+        ));
         let settings = Arc::new(Mutex::new(default_settings()));
+        let claude_pane_env = Arc::new(ClaudePaneEnv::resolve());
 
         refresh_claude_pty_env_after_committed_settings_change(
             &SettingsUpdateOutcome {
@@ -6032,14 +6515,46 @@ mod tests {
             },
             &settings,
             &backend,
+            &claude_pane_env,
         );
         refresh_claude_pty_env_after_committed_settings_change(
             &SettingsUpdateOutcome::uncommitted(CommandResult::Err("rejected".to_string())),
             &settings,
             &backend,
+            &claude_pane_env,
         );
 
         assert_eq!(&*events.lock(), &["env".to_string()]);
+    }
+
+    #[test]
+    fn pane_memory_limits_apply_only_after_committed_settings_changes() {
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let backend: Arc<dyn TerminalBackend> = Arc::new(RecordingMigrationBackend::new(
+            events.clone(),
+            SessionBackend::None,
+            false,
+            false,
+        ));
+        let mut changed = default_settings();
+        changed.pane_memory.memory_max = "20G".parse().expect("limit");
+        let settings = Arc::new(Mutex::new(changed));
+
+        apply_pane_memory_after_committed_settings_change(
+            &SettingsUpdateOutcome::uncommitted(CommandResult::Err("rejected".to_string())),
+            &settings,
+            &backend,
+        );
+        apply_pane_memory_after_committed_settings_change(
+            &SettingsUpdateOutcome {
+                result: CommandResult::Ok(None),
+                committed: true,
+            },
+            &settings,
+            &backend,
+        );
+
+        assert_eq!(&*events.lock(), &["memory:true:20G".to_string()]);
     }
 
     #[test]
@@ -6090,25 +6605,6 @@ mod tests {
     }
 
     // ── Pure unit tests ──────────────────────────────────────────────────────
-
-    #[test]
-    fn parse_window_id_main_maps_to_main() {
-        assert_eq!(parse_window_id("main"), Some(WindowId::Main));
-    }
-
-    #[test]
-    fn parse_window_id_valid_uuid_maps_to_extra() {
-        let id = uuid::Uuid::new_v4();
-        assert_eq!(parse_window_id(&id.to_string()), Some(WindowId::Extra(id)));
-    }
-
-    #[test]
-    fn parse_window_id_garbage_returns_none() {
-        assert_eq!(parse_window_id("garbage"), None);
-        assert_eq!(parse_window_id(""), None);
-        // A near-miss UUID (one char short) is still rejected.
-        assert_eq!(parse_window_id("550e8400-e29b-41d4-a716-44665544000"), None);
-    }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn failed_close_service_recovery_rearms_current_writeback_owner() {
@@ -6240,6 +6736,7 @@ mod tests {
                     let mut cx = reactor_ref.cx();
                     manager.set_project_writeback_owner("p1", &project_path, current_epoch);
                     manager.load_project_services_prepared(
+                        "p1",
                         "p1",
                         &project_path,
                         &HashMap::new(),
@@ -6444,6 +6941,7 @@ mod tests {
                     let mut manager = service_manager.lock();
                     let mut cx = reactor_ref.cx();
                     manager.load_project_services_prepared(
+                        "p1",
                         "p1",
                         project_path,
                         &HashMap::new(),
@@ -6654,6 +7152,7 @@ mod tests {
                     let mut cx = reactor_ref.cx();
                     manager.load_project_services_prepared(
                         "p1",
+                        "p1",
                         project_path,
                         &HashMap::new(),
                         PreparedProjectConfig::Loaded {
@@ -6748,6 +7247,7 @@ mod tests {
             let mut manager = service_manager.lock();
             let mut cx = reactor_ref.cx();
             manager.load_project_services_prepared(
+                "p1",
                 "p1",
                 project_path,
                 &HashMap::new(),
@@ -7014,6 +7514,8 @@ mod tests {
                 };
                 let resp: StateResponse =
                     serde_json::from_value(value).expect("deserialize StateResponse");
+                assert!(resp.supports_start_page);
+                assert!(resp.supports_command_tabs);
                 assert_eq!(resp.windows.len(), 1, "single synthetic window");
                 assert_eq!(resp.windows[0].id, "main");
                 assert_eq!(resp.windows[0].kind, "main");
@@ -7049,7 +7551,7 @@ mod tests {
             zoom_level: 1.0,
             agent: false,
             pending_agent_resume: None,
-            show_name_when_inactive: false,
+            start_page: None,
         });
         {
             let mut ws = h.workspace.lock();
@@ -7147,7 +7649,7 @@ mod tests {
                 zoom_level: 1.0,
                 agent: false,
                 pending_agent_resume: None,
-                show_name_when_inactive: false,
+                start_page: None,
             });
             project
         };
@@ -7211,6 +7713,486 @@ mod tests {
                 handle.await.expect("loop task joins");
             })
             .await;
+    }
+
+    /// A pane no project layout lists (its project was removed while the PTY
+    /// lived on) is still listed in the state and readable by id.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_terminal_outside_every_layout_is_listed_and_readable() {
+        let h = harness();
+        let terminal = Arc::new(Terminal::new(
+            "orphan".to_string(),
+            TerminalSize::default(),
+            h.backend.transport(),
+            "/tmp".to_string(),
+        ));
+        terminal.process_output(b"still here\r\n");
+        h.terminals.lock().insert("orphan".to_string(), terminal);
+        assert!(
+            h.workspace.lock().data().projects.iter().all(|p| p
+                .layout
+                .as_ref()
+                .and_then(|l| l.find_terminal_path("orphan"))
+                .is_none()),
+            "precondition: no layout lists the pane"
+        );
+        let (bridge_tx, bridge_rx) = bridge_channel();
+
+        let local = tokio::task::LocalSet::new();
+        local
+            .run_until(async move {
+                let handle = h.spawn_loop(bridge_rx);
+
+                let value = match request(&bridge_tx, RemoteCommand::GetState, "GetState").await {
+                    CommandResult::Ok(Some(v)) => v,
+                    other => panic!("expected Ok(Some), got {other:?}"),
+                };
+                let resp: StateResponse =
+                    serde_json::from_value(value).expect("deserialize StateResponse");
+                assert_eq!(resp.live_terminal_ids, vec!["orphan".to_string()]);
+
+                let read = request(
+                    &bridge_tx,
+                    RemoteCommand::Action(ActionRequest::ReadContent {
+                        terminal_id: "orphan".into(),
+                        scrollback: None,
+                    }),
+                    "ReadContent",
+                )
+                .await;
+                assert!(matches!(
+                    read,
+                    CommandResult::Ok(Some(ref v)) if v["content"] == "still here"
+                ));
+
+                drop(bridge_tx);
+                handle.await.expect("loop task joins");
+            })
+            .await;
+    }
+
+    /// `read_content` with `scrollback` returns rows that scrolled off a
+    /// 24-row screen; without it only the screen.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn read_content_with_scrollback_reaches_rows_above_the_screen() {
+        let h = harness();
+        let terminal = Arc::new(Terminal::new(
+            "tall".to_string(),
+            TerminalSize::default(),
+            h.backend.transport(),
+            "/tmp".to_string(),
+        ));
+        let output: String = (1..=40).map(|n| format!("row {n}\r\n")).collect();
+        terminal.process_output(output.as_bytes());
+        h.terminals.lock().insert("tall".to_string(), terminal);
+        let (bridge_tx, bridge_rx) = bridge_channel();
+
+        let local = tokio::task::LocalSet::new();
+        local
+            .run_until(async move {
+                let handle = h.spawn_loop(bridge_rx);
+                let read = |scrollback| {
+                    request(
+                        &bridge_tx,
+                        RemoteCommand::Action(ActionRequest::ReadContent {
+                            terminal_id: "tall".into(),
+                            scrollback,
+                        }),
+                        "ReadContent",
+                    )
+                };
+                let content = |result: CommandResult| match result {
+                    CommandResult::Ok(Some(v)) => v["content"].as_str().unwrap().to_string(),
+                    other => panic!("expected Ok(Some), got {other:?}"),
+                };
+
+                let screen = content(read(None).await);
+                assert!(!screen.contains("row 10\n"), "{screen}");
+                assert!(screen.ends_with("row 40"), "{screen}");
+
+                let tail = content(read(std::num::NonZeroU32::new(35)).await);
+                let expected: Vec<String> = (6..=40).map(|n| format!("row {n}")).collect();
+                assert_eq!(tail, expected.join("\n"));
+
+                drop(bridge_tx);
+                handle.await.expect("loop task joins");
+            })
+            .await;
+    }
+
+    /// Without a tmux session to capture, an export returns the terminal's
+    /// whole history from memory, rows already moved to the compressed
+    /// archive included.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn export_without_a_tmux_capture_returns_the_archived_history() {
+        let h = harness();
+        let terminal = Arc::new(Terminal::new(
+            "long".to_string(),
+            TerminalSize::default(),
+            h.backend.transport(),
+            "/tmp".to_string(),
+        ));
+        let rows = okena_terminal::terminal::LIVE_HISTORY_LINES + 500;
+        let output: String = (1..=rows).map(|n| format!("row {n}\r\n")).collect();
+        terminal.process_output(output.as_bytes());
+        h.terminals.lock().insert("long".to_string(), terminal);
+        let (bridge_tx, bridge_rx) = bridge_channel();
+
+        let local = tokio::task::LocalSet::new();
+        local
+            .run_until(async move {
+                let handle = h.spawn_loop(bridge_rx);
+                let exported = request(
+                    &bridge_tx,
+                    RemoteCommand::Action(ActionRequest::ExportBuffer {
+                        terminal_id: "long".into(),
+                    }),
+                    "ExportBuffer",
+                )
+                .await;
+                let content = match exported {
+                    CommandResult::Ok(Some(v)) => v["content"].as_str().unwrap().to_string(),
+                    other => panic!("expected Ok(Some), got {other:?}"),
+                };
+                let expected: Vec<String> = (1..=rows).map(|n| format!("row {n}")).collect();
+                assert_eq!(content, expected.join("\n"));
+
+                drop(bridge_tx);
+                handle.await.expect("loop task joins");
+            })
+            .await;
+    }
+
+    /// Show/hide and fullscreen aimed at a desktop's extra window are
+    /// validated and accepted (the server pushes them to that desktop) without
+    /// touching the daemon's own main window.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn extra_window_show_hide_and_fullscreen_are_validated_not_applied() {
+        let h = harness();
+        {
+            let mut data = workspace_with_worktree_child();
+            for (project, id) in data.projects.iter_mut().zip(["t1", "t2"]) {
+                if let Some(LayoutNode::Terminal { terminal_id, .. }) = &mut project.layout {
+                    *terminal_id = Some(id.into());
+                }
+            }
+            *h.workspace.lock() = Workspace::new(data);
+        }
+        let workspace = h.workspace.clone();
+        let extra = uuid::Uuid::new_v4().to_string();
+        let (bridge_tx, bridge_rx) = bridge_channel();
+
+        let local = tokio::task::LocalSet::new();
+        local
+            .run_until(async move {
+                let handle = h.spawn_loop(bridge_rx);
+                let act = |action| request(&bridge_tx, RemoteCommand::Action(action), "action");
+                let hide =
+                    |project_id: &str, window: &str| ActionRequest::SetProjectShowInOverview {
+                        project_id: project_id.into(),
+                        show: false,
+                        window: Some(window.into()),
+                    };
+                let fullscreen = |terminal_id: Option<&str>| ActionRequest::SetFullscreen {
+                    project_id: "p1".into(),
+                    terminal_id: terminal_id.map(str::to_string),
+                    window: Some(extra.clone()),
+                };
+
+                assert!(matches!(
+                    act(hide("p1", &extra)).await,
+                    CommandResult::Ok(None)
+                ));
+                assert!(matches!(
+                    act(fullscreen(Some("t1"))).await,
+                    CommandResult::Ok(None)
+                ));
+                // Leaving fullscreen names no terminal.
+                assert!(matches!(
+                    act(fullscreen(None)).await,
+                    CommandResult::Ok(None)
+                ));
+                assert!(
+                    workspace
+                        .lock()
+                        .data()
+                        .main_window
+                        .hidden_project_ids
+                        .is_empty(),
+                    "an extra window's hide must not hide the project in main"
+                );
+
+                assert!(matches!(
+                    act(hide("missing", &extra)).await,
+                    CommandResult::Err(e) if e == "project not found: missing"
+                ));
+                assert!(matches!(
+                    act(fullscreen(Some("missing"))).await,
+                    CommandResult::Err(e) if e == "terminal not found: missing"
+                ));
+                // `t2` exists, but in another project's layout.
+                assert!(matches!(
+                    act(fullscreen(Some("t2"))).await,
+                    CommandResult::Err(e) if e == "terminal not found: t2"
+                ));
+
+                // The daemon's own main window still applies the change.
+                assert!(matches!(
+                    act(hide("p1", "main")).await,
+                    CommandResult::Ok(None)
+                ));
+                assert!(
+                    workspace
+                        .lock()
+                        .data()
+                        .main_window
+                        .hidden_project_ids
+                        .contains("p1")
+                );
+
+                drop(bridge_tx);
+                handle.await.expect("loop task joins");
+            })
+            .await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn claude_terminal_info_reports_the_registry_agent_state() {
+        let h = harness();
+        let terminal = Arc::new(Terminal::new(
+            "claude-pane".to_string(),
+            TerminalSize::default(),
+            h.backend.transport(),
+            "/tmp".to_string(),
+        ));
+        terminal.hydrate_agent_status(Some(okena_core::agent_status::AgentStatus::new_clamped(
+            okena_core::agent_status::AgentLifecycle::Working,
+            None,
+            Default::default(),
+        )));
+        terminal.process_output(
+            b"WARNING: Loading development channels\r\n\xe2\x9d\xaf 1. I am using this for local development\r\n",
+        );
+        h.terminals
+            .lock()
+            .insert("claude-pane".to_string(), terminal);
+        let (bridge_tx, bridge_rx) = bridge_channel();
+
+        let local = tokio::task::LocalSet::new();
+        local
+            .run_until(async move {
+                let handle = h.spawn_loop(bridge_rx);
+
+                let known = request(
+                    &bridge_tx,
+                    RemoteCommand::ClaudeTerminalInfo {
+                        terminal_id: "claude-pane".to_string(),
+                        probe_foreground: false,
+                        read_screen: true,
+                    },
+                    "ClaudeTerminalInfo",
+                )
+                .await;
+                let value = match known {
+                    CommandResult::Ok(Some(v)) => v,
+                    other => panic!("expected Ok(Some), got {other:?}"),
+                };
+                let info: ClaudeTerminalInfo =
+                    serde_json::from_value(value).expect("deserialize ClaudeTerminalInfo");
+                assert_eq!(
+                    info,
+                    ClaudeTerminalInfo {
+                        session: None,
+                        lifecycle: Some(okena_core::agent_status::AgentLifecycle::Working),
+                        foreground_command: None,
+                        shell_idle: false,
+                        startup_dialog: Some(ApiClaudeStartupDialog::Channels),
+                    }
+                );
+
+                let unknown = request(
+                    &bridge_tx,
+                    RemoteCommand::ClaudeTerminalInfo {
+                        terminal_id: "missing".to_string(),
+                        probe_foreground: true,
+                        read_screen: false,
+                    },
+                    "ClaudeTerminalInfo unknown",
+                )
+                .await;
+                assert!(matches!(
+                    unknown,
+                    CommandResult::Err(ref error) if error == "terminal not found: missing"
+                ));
+
+                drop(bridge_tx);
+                handle.await.expect("loop task joins");
+            })
+            .await;
+    }
+
+    /// Reports `shell_pid` as every terminal's foreground shell and counts the
+    /// lookups.
+    #[cfg(unix)]
+    struct ShellPidBackend {
+        shell_pid: u32,
+        foreground_lookups: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    #[cfg(unix)]
+    impl TerminalBackend for ShellPidBackend {
+        fn transport(&self) -> Arc<dyn TerminalTransport> {
+            Arc::new(StubTransport)
+        }
+        fn create_terminal(
+            &self,
+            _cwd: &str,
+            _shell: Option<&ShellType>,
+        ) -> anyhow::Result<String> {
+            anyhow::bail!("shell pid backend does not create terminals")
+        }
+        fn reconnect_terminal(
+            &self,
+            _terminal_id: &str,
+            _cwd: &str,
+            _shell: Option<&ShellType>,
+        ) -> anyhow::Result<String> {
+            anyhow::bail!("shell pid backend does not reconnect terminals")
+        }
+        fn kill(&self, _terminal_id: &str) {}
+        fn capture_buffer(&self, _terminal_id: &str) -> Option<std::path::PathBuf> {
+            None
+        }
+        fn supports_buffer_capture(&self) -> bool {
+            false
+        }
+        fn is_remote(&self) -> bool {
+            false
+        }
+        fn get_shell_pid(&self, _terminal_id: &str) -> Option<u32> {
+            Some(self.shell_pid)
+        }
+        fn get_foreground_shell_pid(&self, _terminal_id: &str) -> Option<u32> {
+            self.foreground_lookups
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            Some(self.shell_pid)
+        }
+        fn get_service_pids(&self, _terminal_id: &str) -> Vec<u32> {
+            Vec::new()
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn claude_terminal_info_probes_the_foreground_only_on_request() {
+        use std::os::unix::process::CommandExt as _;
+
+        let directory = std::env::temp_dir().join(format!("okena-fg-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&directory).expect("create fixture dir");
+        let claude = directory.join("claude");
+        std::fs::copy("/bin/sh", &claude).expect("copy sh as claude");
+        // `; :` keeps both shells from exec-ing their last command.
+        let mut shell = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(format!("{} -c 'sleep 30; :'; :", claude.display()))
+            .process_group(0)
+            .spawn()
+            .expect("spawn shell");
+        let shell_pid = shell.id();
+        let children_file = format!("/proc/{shell_pid}/task/{shell_pid}/children");
+        let mut child_pid = None;
+        for _ in 0..200 {
+            child_pid = std::fs::read_to_string(&children_file)
+                .ok()
+                .and_then(|children| children.split_whitespace().next().map(str::to_string));
+            if child_pid.is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+
+        let foreground_lookups = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut h = harness();
+        h.backend = Arc::new(ShellPidBackend {
+            shell_pid,
+            foreground_lookups: foreground_lookups.clone(),
+        });
+        let terminal = Arc::new(Terminal::new(
+            "claude-pane".to_string(),
+            TerminalSize::default(),
+            h.backend.transport(),
+            "/tmp".to_string(),
+        ));
+        h.terminals
+            .lock()
+            .insert("claude-pane".to_string(), terminal);
+        let (bridge_tx, bridge_rx) = bridge_channel();
+
+        let local = tokio::task::LocalSet::new();
+        let (read, probed) = local
+            .run_until(async move {
+                let handle = h.spawn_loop(bridge_rx);
+                let mut results = Vec::new();
+                for probe_foreground in [false, true] {
+                    let result = request(
+                        &bridge_tx,
+                        RemoteCommand::ClaudeTerminalInfo {
+                            terminal_id: "claude-pane".to_string(),
+                            probe_foreground,
+                            read_screen: false,
+                        },
+                        "ClaudeTerminalInfo",
+                    )
+                    .await;
+                    let value = match result {
+                        CommandResult::Ok(Some(v)) => v,
+                        other => panic!("expected Ok(Some), got {other:?}"),
+                    };
+                    let info: ClaudeTerminalInfo =
+                        serde_json::from_value(value).expect("deserialize ClaudeTerminalInfo");
+                    let lookups = foreground_lookups.load(std::sync::atomic::Ordering::Relaxed);
+                    results.push((info.foreground_command, lookups));
+                }
+                drop(bridge_tx);
+                handle.await.expect("loop task joins");
+                (results[0].clone(), results[1].clone())
+            })
+            .await;
+
+        let _ = std::process::Command::new("kill")
+            .arg("--")
+            .arg(format!("-{shell_pid}"))
+            .status();
+        let _ = shell.wait();
+        let _ = std::fs::remove_dir_all(&directory);
+
+        assert!(child_pid.is_some(), "shell never started its child");
+        assert_eq!(read, (None, 0), "a read without the probe looks nothing up");
+        assert_eq!(probed, (Some("claude".to_string()), 1));
+    }
+
+    #[test]
+    fn known_terminal_ids_cover_the_registry_and_the_workspace() {
+        let workspace = Arc::new(Mutex::new(workspace_with_migration_terminals("/tmp")));
+        let terminals: TerminalsRegistry = Arc::new(Mutex::new(Default::default()));
+        terminals.lock().insert(
+            "registered".to_string(),
+            Arc::new(Terminal::new(
+                "registered".to_string(),
+                TerminalSize::default(),
+                Arc::new(StubTransport),
+                "/tmp".to_string(),
+            )),
+        );
+
+        assert_eq!(
+            known_terminal_ids(&terminals, &workspace),
+            HashSet::from([
+                "registered".to_string(),
+                "ordinary".to_string(),
+                "hook".to_string()
+            ])
+        );
     }
 
     /// App-scoped `GetSettingsSchema` returns `Ok(Some(_))` with settings keys.
@@ -7399,6 +8381,8 @@ mod tests {
         git(&repo, &["init", "-q", "-b", "main"]);
         git(&repo, &["config", "user.email", "test@okena.local"]);
         git(&repo, &["config", "user.name", "Okena Test"]);
+        // Never sign fixture commits: see `direct_removal_fixture`.
+        git(&repo, &["config", "commit.gpgsign", "false"]);
         std::fs::write(repo.join("file.txt"), "base\n").expect("write fixture");
         git(&repo, &["add", "file.txt"]);
         git(&repo, &["commit", "-q", "-m", "base"]);
@@ -7500,15 +8484,16 @@ mod tests {
             path: path.to_string(),
             layout: Some(LayoutNode::Terminal {
                 terminal_id: None,
+                start_page: None,
                 pending_agent_resume: None,
                 minimized: false,
                 detached: false,
                 shell_type: ShellType::Default,
                 zoom_level: 1.0,
                 agent: false,
-                show_name_when_inactive: false,
             }),
             terminal_names: Default::default(),
+            status: None,
             hidden_terminals: Default::default(),
             worktree_info: None,
             worktree_ids: Vec::new(),
@@ -7543,6 +8528,7 @@ mod tests {
         WorkspaceData {
             version: 1,
             agent_session_history: Default::default(),
+            dismissed_worktree_paths: Vec::new(),
             projects: vec![project],
             project_order: vec!["p1".to_string()],
             folders: Vec::new(),
@@ -8006,16 +8992,23 @@ mod tests {
                     .await
                     .expect("send worktree removal");
 
+                // A removal refused before its hook answers at once; waiting
+                // out the timeout would hide its error.
                 let parked = tokio::time::timeout(Duration::from_secs(20), async {
                     while !started.exists() {
+                        if let Ok(early) = remove_reply_rx.try_recv() {
+                            return Err(early);
+                        }
                         tokio::time::sleep(Duration::from_millis(10)).await;
                     }
+                    Ok(())
                 })
                 .await;
-                assert!(
-                    parked.is_ok(),
-                    "the removal never reached its close hook (a refused Compose preflight gets here first)"
-                );
+                match parked {
+                    Ok(Ok(())) => {}
+                    Ok(Err(early)) => panic!("the removal ended before its close hook: {early:?}"),
+                    Err(_) => panic!("the removal did not reach its close hook within 20 s"),
+                }
 
                 let input = tokio::time::timeout(
                     Duration::from_millis(500),
@@ -8179,6 +9172,53 @@ mod tests {
         );
     }
 
+    /// A finished hook keeps its entry after its PTY is gone. Tearing down its
+    /// project must not wait for that terminal to release anything (#214).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn project_teardown_releases_finished_hook_without_pty() {
+        use okena_state::{HookTerminalEntry, HookTerminalStatus};
+        use okena_terminal::backend::LocalBackend;
+        use okena_terminal::pty_manager::PtyManager;
+
+        let tmp = std::env::temp_dir();
+        let tmp_path = tmp.to_str().expect("temp dir is utf-8");
+        let mut data = workspace_with_uninitialized_terminal(tmp_path);
+        data.projects[0].hook_terminals.insert(
+            "finished-hook".to_string(),
+            HookTerminalEntry {
+                label: "on_worktree_create".to_string(),
+                status: HookTerminalStatus::Succeeded,
+                hook_type: "on_worktree_create".to_string(),
+                command: "true".to_string(),
+                cwd: tmp_path.to_string(),
+                finished_at: Some(1),
+            },
+        );
+        let mut workspace = Workspace::new(data);
+        let (workspace_tick, _wtrx) = watch::channel(0u64);
+        let mut cx = DaemonWorkspaceCx::new(&workspace_tick, &None, &None);
+        let snapshot = workspace
+            .begin_project_runtime_quiesce(
+                "p1",
+                &ShellType::Default,
+                SessionBackend::None,
+                false,
+                &mut cx,
+            )
+            .expect("quiesce project");
+        let (pty_manager, _pty_events) = PtyManager::new(SessionBackend::None);
+        let backend: Arc<dyn TerminalBackend> = Arc::new(LocalBackend::new(Arc::new(pty_manager)));
+
+        let result = flush_project_runtime_teardown(
+            &[snapshot],
+            &backend,
+            &tokio::runtime::Handle::current(),
+        )
+        .await;
+
+        assert_eq!(result, Ok(()));
+    }
+
     /// On an empty workspace `materialize_uninitialized_terminals` is a no-op:
     /// no terminals spawned and the data_version is untouched.
     #[test]
@@ -8239,15 +9279,16 @@ mod tests {
             path: path.to_string(),
             layout: Some(LayoutNode::Terminal {
                 terminal_id: None,
+                start_page: None,
                 pending_agent_resume: None,
                 minimized: false,
                 detached: false,
                 shell_type: ShellType::Default,
                 zoom_level: 1.0,
                 agent: false,
-                show_name_when_inactive: false,
             }),
             terminal_names: Default::default(),
+            status: None,
             hidden_terminals: Default::default(),
             worktree_info: None,
             worktree_ids: Vec::new(),
@@ -8288,6 +9329,7 @@ mod tests {
         WorkspaceData {
             version: 1,
             agent_session_history: Default::default(),
+            dismissed_worktree_paths: Vec::new(),
             projects: vec![project],
             project_order: vec!["p1".to_string()],
             folders: Vec::new(),
@@ -8649,55 +9691,10 @@ mod tests {
         assert_eq!(history[0].hook_type, "on_project_open");
     }
 
-    /// `TerminalBackend` that records every `kill`ed id so a test can assert a
-    /// deleted project's PTYs are torn down.
-    struct RecordingBackend {
-        killed: Arc<Mutex<Vec<String>>>,
-    }
-
     struct KillBarrierBackend {
         killed: Arc<Mutex<Vec<String>>>,
         started: std::sync::mpsc::Sender<String>,
         release: Mutex<std::sync::mpsc::Receiver<()>>,
-    }
-
-    impl TerminalBackend for RecordingBackend {
-        fn transport(&self) -> Arc<dyn TerminalTransport> {
-            Arc::new(StubTransport)
-        }
-        fn create_terminal(
-            &self,
-            _cwd: &str,
-            _shell: Option<&ShellType>,
-        ) -> anyhow::Result<String> {
-            anyhow::bail!("recording backend: create_terminal not supported")
-        }
-        fn reconnect_terminal(
-            &self,
-            _terminal_id: &str,
-            _cwd: &str,
-            _shell: Option<&ShellType>,
-        ) -> anyhow::Result<String> {
-            anyhow::bail!("recording backend: reconnect_terminal not supported")
-        }
-        fn kill(&self, terminal_id: &str) {
-            self.killed.lock().push(terminal_id.to_string());
-        }
-        fn capture_buffer(&self, _terminal_id: &str) -> Option<std::path::PathBuf> {
-            None
-        }
-        fn supports_buffer_capture(&self) -> bool {
-            false
-        }
-        fn is_remote(&self) -> bool {
-            false
-        }
-        fn get_shell_pid(&self, _terminal_id: &str) -> Option<u32> {
-            None
-        }
-        fn get_service_pids(&self, _terminal_id: &str) -> Vec<u32> {
-            Vec::new()
-        }
     }
 
     impl TerminalBackend for KillBarrierBackend {
@@ -8789,7 +9786,7 @@ mod tests {
         killed: std::sync::atomic::AtomicBool,
         flush_started: std::sync::atomic::AtomicBool,
         release: Mutex<std::sync::mpsc::Receiver<()>>,
-        timeout_result: Option<bool>,
+        timeout_result: Option<Result<(), okena_terminal::backend::TeardownIncomplete>>,
     }
 
     struct RenameRecordingBackend {
@@ -8962,8 +9959,8 @@ mod tests {
             &self,
             _timeout: Duration,
             _terminal_ids: &[String],
-        ) -> bool {
-            if let Some(result) = self.timeout_result {
+        ) -> Result<(), okena_terminal::backend::TeardownIncomplete> {
+            if let Some(result) = self.timeout_result.clone() {
                 assert!(
                     self.killed.load(std::sync::atomic::Ordering::SeqCst),
                     "project PTYs must be killed before bounded teardown verification"
@@ -8973,7 +9970,7 @@ mod tests {
                 result
             } else {
                 self.flush_teardown();
-                true
+                Ok(())
             }
         }
 
@@ -9008,15 +10005,16 @@ mod tests {
             path: "/tmp".to_string(),
             layout: Some(LayoutNode::Terminal {
                 terminal_id: Some(terminal_id.to_string()),
+                start_page: None,
                 pending_agent_resume: None,
                 minimized: false,
                 detached: false,
                 shell_type: ShellType::Default,
                 zoom_level: 1.0,
                 agent: false,
-                show_name_when_inactive: false,
             }),
             terminal_names: Default::default(),
+            status: None,
             hidden_terminals: Default::default(),
             worktree_info: None,
             worktree_ids: Vec::new(),
@@ -9051,6 +10049,7 @@ mod tests {
         WorkspaceData {
             version: 1,
             agent_session_history: Default::default(),
+            dismissed_worktree_paths: Vec::new(),
             projects: vec![project],
             project_order: vec!["p1".to_string()],
             folders: Vec::new(),
@@ -9106,6 +10105,46 @@ mod tests {
             &vec!["t1".to_string()],
             "the deleted project's terminal PTY was killed, not leaked"
         );
+    }
+
+    #[tokio::test]
+    async fn delete_project_dismisses_the_checkout_and_kills_its_terminals() {
+        let killed = Arc::new(Mutex::new(Vec::new()));
+        let backend: Arc<dyn TerminalBackend> = Arc::new(RecordingBackend {
+            killed: killed.clone(),
+        });
+        let terminals: TerminalsRegistry = Arc::new(Mutex::new(Default::default()));
+        let mut data = workspace_with_initialized_terminal("t1");
+        data.projects[0].worktree_info = Some(okena_state::WorktreeMetadata {
+            parent_project_id: "parent".to_string(),
+            color_override: None,
+            custom_name: false,
+            main_repo_path: String::new(),
+            worktree_path: "/tmp/okena-checkout".to_string(),
+            branch_name: "topic".to_string(),
+        });
+        let workspace = Arc::new(Mutex::new(Workspace::new(data)));
+        let (workspace_tick, _wtrx) = watch::channel(0u64);
+
+        let result = delete_project_resolved_off_lock(
+            "p1".to_string(),
+            &workspace,
+            &mut FocusManager::new(),
+            &backend,
+            &terminals,
+            &default_settings(),
+            &workspace_tick,
+            &None,
+            &None,
+            &tokio::runtime::Handle::current(),
+        )
+        .await;
+
+        assert!(matches!(result, CommandResult::Ok(_)), "{result:?}");
+        let workspace = workspace.lock();
+        assert!(workspace.project("p1").is_none());
+        assert!(workspace.is_worktree_dismissed(std::path::Path::new("/tmp/okena-checkout")));
+        assert_eq!(&*killed.lock(), &vec!["t1".to_string()]);
     }
 
     #[test]
@@ -9271,15 +10310,16 @@ mod tests {
                 path: "/tmp".to_string(),
                 layout: Some(LayoutNode::Terminal {
                     terminal_id: None,
+                    start_page: None,
                     pending_agent_resume: None,
                     minimized: false,
                     detached: false,
                     shell_type: ShellType::Default,
                     zoom_level: 1.0,
                     agent: false,
-                    show_name_when_inactive: false,
                 }),
                 terminal_names: Default::default(),
+                status: None,
                 hidden_terminals: Default::default(),
                 worktree_info,
                 worktree_ids,
@@ -9318,6 +10358,7 @@ mod tests {
             Some(WorktreeMetadata {
                 parent_project_id: "p1".to_string(),
                 color_override: None,
+                custom_name: false,
                 main_repo_path: "/tmp".to_string(),
                 worktree_path: "/tmp/worktrees/wt1".to_string(),
                 branch_name: String::new(),
@@ -9327,6 +10368,7 @@ mod tests {
         WorkspaceData {
             version: 1,
             agent_session_history: Default::default(),
+            dismissed_worktree_paths: Vec::new(),
             projects: vec![parent, child],
             project_order: vec!["p1".to_string()],
             folders: Vec::new(),
@@ -9363,6 +10405,10 @@ mod tests {
         git(&repo, &["init", "-q", "-b", "main"]);
         git(&repo, &["config", "user.email", "test@okena.local"]);
         git(&repo, &["config", "user.name", "Okena Test"]);
+        // A global `commit.gpgsign = true` would sign the fixture commit, and
+        // parallel tests signing at once make gpg-agent fail ("Cannot allocate
+        // memory"). Repo-local, so it also covers the linked worktree.
+        git(&repo, &["config", "commit.gpgsign", "false"]);
         std::fs::write(repo.join("base.txt"), "base\n").expect("write base");
         git(&repo, &["add", "base.txt"]);
         git(&repo, &["commit", "-q", "-m", "base"]);
@@ -9387,23 +10433,23 @@ mod tests {
             children: vec![
                 LayoutNode::Terminal {
                     terminal_id: Some("active-in-checkout".to_string()),
+                    start_page: None,
                     pending_agent_resume: None,
                     minimized: false,
                     detached: false,
                     shell_type: ShellType::Default,
                     zoom_level: 1.0,
                     agent: false,
-                    show_name_when_inactive: false,
                 },
                 LayoutNode::Terminal {
                     terminal_id: Some("second-in-checkout".to_string()),
+                    start_page: None,
                     pending_agent_resume: None,
                     minimized: false,
                     detached: false,
                     shell_type: ShellType::Default,
                     zoom_level: 1.0,
                     agent: false,
-                    show_name_when_inactive: false,
                 },
             ],
         });
@@ -9684,6 +10730,7 @@ mod tests {
             assert_eq!(
                 manager.load_project_services_prepared_without_auto_start(
                     "wt1",
+                    "p1",
                     &worktree_path.to_string_lossy(),
                     PreparedProjectConfig::Loaded {
                         config: None,
@@ -9924,13 +10971,13 @@ mod tests {
         nested.terminal_names.clear();
         nested.layout = Some(LayoutNode::Terminal {
             terminal_id: Some("live-in-nested-directory".to_string()),
+            start_page: None,
             pending_agent_resume: None,
             minimized: false,
             detached: false,
             shell_type: ShellType::Default,
             zoom_level: 1.0,
             agent: false,
-            show_name_when_inactive: false,
         });
         let mut unaffected = data.projects[0].clone();
         unaffected.id = "unaffected".to_string();
@@ -9940,13 +10987,13 @@ mod tests {
         unaffected.terminal_names.clear();
         unaffected.layout = Some(LayoutNode::Terminal {
             terminal_id: Some("unaffected-live".to_string()),
+            start_page: None,
             pending_agent_resume: None,
             minimized: false,
             detached: false,
             shell_type: ShellType::Default,
             zoom_level: 1.0,
             agent: false,
-            show_name_when_inactive: false,
         });
         data.projects.push(nested);
         data.projects.push(unaffected);
@@ -10408,6 +11455,8 @@ mod tests {
         git(&repo, &["init", "-q", "-b", "main"]);
         git(&repo, &["config", "user.email", "test@okena.local"]);
         git(&repo, &["config", "user.name", "Okena Test"]);
+        // Never sign fixture commits: see `direct_removal_fixture`.
+        git(&repo, &["config", "commit.gpgsign", "false"]);
         std::fs::write(repo.join("base.txt"), "base\n").expect("write base");
         git(&repo, &["add", "base.txt"]);
         git(&repo, &["commit", "-q", "-m", "base"]);
@@ -10510,6 +11559,8 @@ mod tests {
         git(&repo, &["init", "-q", "-b", "main"]);
         git(&repo, &["config", "user.email", "test@okena.local"]);
         git(&repo, &["config", "user.name", "Okena Test"]);
+        // Never sign fixture commits: see `direct_removal_fixture`.
+        git(&repo, &["config", "commit.gpgsign", "false"]);
         std::fs::write(repo.join("base.txt"), "base\n").expect("write base");
         git(&repo, &["add", "base.txt"]);
         git(&repo, &["commit", "-q", "-m", "base"]);
@@ -10668,6 +11719,8 @@ mod tests {
         git(&repo, &["init", "-q", "-b", "main"]);
         git(&repo, &["config", "user.email", "test@okena.local"]);
         git(&repo, &["config", "user.name", "Okena Test"]);
+        // Never sign fixture commits: see `direct_removal_fixture`.
+        git(&repo, &["config", "commit.gpgsign", "false"]);
         std::fs::write(repo.join("file.txt"), "base\n").expect("write fixture");
         git(&repo, &["add", "file.txt"]);
         git(&repo, &["commit", "-q", "-m", "base"]);
@@ -10856,6 +11909,390 @@ mod tests {
         assert_eq!(*receiver.borrow(), 8);
     }
 
+    /// A temp git repo with one commit, removed (with its worktrees) on drop.
+    struct TempRepo(std::path::PathBuf);
+
+    impl TempRepo {
+        fn new() -> Self {
+            let repo = std::env::temp_dir().join(format!(
+                "okena-wt-wait-{}-{}",
+                std::process::id(),
+                uuid::Uuid::new_v4()
+            ));
+            std::fs::create_dir_all(&repo).expect("mk repo dir");
+            for args in [
+                &["init", "-q", "-b", "main"][..],
+                &["config", "user.email", "wait@okena.test"],
+                &["config", "user.name", "Wait"],
+                &["config", "commit.gpgsign", "false"],
+                &["commit", "-q", "--allow-empty", "-m", "seed"],
+            ] {
+                let out = std::process::Command::new("git")
+                    .args(args)
+                    .current_dir(&repo)
+                    .output()
+                    .expect("run git");
+                assert!(out.status.success(), "git {args:?} failed");
+            }
+            Self(repo)
+        }
+    }
+
+    impl Drop for TempRepo {
+        fn drop(&mut self) {
+            std::fs::remove_dir_all(&self.0).ok();
+            if let Some(parent) = self.0.parent() {
+                let name = self.0.file_name().unwrap_or_default().to_string_lossy();
+                std::fs::remove_dir_all(parent.join(format!("{name}-wt"))).ok();
+            }
+        }
+    }
+
+    /// Project `p1` at `repo` whose layout splits two terminals, optionally
+    /// with an `on_worktree_create` hook.
+    fn split_parent_workspace(repo: &TempRepo, on_create: Option<&str>) -> WorkspaceData {
+        use okena_state::LayoutNode;
+
+        let mut parent = plain_project("p1", repo.0.to_str().expect("utf-8 path"));
+        let terminal = || LayoutNode::Terminal {
+            agent: false,
+            terminal_id: None,
+            start_page: None,
+            pending_agent_resume: None,
+            minimized: false,
+            detached: false,
+            shell_type: ShellType::Default,
+            zoom_level: 1.0,
+        };
+        parent.layout = Some(LayoutNode::Split {
+            direction: okena_core::types::SplitDirection::Vertical,
+            sizes: vec![50.0, 50.0],
+            children: vec![terminal(), terminal()],
+        });
+        parent.hooks.worktree.on_create = on_create.map(str::to_string);
+        let mut data = empty_workspace_data();
+        data.projects.push(parent);
+        data.project_order.push("p1".to_string());
+        data
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn waited_create_worktree_lists_the_cloned_layout_without_hook_terminals() {
+        use okena_hooks::{HookMonitor, HookRunner};
+        use okena_terminal::backend::LocalBackend;
+        use okena_terminal::pty_manager::PtyManager;
+        use okena_terminal::session_backend::SessionBackend;
+
+        let repo = TempRepo::new();
+        let mut h = harness();
+        let (pty_manager, _pty_events) = PtyManager::new(SessionBackend::None);
+        h.backend = Arc::new(LocalBackend::new(Arc::new(pty_manager)));
+        h.hook_runner = Some(HookRunner::new(h.backend.clone(), h.terminals.clone()));
+        h.hook_monitor = Some(HookMonitor::new());
+        *h.workspace.lock() = Workspace::new(split_parent_workspace(&repo, Some("true")));
+        let workspace = h.workspace.clone();
+        let (bridge_tx, bridge_rx) = bridge_channel();
+
+        let local = tokio::task::LocalSet::new();
+        local
+            .run_until(async move {
+                let handle = h.spawn_loop(bridge_rx);
+                let create = RemoteCommand::Action(ActionRequest::CreateWorktree {
+                    project_id: "p1".to_string(),
+                    branch: "feature".to_string(),
+                    create_branch: true,
+                    window: None,
+                    layout: None,
+                    terminal_name: None,
+                    wait: true,
+                    start_page: false,
+                });
+
+                let created = request(&bridge_tx, create, "create").await;
+                let CommandResult::Ok(Some(reply)) = created else {
+                    panic!("expected a ready worktree, got {created:?}");
+                };
+                {
+                    let ws = workspace.lock();
+                    let project_id = reply["project_id"].as_str().expect("project id");
+                    let project = ws.project(project_id).expect("worktree project");
+                    assert_eq!(
+                        project.hook_terminals.len(),
+                        1,
+                        "the hook got its own terminal"
+                    );
+                    let layout_ids = project
+                        .layout
+                        .as_ref()
+                        .expect("cloned layout")
+                        .collect_terminal_ids();
+                    assert_eq!(layout_ids.len(), 2);
+                    assert_eq!(reply["terminal_ids"], serde_json::json!(layout_ids));
+                    assert_eq!(reply["terminal_id"], serde_json::json!(layout_ids[0]));
+                }
+
+                drop(bridge_tx);
+                handle.await.expect("loop task joins");
+            })
+            .await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn waited_create_worktree_replies_with_its_single_named_terminal() {
+        use okena_state::LayoutNode;
+        use okena_terminal::backend::LocalBackend;
+        use okena_terminal::pty_manager::PtyManager;
+        use okena_terminal::session_backend::SessionBackend;
+
+        let repo = TempRepo::new();
+        let mut h = harness();
+        let (pty_manager, _pty_events) = PtyManager::new(SessionBackend::None);
+        h.backend = Arc::new(LocalBackend::new(Arc::new(pty_manager)));
+        *h.workspace.lock() = Workspace::new(split_parent_workspace(&repo, None));
+        let workspace = h.workspace.clone();
+        let (bridge_tx, bridge_rx) = bridge_channel();
+
+        let local = tokio::task::LocalSet::new();
+        local
+            .run_until(async move {
+                let handle = h.spawn_loop(bridge_rx);
+                let create = |branch: &str, create_branch: bool| {
+                    RemoteCommand::Action(ActionRequest::CreateWorktree {
+                        project_id: "p1".to_string(),
+                        branch: branch.to_string(),
+                        create_branch,
+                        window: None,
+                        layout: Some(WorktreeLayout::Single),
+                        terminal_name: Some("agent".to_string()),
+                        wait: true,
+                        start_page: true,
+                    })
+                };
+
+                let created = request(&bridge_tx, create("feature", true), "create").await;
+                let CommandResult::Ok(Some(reply)) = created else {
+                    panic!("expected a ready worktree, got {created:?}");
+                };
+                assert_eq!(reply["pending"], false);
+                let terminal_id = reply["terminal_id"].as_str().expect("terminal id");
+                assert_eq!(reply["terminal_ids"], serde_json::json!([terminal_id]));
+                {
+                    let ws = workspace.lock();
+                    let project_id = reply["project_id"].as_str().expect("project id");
+                    let project = ws.project(project_id).expect("worktree project");
+                    assert!(matches!(project.layout, Some(LayoutNode::Terminal { .. })));
+                    assert_eq!(
+                        project.terminal_names.get(terminal_id).map(String::as_str),
+                        Some("agent")
+                    );
+                    assert!(!project.is_creating);
+                }
+
+                // An unknown branch without --new-branch fails the checkout: the
+                // waiting caller gets git's reason and the row is rolled back.
+                let failed = request(&bridge_tx, create("missing", false), "fail").await;
+                assert!(
+                    matches!(&failed, CommandResult::Err(message) if !message.is_empty()),
+                    "expected the checkout error, got {failed:?}"
+                );
+                assert_eq!(workspace.lock().data().projects.len(), 2);
+
+                drop(bridge_tx);
+                handle.await.expect("loop task joins");
+            })
+            .await;
+    }
+
+    /// A branch checked out in another worktree is refused before the
+    /// optimistic row exists, so a caller without `wait` gets the reason too.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn create_worktree_refuses_a_checked_out_branch_up_front() {
+        let repo = TempRepo::new();
+        let checkout = repo.0.with_extension("feat");
+        let out = std::process::Command::new("git")
+            .args(["worktree", "add", "-q", "-b", "feat"])
+            .arg(&checkout)
+            .current_dir(&repo.0)
+            .output()
+            .expect("run git");
+        assert!(out.status.success(), "git worktree add failed");
+
+        let h = harness();
+        *h.workspace.lock() = Workspace::new(split_parent_workspace(&repo, None));
+        let projects_before = h.workspace.lock().data().projects.len();
+        let workspace = h.workspace.clone();
+        let (bridge_tx, bridge_rx) = bridge_channel();
+
+        let local = tokio::task::LocalSet::new();
+        local
+            .run_until(async move {
+                let handle = h.spawn_loop(bridge_rx);
+                let create = |branch: &str| {
+                    RemoteCommand::Action(ActionRequest::CreateWorktree {
+                        project_id: "p1".to_string(),
+                        branch: branch.to_string(),
+                        create_branch: false,
+                        window: None,
+                        layout: None,
+                        terminal_name: None,
+                        wait: false,
+                        start_page: false,
+                    })
+                };
+                let refused = request(&bridge_tx, create("feat"), "feat").await;
+                let CommandResult::Err(message) = &refused else {
+                    panic!("expected a refusal, got {refused:?}");
+                };
+                assert!(
+                    message.contains("'feat' is already checked out"),
+                    "{message}"
+                );
+                assert!(message.contains("okena project add"), "{message}");
+                let refused = request(&bridge_tx, create("main"), "main").await;
+                assert!(
+                    matches!(&refused, CommandResult::Err(m) if m.contains("main checkout")),
+                    "{refused:?}"
+                );
+                drop(bridge_tx);
+                handle.await.expect("loop task joins");
+            })
+            .await;
+
+        assert_eq!(workspace.lock().data().projects.len(), projects_before);
+        std::fs::remove_dir_all(&checkout).ok();
+    }
+
+    /// `--new-branch` on a branch that already exists checks it out where it
+    /// is: the freshen that follows a create must not fast-forward it to
+    /// `origin/main`, even when it is a strict ancestor of it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn create_worktree_with_new_branch_leaves_an_existing_branch_where_it_is() {
+        use okena_terminal::backend::LocalBackend;
+        use okena_terminal::pty_manager::PtyManager;
+        use okena_terminal::session_backend::SessionBackend;
+
+        let repo = TempRepo::new();
+        let remote = tempfile::tempdir().expect("create remote dir");
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .args(args)
+                .current_dir(&repo.0)
+                .output()
+                .expect("run git");
+            assert!(out.status.success(), "git {args:?} failed");
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        let remote_path = remote.path().to_str().expect("utf-8 path");
+        git(&["init", "-q", "--bare", remote_path]);
+        git(&["remote", "add", "origin", remote_path]);
+        git(&["branch", "existing"]);
+        git(&["commit", "-q", "--allow-empty", "-m", "ahead"]);
+        git(&["push", "-q", "origin", "main"]);
+        let existing_tip = git(&["rev-parse", "existing"]);
+        assert_ne!(existing_tip, git(&["rev-parse", "origin/main"]));
+
+        let mut h = harness();
+        let (pty_manager, _pty_events) = PtyManager::new(SessionBackend::None);
+        h.backend = Arc::new(LocalBackend::new(Arc::new(pty_manager)));
+        *h.workspace.lock() = Workspace::new(split_parent_workspace(&repo, None));
+        let (bridge_tx, bridge_rx) = bridge_channel();
+
+        let local = tokio::task::LocalSet::new();
+        local
+            .run_until(async move {
+                let handle = h.spawn_loop(bridge_rx);
+                let create = RemoteCommand::Action(ActionRequest::CreateWorktree {
+                    project_id: "p1".to_string(),
+                    branch: "existing".to_string(),
+                    create_branch: true,
+                    window: None,
+                    layout: Some(WorktreeLayout::Single),
+                    terminal_name: None,
+                    wait: true,
+                    start_page: false,
+                });
+                let created = request(&bridge_tx, create, "create").await;
+                assert!(
+                    matches!(created, CommandResult::Ok(Some(_))),
+                    "expected the existing branch checked out, got {created:?}"
+                );
+                drop(bridge_tx);
+                handle.await.expect("loop task joins");
+            })
+            .await;
+
+        assert_eq!(git(&["rev-parse", "existing"]), existing_tip);
+    }
+
+    /// `--new-branch` on a branch that exists only as `origin/<name>` makes a
+    /// local branch tracking it, at the remote tip: the freshen must not
+    /// fast-forward it to `origin/main`, even when it is a strict ancestor.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn create_worktree_with_new_branch_tracks_a_remote_only_branch() {
+        use okena_terminal::backend::LocalBackend;
+        use okena_terminal::pty_manager::PtyManager;
+        use okena_terminal::session_backend::SessionBackend;
+
+        let repo = TempRepo::new();
+        let remote = tempfile::tempdir().expect("create remote dir");
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .args(args)
+                .current_dir(&repo.0)
+                .output()
+                .expect("run git");
+            assert!(out.status.success(), "git {args:?} failed");
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        let remote_path = remote.path().to_str().expect("utf-8 path");
+        git(&["init", "-q", "--bare", remote_path]);
+        git(&["remote", "add", "origin", remote_path]);
+        git(&["branch", "remote-only"]);
+        git(&["push", "-q", "origin", "remote-only"]);
+        git(&["branch", "-D", "remote-only"]);
+        git(&["commit", "-q", "--allow-empty", "-m", "ahead"]);
+        git(&["push", "-q", "origin", "main"]);
+        git(&["fetch", "-q", "origin"]);
+        let remote_tip = git(&["rev-parse", "origin/remote-only"]);
+        assert_ne!(remote_tip, git(&["rev-parse", "origin/main"]));
+
+        let mut h = harness();
+        let (pty_manager, _pty_events) = PtyManager::new(SessionBackend::None);
+        h.backend = Arc::new(LocalBackend::new(Arc::new(pty_manager)));
+        *h.workspace.lock() = Workspace::new(split_parent_workspace(&repo, None));
+        let (bridge_tx, bridge_rx) = bridge_channel();
+
+        let local = tokio::task::LocalSet::new();
+        local
+            .run_until(async move {
+                let handle = h.spawn_loop(bridge_rx);
+                let create = RemoteCommand::Action(ActionRequest::CreateWorktree {
+                    project_id: "p1".to_string(),
+                    branch: "remote-only".to_string(),
+                    create_branch: true,
+                    window: None,
+                    layout: Some(WorktreeLayout::Single),
+                    terminal_name: None,
+                    wait: true,
+                    start_page: false,
+                });
+                let created = request(&bridge_tx, create, "create").await;
+                assert!(
+                    matches!(created, CommandResult::Ok(Some(_))),
+                    "expected a local branch tracking origin/remote-only, got {created:?}"
+                );
+                drop(bridge_tx);
+                handle.await.expect("loop task joins");
+            })
+            .await;
+
+        assert_eq!(git(&["rev-parse", "remote-only"]), remote_tip);
+        assert_eq!(
+            git(&["rev-parse", "--abbrev-ref", "remote-only@{upstream}"]),
+            "origin/remote-only"
+        );
+    }
+
     // ── PROOF: does the DAEMON side of quick-create-worktree work? ────────────
     //
     // Drives the REAL CreateWorktree action end-to-end through `execute_action`
@@ -10903,6 +12340,8 @@ mod tests {
         git(&["init", "-q", "-b", "main"]);
         git(&["config", "user.email", "proof@okena.test"]);
         git(&["config", "user.name", "Proof"]);
+        // Never sign fixture commits: see `direct_removal_fixture`.
+        git(&["config", "commit.gpgsign", "false"]);
         std::fs::write(repo.join("README.md"), "seed\n").expect("seed file");
         git(&["add", "."]);
         git(&["commit", "-qm", "seed"]);
@@ -10933,15 +12372,16 @@ mod tests {
             path: repo_path.clone(),
             layout: Some(LayoutNode::Terminal {
                 terminal_id: Some("parent-term".to_string()),
+                start_page: None,
                 pending_agent_resume: None,
                 minimized: false,
                 detached: false,
                 shell_type: ShellType::Default,
                 zoom_level: 1.0,
                 agent: false,
-                show_name_when_inactive: false,
             }),
             terminal_names: Default::default(),
+            status: None,
             hidden_terminals: Default::default(),
             worktree_info: None,
             worktree_ids: Vec::new(),
@@ -10982,6 +12422,7 @@ mod tests {
         let data = WorkspaceData {
             version: 1,
             agent_session_history: Default::default(),
+            dismissed_worktree_paths: Vec::new(),
             projects: vec![parent],
             project_order: vec!["p1".to_string()],
             folders: Vec::new(),
@@ -11011,6 +12452,11 @@ mod tests {
                 project_id: "p1".to_string(),
                 branch: "neumie/tezky-medovnik".to_string(),
                 create_branch: true,
+                window: None,
+                layout: None,
+                terminal_name: None,
+                wait: false,
+                start_page: false,
             },
             &mut workspace,
             WindowId::Main,

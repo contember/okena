@@ -11,7 +11,7 @@ use crate::syntax::HighlightedSpan;
 use crate::theme::theme;
 use gpui::prelude::*;
 use gpui::*;
-use gpui_component::scroll::{ScrollableElement, Scrollbar, ScrollbarShow};
+use gpui_component::scroll::{ScrollableElement, Scrollbar, ScrollbarMode};
 use gpui_component::{h_flex, v_flex};
 use okena_core::theme::ThemeColors;
 use okena_markdown::{MarkdownTextRun, RenderedNode, RenderedTextUnit};
@@ -46,7 +46,7 @@ fn markdown_table_scrollbar(id: impl Into<ElementId>, scroll_handle: &ScrollHand
     div().absolute().inset_0().child(
         Scrollbar::horizontal(scroll_handle)
             .id(id)
-            .scrollbar_show(ScrollbarShow::Always),
+            .mode(ScrollbarMode::Always),
     )
 }
 
@@ -57,7 +57,7 @@ fn source_horizontal_scrollbar(
     div().absolute().inset_0().child(
         Scrollbar::horizontal(scroll_handle)
             .id(id)
-            .scrollbar_show(ScrollbarShow::Always),
+            .mode(ScrollbarMode::Always),
     )
 }
 
@@ -216,7 +216,92 @@ fn loading_row(depth: usize, t: &ThemeColors, cx: &App) -> Div {
         .child("Loading…")
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CancelTarget {
+    SelectionMenu,
+    TabMenu,
+    ContextMenu,
+    Rename,
+    Delete,
+    Search,
+    MarkdownSelection,
+    SourceSelection,
+    Navigation,
+}
+
 impl FileViewer {
+    /// The single priority order used by Cancel and its navigation tooltips.
+    fn cancel_target(&self) -> CancelTarget {
+        let tab = self.active_tab();
+        if self.selection_context_menu.is_some() {
+            CancelTarget::SelectionMenu
+        } else if self.tab_context_menu.is_some() {
+            CancelTarget::TabMenu
+        } else if self.context_menu.is_some() {
+            CancelTarget::ContextMenu
+        } else if self.rename_state.is_some() {
+            CancelTarget::Rename
+        } else if self.delete_confirm.is_some() {
+            CancelTarget::Delete
+        } else if self.search_state.is_some() {
+            CancelTarget::Search
+        } else if tab.display_mode == DisplayMode::Preview
+            && tab.markdown_selection.normalized_non_empty().is_some()
+        {
+            CancelTarget::MarkdownSelection
+        } else if tab.selection.normalized_non_empty().is_some() {
+            CancelTarget::SourceSelection
+        } else {
+            CancelTarget::Navigation
+        }
+    }
+
+    fn handle_cancel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        match self.cancel_target() {
+            CancelTarget::SelectionMenu => {
+                self.selection_context_menu = None;
+                cx.notify();
+            }
+            CancelTarget::TabMenu => {
+                self.tab_context_menu = None;
+                cx.notify();
+            }
+            CancelTarget::ContextMenu => self.close_context_menu(cx),
+            CancelTarget::Rename => self.cancel_rename(cx),
+            CancelTarget::Delete => self.cancel_delete(cx),
+            CancelTarget::Search => self.close_search(window, cx),
+            CancelTarget::MarkdownSelection => {
+                self.active_tab_mut().markdown_selection.clear();
+                cx.notify();
+            }
+            CancelTarget::SourceSelection => self.clear_source_selection(cx),
+            CancelTarget::Navigation => self.back_or_close(cx),
+        }
+    }
+
+    fn navigation_tooltip(
+        &self,
+        label: &'static str,
+        back: bool,
+        cx: &Context<Self>,
+    ) -> impl Fn(&mut Window, &mut App) -> AnyView + use<> {
+        let viewer = cx.entity().downgrade();
+        move |window, cx| {
+            let matches = viewer.upgrade().is_some_and(|viewer| {
+                let viewer = viewer.read(cx);
+                viewer.can_go_back == back
+                    && viewer.focus_handle.is_focused(window)
+                    && viewer.cancel_target() == CancelTarget::Navigation
+            });
+            okena_ui::shortcuts::action_tooltip(
+                label,
+                matches.then_some(&Cancel as &dyn Action),
+                window,
+                cx,
+            )
+        }
+    }
+
     fn render_selectable_markdown_unit(
         &self,
         id: ElementId,
@@ -1328,11 +1413,6 @@ impl FileViewer {
 
 impl Render for FileViewer {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        // Schedule a background freshness check for externally modified files
-        // (throttled to 1/sec). Cheap on the render thread — the stat and any
-        // reload/re-highlight run on the background executor.
-        self.check_active_tab_freshness(cx);
-
         let t = theme(cx);
         let focus_handle = self.focus_handle.clone();
         let tab = self.active_tab();
@@ -1373,6 +1453,20 @@ impl Render for FileViewer {
             self.project_fs.project_name()
         };
         let source_action = self.project_fs.source_action();
+        let directory_path = if has_file
+            && !has_revision
+            && source_action == crate::project_fs::FileSourceAction::OpenExternally
+        {
+            self.project_fs
+                .absolute_path(&tab.relative_path)
+                .and_then(|path| {
+                    std::path::Path::new(&path)
+                        .parent()
+                        .map(std::path::Path::to_path_buf)
+                })
+        } else {
+            None
+        };
         let source_action_label = match source_action {
             crate::project_fs::FileSourceAction::OpenExternally => "Open externally",
             crate::project_fs::FileSourceAction::Download => {
@@ -1455,44 +1549,7 @@ impl Render for FileViewer {
             .key_context("FileViewer")
             .when(show_source, |d| d.cursor(CursorStyle::IBeam))
             .on_action(cx.listener(|this, _: &Cancel, window, cx| {
-                // Dismiss overlays in priority order before default close behavior
-                if this.selection_context_menu.is_some() {
-                    this.selection_context_menu = None;
-                    cx.notify();
-                    return;
-                }
-                if this.tab_context_menu.is_some() {
-                    this.tab_context_menu = None;
-                    cx.notify();
-                    return;
-                }
-                if this.context_menu.is_some() {
-                    this.close_context_menu(cx);
-                    return;
-                }
-                if this.rename_state.is_some() {
-                    this.cancel_rename(cx);
-                    return;
-                }
-                if this.delete_confirm.is_some() {
-                    this.cancel_delete(cx);
-                    return;
-                }
-                if this.search_state.is_some() {
-                    this.close_search(window, cx);
-                    return;
-                }
-
-                let tab = this.active_tab();
-                let is_preview = tab.display_mode == DisplayMode::Preview;
-                if is_preview && tab.markdown_selection.normalized_non_empty().is_some() {
-                    this.active_tab_mut().markdown_selection.clear();
-                    cx.notify();
-                } else if this.active_tab().selection.normalized_non_empty().is_some() {
-                    this.clear_source_selection(cx);
-                } else {
-                    this.back_or_close(cx);
-                }
+                this.handle_cancel(window, cx);
             }))
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                 // Don't intercept keys when search input is focused
@@ -1660,10 +1717,7 @@ impl Render for FileViewer {
                                                 .bg(rgb(t.bg_hover))
                                                 .text_color(rgb(t.text_primary))
                                         })
-                                        .tooltip(|window, cx| {
-                                            gpui_component::tooltip::Tooltip::new("Back")
-                                                .build(window, cx)
-                                        })
+                                        .tooltip(self.navigation_tooltip("Back", true, cx))
                                         .on_click(cx.listener(|_this, _, _window, cx| {
                                             cx.emit(super::FileViewerEvent::Back);
                                         }))
@@ -1796,6 +1850,32 @@ impl Render for FileViewer {
                                             .child(source_action_label),
                                     ),
                             ))
+                            .when_some(directory_path, |d, path| {
+                                d.child(
+                                    div()
+                                        .id("file-open-directory")
+                                        .cursor_pointer()
+                                        .size(px(28.0))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .rounded(px(4.0))
+                                        .bg(rgb(t.bg_secondary))
+                                        .hover(|s| s.bg(rgb(t.bg_hover)))
+                                        .tooltip(|window, cx| {
+                                            gpui_component::tooltip::Tooltip::new("Open in file manager").build(window, cx)
+                                        })
+                                        .on_click(cx.listener(move |_this, _, _window, cx| {
+                                            cx.open_with_system(&path);
+                                        }))
+                                        .child(
+                                            svg()
+                                                .path("icons/folder.svg")
+                                                .size(px(14.0))
+                                                .text_color(rgb(t.text_secondary)),
+                                        ),
+                                )
+                            })
                             .when(self.blame_provider.is_some() && !is_image && !is_font && !is_pdf && !has_revision, |d| {
                                 let on = self.blame_visible;
                                 d.child(
@@ -2028,10 +2108,7 @@ impl Render for FileViewer {
                                     .justify_center()
                                     .rounded(px(6.0))
                                     .hover(|s| s.bg(rgb(t.bg_hover)))
-                                    .tooltip(|window, cx| {
-                                        gpui_component::tooltip::Tooltip::new("Close")
-                                            .build(window, cx)
-                                    })
+                                    .tooltip(self.navigation_tooltip("Close", false, cx))
                                     .on_click(cx.listener(|this, _, _window, cx| this.close(cx)))
                                     .child(
                                         svg()
@@ -2755,7 +2832,7 @@ mod markdown_selection_tests {
         let scroll_area_bounds = vcx
             .debug_bounds("test-markdown-table-container")
             .expect("table scroll area should be rendered");
-        vcx.simulate_event(gpui::ScrollWheelEvent {
+        vcx.simulate_event(gpui::ScrollEvent {
             position: scroll_area_bounds.center(),
             delta: gpui::ScrollDelta::Pixels(gpui::point(px(0.0), px(-20.0))),
             ..Default::default()
@@ -2766,7 +2843,7 @@ mod markdown_selection_tests {
             "vertical wheel input must not move the horizontal scrollbar"
         );
 
-        vcx.simulate_event(gpui::ScrollWheelEvent {
+        vcx.simulate_event(gpui::ScrollEvent {
             position: scroll_area_bounds.center(),
             delta: gpui::ScrollDelta::Pixels(gpui::point(px(-20.0), px(0.0))),
             modifiers: gpui::Modifiers {

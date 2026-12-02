@@ -1,4 +1,8 @@
-use crate::backend::{TerminalLaunchPlan, TerminalSessionTeardown, TerminalTeardownRoute};
+use crate::backend::{
+    LaunchEnvironment, TeardownIncomplete, TerminalLaunchPlan, TerminalSessionTeardown,
+    TerminalTeardownRoute,
+};
+use crate::pane_scope::PaneMemoryLimits;
 use crate::pty_write_queue::{PtyWriteQueue, Queued};
 use crate::session_backend::SessionCommand;
 #[cfg(not(windows))]
@@ -13,12 +17,29 @@ use std::collections::{HashMap, HashSet};
 use std::io::{Read, Write};
 use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
-#[cfg(test)]
+#[cfg(all(test, unix))]
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::thread::JoinHandle;
 use std::time::Duration;
+
+#[cfg(unix)]
+mod cancellable_io;
+
+/// Prefix `cmd`'s argv with the scope launcher. portable-pty's default program
+/// is the user's login shell, started with an empty argv; spell it out.
+#[cfg(unix)]
+fn launch_in_scope(cmd: &mut CommandBuilder, launcher: Vec<String>) {
+    let program: Vec<std::ffi::OsString> = if cmd.is_default_prog() {
+        vec![cmd.get_shell().into(), "-l".into()]
+    } else {
+        cmd.get_argv().clone()
+    };
+    let argv = cmd.get_argv_mut();
+    *argv = launcher.into_iter().map(Into::into).collect();
+    argv.extend(program);
+}
 
 #[cfg(windows)]
 fn append_wsl_environment(cmd: &mut CommandBuilder, environment: &[(String, Option<String>)]) {
@@ -220,6 +241,12 @@ impl PtyInstances {
 /// Shared shutdown coordination between reader/writer threads
 struct PtyShutdownState {
     broken: AtomicBool,
+    #[cfg(windows)]
+    exit_cancel: std::sync::OnceLock<Arc<std::os::windows::io::OwnedHandle>>,
+    #[cfg(windows)]
+    child_exited: AtomicBool,
+    #[cfg(unix)]
+    io_waker: Mutex<Option<std::os::unix::net::UnixStream>>,
     terminal_id: String,
     generation: PtyGeneration,
 }
@@ -228,6 +255,12 @@ impl PtyShutdownState {
     fn new(terminal_id: String, generation: PtyGeneration) -> Self {
         Self {
             broken: AtomicBool::new(false),
+            #[cfg(windows)]
+            exit_cancel: Default::default(),
+            #[cfg(windows)]
+            child_exited: AtomicBool::new(false),
+            #[cfg(unix)]
+            io_waker: Mutex::new(None),
             terminal_id,
             generation,
         }
@@ -238,7 +271,31 @@ impl PtyShutdownState {
     }
 
     fn mark_broken(&self) {
+        #[cfg(not(unix))]
         self.broken.store(true, Ordering::Relaxed);
+        #[cfg(windows)]
+        if let Some(cancel) = self.exit_cancel.get() {
+            use std::os::windows::io::AsRawHandle;
+            // SAFETY: shutdown state owns the cancellation event for this PTY.
+            unsafe { windows_sys::Win32::System::Threading::SetEvent(cancel.as_raw_handle()) };
+        }
+        #[cfg(unix)]
+        if !self.broken.swap(true, Ordering::Relaxed)
+            && let Some(waker) = self.io_waker.lock().as_mut()
+        {
+            // Nonblocking, one byte only. Leaving it unread wakes both the
+            // reader and writer without periodic polling or cross-thread close.
+            let _ = waker.write_all(&[1]);
+        }
+    }
+
+    #[cfg(unix)]
+    fn install_io_waker(&self, mut waker: std::os::unix::net::UnixStream) {
+        let mut slot = self.io_waker.lock();
+        if self.is_broken() {
+            let _ = waker.write_all(&[1]);
+        }
+        *slot = Some(waker);
     }
 }
 
@@ -342,7 +399,7 @@ enum TeardownKind {
         session_backend: ResolvedBackend,
         session_name: String,
         #[cfg(unix)]
-        process_session: Option<crate::session_backend::OwnedPtyProcessSession>,
+        direct_processes: DirectPtyProcesses,
         /// WSL distro for the session (Windows only).
         #[cfg(windows)]
         wsl_distro: Option<String>,
@@ -350,6 +407,18 @@ enum TeardownKind {
         #[cfg(windows)]
         wsl_backend: Option<ResolvedBackend>,
     },
+}
+
+/// What a direct PTY (no session backend) leaves for its teardown to stop.
+#[cfg(unix)]
+enum DirectPtyProcesses {
+    /// This manager owns no PTY for the terminal: it was torn down already, or
+    /// this daemon never spawned it. There is nothing left to stop or verify.
+    NotOwned,
+    /// The PTY exists, but its private process session was not recorded at
+    /// spawn, so surviving descendants cannot be ruled out.
+    Untracked,
+    Session(crate::session_backend::OwnedPtyProcessSession),
 }
 
 /// A unit of teardown work handed to the shared worker pool. Everything is owned so
@@ -428,30 +497,43 @@ impl TeardownTracker {
         self.unverified.lock().remove(terminal_id);
     }
 
-    /// Wait for queued teardown to drain, then report whether every terminal in
-    /// `terminal_ids` released its session. An empty slice asks only about the
-    /// drain. Reading is non-destructive, so concurrent waiters agree.
-    fn flush_timeout(&self, timeout: Duration, terminal_ids: &[String]) -> bool {
+    /// Wait for queued teardown to drain, then report which terminals in
+    /// `terminal_ids` did not release their session. An empty slice asks only
+    /// about the drain. Reading is non-destructive, so concurrent waiters agree.
+    fn flush_timeout(
+        &self,
+        timeout: Duration,
+        terminal_ids: &[String],
+    ) -> Result<(), TeardownIncomplete> {
         let deadline = std::time::Instant::now() + timeout;
         let mut pending = self.pending.lock();
         while *pending != 0 {
             let now = std::time::Instant::now();
             if now >= deadline {
-                return false;
+                return Err(TeardownIncomplete::TimedOut);
             }
             self.drained.wait_for(&mut pending, deadline - now);
         }
         drop(pending);
         let unverified = self.unverified.lock();
-        terminal_ids.iter().all(|id| !unverified.contains(id))
+        let unreleased: Vec<String> = terminal_ids
+            .iter()
+            .filter(|id| unverified.contains(*id))
+            .cloned()
+            .collect();
+        if unreleased.is_empty() {
+            Ok(())
+        } else {
+            Err(TeardownIncomplete::Unreleased(unreleased))
+        }
     }
 }
 
 /// Handle to a single PTY process
 struct PtyHandle {
     generation: PtyGeneration,
-    /// `Option` so teardown (`shutdown_handle`) and the `Drop` backstop can both
-    /// `take()` it idempotently to close the PTY and unblock the reader thread.
+    /// Taken once to close the PTY and unblock the reader, either on teardown
+    /// or when the Windows child has exited.
     master: Option<Box<dyn MasterPty + Send>>,
     child: Box<dyn Child + Send + Sync>,
     /// Private `forkpty` session used to find descendants after the shell exits.
@@ -514,11 +596,15 @@ pub struct PtyManager {
     /// Optional sink for streaming PTY output to external consumers (e.g. remote clients).
     /// Publishing happens directly from reader threads to avoid UI event loop latency.
     output_sink: Arc<Mutex<Option<Arc<dyn PtyOutputSink>>>>,
-    /// Extra environment overrides applied to every spawned PTY. `Some(val)` sets
-    /// the variable; `None` removes it from the inherited environment so a stale
-    /// value (e.g. a `CLAUDE_CONFIG_DIR` exported in the user's shell that launched
-    /// Okena) cannot leak into the terminal.
-    extra_env: Mutex<Vec<(String, Option<String>)>>,
+    /// Environment overrides applied to every spawned PTY. A `None` value removes
+    /// the variable from the inherited environment so a stale value (e.g. a
+    /// `CLAUDE_CONFIG_DIR` exported in the user's shell that launched Okena)
+    /// cannot leak into the terminal.
+    launch_env: Mutex<LaunchEnvironment>,
+    /// Limits of the systemd scope each new pane runs in. Off until the owner
+    /// applies its settings, so a bare manager (tests, tools) spawns unconfined.
+    #[cfg(unix)]
+    pane_memory: Mutex<PaneMemoryLimits>,
     /// Sender for the shared teardown worker pool. `kill`/`cleanup_exited` enqueue
     /// jobs here instead of spawning a detached thread per call. Wrapped in `Option`
     /// only so `Drop` can `take()` it and close the channel, signaling workers to
@@ -530,7 +616,7 @@ pub struct PtyManager {
     /// destructive flush can observe every live CWD-owning child through the tracker.
     reaper_tx: Option<Sender<ReaperJob>>,
     teardown_tracker: Arc<TeardownTracker>,
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     reaper_worker_count: Arc<AtomicUsize>,
 }
 
@@ -572,17 +658,17 @@ impl PtyManager {
         // teardown workers, these may wait forever, so no job is allowed to make
         // a new thread here. The tracker remains pending until each handle exits.
         let (reaper_tx, reaper_rx) = async_channel::unbounded::<ReaperJob>();
-        #[cfg(test)]
+        #[cfg(all(test, unix))]
         let reaper_worker_count = Arc::new(AtomicUsize::new(0));
         for i in 0..REAPER_WORKERS {
             let rx = reaper_rx.clone();
             let tracker = Arc::clone(&teardown_tracker);
-            #[cfg(test)]
+            #[cfg(all(test, unix))]
             let worker_count = Arc::clone(&reaper_worker_count);
             if let Err(e) = std::thread::Builder::new()
                 .name(format!("pty-reaper-{i}"))
                 .spawn(move || {
-                    #[cfg(test)]
+                    #[cfg(all(test, unix))]
                     worker_count.fetch_add(1, Ordering::Release);
                     while let Ok(mut job) = rx.recv_blocking() {
                         let id = job.handle.shutdown.terminal_id.clone();
@@ -640,11 +726,16 @@ impl PtyManager {
                     resolved: session_backend,
                 }),
                 output_sink: Arc::new(Mutex::new(None)),
-                extra_env: Mutex::new(Vec::new()),
+                launch_env: Mutex::new(Arc::new(|_| Vec::new())),
+                #[cfg(unix)]
+                pane_memory: Mutex::new(PaneMemoryLimits {
+                    enabled: false,
+                    ..PaneMemoryLimits::default()
+                }),
                 teardown_tx: Some(teardown_tx),
                 reaper_tx: Some(reaper_tx),
                 teardown_tracker,
-                #[cfg(test)]
+                #[cfg(all(test, unix))]
                 reaper_worker_count,
             },
             rx,
@@ -670,7 +761,7 @@ impl PtyManager {
                 session_backend,
                 session_name,
                 #[cfg(unix)]
-                process_session,
+                direct_processes,
                 #[cfg(windows)]
                 wsl_distro,
                 #[cfg(windows)]
@@ -694,21 +785,26 @@ impl PtyManager {
                 }
                 #[cfg(unix)]
                 {
-                    let session_stopped = session_backend.kill_session(&session_name);
-                    let descendants_stopped = if session_backend == ResolvedBackend::None {
-                        process_session.is_some_and(|session| {
-                            crate::session_backend::terminate_pty_process_session(
-                                session,
-                                &terminal_id,
-                            )
-                        })
+                    let released = if session_backend == ResolvedBackend::None {
+                        match direct_processes {
+                            // Recording nothing keeps an earlier failed teardown
+                            // of this terminal blocking destructive flushes.
+                            DirectPtyProcesses::NotOwned => None,
+                            DirectPtyProcesses::Untracked => Some(false),
+                            DirectPtyProcesses::Session(session) => {
+                                Some(crate::session_backend::terminate_pty_process_session(
+                                    session,
+                                    &terminal_id,
+                                ))
+                            }
+                        }
                     } else {
-                        true
+                        Some(session_backend.kill_session(&session_name))
                     };
-                    if session_stopped && descendants_stopped {
-                        tracker.mark_verified(&terminal_id);
-                    } else {
-                        tracker.mark_unverified(&terminal_id);
+                    match released {
+                        Some(true) => tracker.mark_verified(&terminal_id),
+                        Some(false) => tracker.mark_unverified(&terminal_id),
+                        None => {}
                     }
                 }
             }
@@ -725,11 +821,21 @@ impl PtyManager {
         *self.output_sink.lock() = Some(sink);
     }
 
-    /// Set the extra environment overrides applied to every spawned PTY.
-    /// `Some(val)` sets the variable; `None` removes it from the inherited
-    /// environment. Replaces any previously configured overrides.
-    pub fn set_extra_env(&self, env: Vec<(String, Option<String>)>) {
-        *self.extra_env.lock() = env;
+    /// Replace the environment overrides applied to every spawned PTY.
+    pub fn set_launch_environment(&self, environment: LaunchEnvironment) {
+        *self.launch_env.lock() = environment;
+    }
+
+    /// Replace the memory limits of panes created from now on.
+    pub fn set_pane_memory_limits(&self, limits: PaneMemoryLimits) {
+        #[cfg(unix)]
+        {
+            crate::pane_scope::warm_up(&limits);
+            *self.pane_memory.lock() = limits;
+        }
+        // Panes on Windows have no scope.
+        #[cfg(not(unix))]
+        let _ = limits;
     }
 
     fn session_backend(&self) -> ResolvedBackend {
@@ -911,6 +1017,28 @@ impl PtyManager {
             active: true,
         };
 
+        if let ShellType::Program { path, .. } = &plan.route
+            && path.trim().is_empty()
+        {
+            anyhow::bail!("program must not be empty");
+        }
+        #[cfg(windows)]
+        if let ShellType::Program { path, args } = &plan.route {
+            match self.session_backend() {
+                ResolvedBackend::Psmux { direct_argv: false } => {
+                    anyhow::bail!("direct programs require psmux 3.4 or later");
+                }
+                ResolvedBackend::Psmux { direct_argv: true }
+                    if std::iter::once(path)
+                        .chain(args)
+                        .any(|arg| matches!(arg.as_str(), ";" | "\\;")) =>
+                {
+                    anyhow::bail!("psmux reserves standalone semicolons as command separators");
+                }
+                _ => {}
+            }
+        }
+
         let pty_system = native_pty_system();
         let pair = pty_system.openpty(PtySize {
             rows: 24,
@@ -954,9 +1082,27 @@ impl PtyManager {
             launch_environment.push(("OKENA_TTY".to_string(), Some(path)));
         }
 
+        // Through `launch_environment` for the same reason as the vars above:
+        // a running tmux server may still carry the parent terminal's identity.
+        // Profile and plan values win over these defaults.
+        for (key, value) in parent_terminal_environment(|name| std::env::var_os(name).is_some()) {
+            if !launch_environment
+                .iter()
+                .any(|(existing, _)| *existing == key)
+            {
+                launch_environment.push((key, value));
+            }
+        }
+
+        #[cfg(target_os = "linux")]
+        let reattaching_dtach = self.session_backend() == ResolvedBackend::Dtach
+            && ResolvedBackend::Dtach
+                .socket_path(&ResolvedBackend::Dtach.session_name(terminal_id))
+                .is_some_and(|socket| socket.exists());
+
         #[cfg(unix)]
         if self.session_backend() == ResolvedBackend::Dtach {
-            crate::session_backend::prepare_dtach_mode_state(
+            crate::session_backend::prepare_dtach_session(
                 &ResolvedBackend::Dtach.session_name(terminal_id),
             );
         }
@@ -981,6 +1127,24 @@ impl PtyManager {
 
         // Spawn the process
         let child = pair.slave.spawn_command(cmd)?;
+        #[cfg(windows)]
+        let process = {
+            use std::os::windows::io::{BorrowedHandle, OwnedHandle};
+
+            let handle = child
+                .as_raw_handle()
+                .ok_or_else(|| anyhow::anyhow!("ConPTY child did not provide a process handle"))?;
+            // SAFETY: the portable-pty child owns this handle and is still alive here.
+            let owned: OwnedHandle =
+                unsafe { BorrowedHandle::borrow_raw(handle) }.try_clone_to_owned()?;
+            Arc::new(owned)
+        };
+        #[cfg(windows)]
+        drop(pair.slave);
+        #[cfg(target_os = "linux")]
+        if reattaching_dtach {
+            self.adopt_dtach_session(terminal_id);
+        }
         #[cfg(unix)]
         let process_session = child
             .process_id()
@@ -989,12 +1153,21 @@ impl PtyManager {
         // Get reader and writer. The writer is shared (`Arc<Mutex>`) so query
         // replies can be written synchronously via `write_response`, ahead of the
         // batched writer thread, without racing the querying program's exit.
-        let reader = pair.master.try_clone_reader()?;
-        let writer: Arc<Mutex<Box<dyn Write + Send>>> =
-            Arc::new(Mutex::new(pair.master.take_writer()?));
-
         let shutdown = Arc::new(PtyShutdownState::new(terminal_id.to_string(), generation));
+        #[cfg(unix)]
+        let (reader, writer) = cancellable_io::reader_writer(pair.master.as_ref(), &shutdown)?;
+        #[cfg(not(unix))]
+        let (reader, writer) = (pair.master.try_clone_reader()?, pair.master.take_writer()?);
+        let writer: Arc<Mutex<Box<dyn Write + Send>>> = Arc::new(Mutex::new(writer));
+        #[cfg(not(windows))]
         let child_pid = child.process_id();
+        #[cfg(not(windows))]
+        let exit_code = move || child_pid.and_then(wait_for_exit_code);
+        #[cfg(windows)]
+        let exit_code = {
+            let process = Arc::clone(&process);
+            move || windows_exit_code(&process)
+        };
 
         // Spawn reader thread with panic guard
         let tx = self.event_tx.clone();
@@ -1021,7 +1194,7 @@ impl PtyManager {
                         reader,
                         tx,
                         reader_shutdown,
-                        child_pid,
+                        exit_code,
                         output_sink,
                         reader_instances,
                     );
@@ -1076,7 +1249,68 @@ impl PtyManager {
                 }
             })?;
 
-        // Publish the generation and handle before either worker can emit an event.
+        #[cfg(windows)]
+        let exit_watch_start = {
+            use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+            use windows_sys::Win32::Foundation::WAIT_OBJECT_0;
+            use windows_sys::Win32::System::Threading::{
+                CreateEventW, INFINITE, WaitForMultipleObjects,
+            };
+
+            // SAFETY: no custom security attributes and no name. The returned
+            // handle is uniquely owned by the caller when creation succeeds.
+            let cancel = unsafe { CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) };
+            if cancel.is_null() {
+                return Err(std::io::Error::last_os_error().into());
+            }
+            // SAFETY: CreateEventW returned a non-null owned handle.
+            let cancel = Arc::new(unsafe { OwnedHandle::from_raw_handle(cancel) });
+            shutdown
+                .exit_cancel
+                .set(Arc::clone(&cancel))
+                .map_err(|_| anyhow::anyhow!("ConPTY exit cancellation already initialized"))?;
+            let (start_tx, start_rx) = mpsc::channel::<()>();
+            let terminals = Arc::downgrade(&self.terminals);
+            let shutdown = Arc::clone(&shutdown);
+            let id = terminal_id.to_string();
+            std::thread::Builder::new()
+                .name("pty-exit".into())
+                .spawn(move || {
+                    if start_rx.recv().is_err() {
+                        return;
+                    }
+                    let handles = [cancel.as_raw_handle(), process.as_raw_handle()];
+                    // SAFETY: both handles stay open throughout the wait.
+                    let result = unsafe {
+                        WaitForMultipleObjects(handles.len() as u32, handles.as_ptr(), 0, INFINITE)
+                    };
+                    if result == WAIT_OBJECT_0 {
+                        return;
+                    }
+                    if result != WAIT_OBJECT_0 + 1 {
+                        log::warn!(
+                            "ConPTY child wait failed: {}",
+                            std::io::Error::last_os_error()
+                        );
+                        return;
+                    }
+                    shutdown.child_exited.store(true, Ordering::Release);
+                    if let Some(terminals) = terminals.upgrade() {
+                        let master = terminals
+                            .lock()
+                            .get_mut(&id)
+                            .filter(|handle| handle.generation == generation)
+                            .and_then(|handle| handle.master.take());
+                        // ConPTY can keep the output pipe open after the child exits.
+                        // Close it outside all locks while the reader drains output; this
+                        // also ends other processes still attached to the pseudoconsole.
+                        drop(master);
+                    }
+                })?;
+            start_tx
+        };
+
+        // Publish the generation and handle before workers can emit events.
         // Taking the locks in lifecycle order keeps exit cleanup from observing a
         // generation without its handle.
         let mut instances = self.instances.lock();
@@ -1109,8 +1343,33 @@ impl PtyManager {
         self.instance_changed.notify_all();
         let _ = reader_start_tx.send(());
         let _ = writer_start_tx.send(());
+        #[cfg(windows)]
+        let _ = exit_watch_start.send(());
 
         Ok(())
+    }
+
+    /// A dtach session started before panes ran in scopes (or by an Okena with
+    /// them off) keeps running unconfined after a daemon restart reattaches it;
+    /// move its programs into a scope. Off the caller's thread: it scans /proc
+    /// and calls the user manager.
+    #[cfg(target_os = "linux")]
+    fn adopt_dtach_session(&self, terminal_id: &str) {
+        let limits = self.pane_memory.lock().clone();
+        if !limits.enabled {
+            return;
+        }
+        let terminal_id = terminal_id.to_string();
+        let spawned = std::thread::Builder::new()
+            .name("pane-scope-adopt".to_string())
+            .spawn(move || {
+                let session = ResolvedBackend::Dtach.session_name(&terminal_id);
+                let programs = crate::session_backend::dtach_session_programs(&session);
+                crate::pane_scope::adopt_session(&programs, &limits, &terminal_id);
+            });
+        if let Err(error) = spawned {
+            log::warn!("could not start pane scope adoption: {error}");
+        }
     }
 
     fn launch_environment(
@@ -1118,12 +1377,45 @@ impl PtyManager {
         plan: &TerminalLaunchPlan,
         terminal_id: &str,
     ) -> Vec<(String, Option<String>)> {
-        terminal_launch_environment(&self.extra_env.lock(), &plan.environment, terminal_id)
+        let launch_env = self.launch_env.lock().clone();
+        terminal_launch_environment(
+            &launch_env(plan.project_id.as_deref()),
+            &plan.environment,
+            terminal_id,
+        )
     }
 
-    /// Build the command to run in the terminal.
-    /// On Unix, returns just the CommandBuilder.
-    /// On Windows, also returns WSL distro/backend info for session persistence.
+    /// Select the command passed to the session manager.
+    fn session_command(plan: &TerminalLaunchPlan) -> Option<SessionCommand<'_>> {
+        if let Some(command) = &plan.initial_command {
+            return Some(SessionCommand::Program {
+                program: &command.program,
+                args: &command.args,
+            });
+        }
+        let (program, args) = match &plan.route {
+            ShellType::Program { path, args } => (path, args),
+            // Preserve the original custom-shell handling on each platform.
+            #[cfg(windows)]
+            ShellType::Custom { path, args } => (path, args),
+            #[cfg(unix)]
+            ShellType::Custom { args, .. }
+                if args.len() == 2 && matches!(args[0].as_str(), "-c" | "-ic") =>
+            {
+                return Some(SessionCommand::ShellScript(&args[1]));
+            }
+            // Anything else custom (an agent like `claude <prompt>
+            // --mcp-config <file>`, or a user's own shell) is a program with
+            // argv. Without this arm it fell through to the backend's default
+            // shell: the session opened on a bare prompt, the program never run.
+            #[cfg(unix)]
+            ShellType::Custom { path, args } => (path, args),
+            _ => return None,
+        };
+        Some(SessionCommand::Program { program, args })
+    }
+
+    /// Build the Unix PTY command, including the session manager when configured.
     #[cfg(unix)]
     fn build_terminal_command(
         &self,
@@ -1137,36 +1429,27 @@ impl PtyManager {
         let resolved = crate::brief_file::resolve_plan(plan);
         let plan = resolved.as_ref().unwrap_or(plan);
         let session_backend = self.session_backend();
-        // Turn a custom shell into the session backend's initial program, so it
-        // survives being wrapped in tmux/screen.
-        //
-        // `ShellType::for_command` produces the `<shell> -c <script>` shape,
-        // which the backend runs as a script. Anything else custom — an agent
-        // like `claude <prompt> --mcp-config <file>`, or a user's own shell — is
-        // a program with argv. Before this distinction existed, only the `-c`
-        // shape was forwarded and everything else silently fell through to the
-        // backend's default shell: the session opened on a bare prompt with the
-        // requested program never run.
-        let custom_command = plan.initial_command.as_ref().map_or_else(
-            || match &plan.route {
-                ShellType::Custom { args, .. }
-                    if args.len() == 2 && (args[0] == "-c" || args[0] == "-ic") =>
-                {
-                    Some(SessionCommand::ShellScript(args[1].as_str()))
-                }
-                ShellType::Custom { path, args } => Some(SessionCommand::Program {
-                    program: path.as_str(),
+        let custom_command = Self::session_command(plan);
+
+        // Cloned out: the first call probes the user manager.
+        let pane_memory = self.pane_memory.lock().clone();
+        let scope_launcher = crate::pane_scope::scope_command_prefix(&pane_memory, terminal_id);
+        // A new session's program starts in the pane's scope, not the session
+        // client: a tmux server or dtach master serves other panes or outlives
+        // this spawn, and a reattach starts no program.
+        let scoped_program = scope_launcher
+            .clone()
+            .filter(|_| session_backend.supports_persistence())
+            .map(|launcher| session_backend.launched_program_argv(launcher, custom_command));
+        let custom_command = match &scoped_program {
+            Some(argv) => argv
+                .split_first()
+                .map(|(program, args)| SessionCommand::Program {
+                    program: program.as_str(),
                     args,
                 }),
-                _ => None,
-            },
-            |command| {
-                Some(SessionCommand::Program {
-                    program: command.program.as_str(),
-                    args: &command.args,
-                })
-            },
-        );
+            None => custom_command,
+        };
 
         let mut cmd = if let Some((program, args)) = session_backend.build_command_with_custom(
             &session_backend.session_name(terminal_id),
@@ -1185,7 +1468,7 @@ impl PtyManager {
             cmd
         } else {
             // No session backend - use shell config or default
-            match &plan.initial_command {
+            let mut cmd = match &plan.initial_command {
                 Some(command) => {
                     let mut cmd = CommandBuilder::new(&command.program);
                     for arg in &command.args {
@@ -1195,7 +1478,11 @@ impl PtyManager {
                     cmd
                 }
                 None => plan.route.build_command(cwd),
+            };
+            if let Some(launcher) = scope_launcher {
+                launch_in_scope(&mut cmd, launcher);
             }
+            cmd
         };
 
         Self::set_terminal_env(&mut cmd, terminal_id);
@@ -1220,23 +1507,7 @@ impl PtyManager {
         let session_backend = self.session_backend();
         let session_backend_preference = self.session_backend_preference();
 
-        // Preserve the exact executable and argv for psmux. In particular,
-        // keep-alive hooks require cmd.exe delayed expansion via `/V:ON`.
-        let custom_command = plan.initial_command.as_ref().map_or_else(
-            || match &plan.route {
-                ShellType::Custom { path, args } => Some(SessionCommand::Program {
-                    program: path.as_str(),
-                    args,
-                }),
-                _ => None,
-            },
-            |command| {
-                Some(SessionCommand::Program {
-                    program: command.program.as_str(),
-                    args: &command.args,
-                })
-            },
-        );
+        let custom_command = Self::session_command(plan);
 
         // Wrap a non-WSL shell through the host session backend (psmux) when one
         // is available. WSL terminals get their own per-distro backend below
@@ -1253,6 +1524,11 @@ impl PtyManager {
                 launch_environment,
             ) {
                 Some((program, args)) => {
+                    let program = if matches!(session_backend, ResolvedBackend::Psmux { .. }) {
+                        crate::session_backend::psmux_program()
+                    } else {
+                        program
+                    };
                     let mut cmd = CommandBuilder::new(program);
                     for arg in args {
                         cmd.arg(arg);
@@ -1348,7 +1624,7 @@ impl PtyManager {
         mut reader: Box<dyn Read + Send>,
         tx: Sender<PtyEvent>,
         shutdown: Arc<PtyShutdownState>,
-        child_pid: Option<u32>,
+        exit_code: impl Fn() -> Option<u32>,
         output_sink: Option<Arc<dyn PtyOutputSink>>,
         instances: Arc<Mutex<PtyInstances>>,
     ) {
@@ -1362,11 +1638,10 @@ impl PtyManager {
             match reader.read(&mut buf) {
                 Ok(0) => {
                     // EOF - process exited, try to get exit code
-                    let exit_code = child_pid.and_then(wait_for_exit_code);
                     let _ = tx.send_blocking(PtyEvent::Exit {
                         terminal_id,
                         generation: shutdown.generation,
-                        exit_code,
+                        exit_code: exit_code(),
                     });
                     break;
                 }
@@ -1407,14 +1682,14 @@ impl PtyManager {
                     }
                 }
                 Err(e) => {
-                    if !shutdown.is_broken() {
-                        log::error!("PTY read error: {}", e);
+                    if shutdown.is_broken() {
+                        break;
                     }
-                    let exit_code = child_pid.and_then(wait_for_exit_code);
+                    log::error!("PTY read error: {}", e);
                     let _ = tx.send_blocking(PtyEvent::Exit {
                         terminal_id,
                         generation: shutdown.generation,
-                        exit_code,
+                        exit_code: exit_code(),
                     });
                     break;
                 }
@@ -1433,11 +1708,23 @@ impl PtyManager {
     ) {
         // Loop exits once the queue is closed and drained.
         while let Some(batch) = queue.next_batch() {
+            if shutdown.is_broken() {
+                break;
+            }
             okena_core::latency_probe::daemon_pty_write_started(&terminal_id);
             let mut w = writer.lock();
             let written = w.write_all(&batch).and_then(|_| w.flush());
             drop(w);
             if let Err(e) = written {
+                if shutdown.is_broken() {
+                    break;
+                }
+                #[cfg(windows)]
+                if shutdown.child_exited.load(Ordering::Acquire) {
+                    // Closing ConPTY breaks input while its final output is
+                    // still readable. The reader owns the actual exit event.
+                    break;
+                }
                 log::error!("Failed to write to PTY {}: {}", terminal_id, e);
                 shutdown.mark_broken();
                 let _ = event_tx.send_blocking(PtyEvent::Exit {
@@ -1603,10 +1890,15 @@ impl PtyManager {
         let session_name = session_backend.session_name(terminal_id);
 
         #[cfg(unix)]
-        let process_session = handle
-            .as_ref()
-            .and_then(|handle| handle.process_session)
-            .or_else(|| exited.as_ref().and_then(|exited| exited.process_session));
+        let direct_processes = if handle.is_none() && exited.is_none() {
+            DirectPtyProcesses::NotOwned
+        } else {
+            handle
+                .as_ref()
+                .and_then(|handle| handle.process_session)
+                .or_else(|| exited.as_ref().and_then(|exited| exited.process_session))
+                .map_or(DirectPtyProcesses::Untracked, DirectPtyProcesses::Session)
+        };
         // The pane is going away for good — its pointer must not outlive it and
         // name a pty number the next pane inherits.
         #[cfg(unix)]
@@ -1623,7 +1915,7 @@ impl PtyManager {
                 session_backend,
                 session_name,
                 #[cfg(unix)]
-                process_session,
+                direct_processes,
                 #[cfg(windows)]
                 wsl_distro,
                 #[cfg(windows)]
@@ -1718,11 +2010,15 @@ impl PtyManager {
 
     /// Wait only a bounded interval for queued teardown and detached reapers.
     ///
-    /// `false` means the wait timed out, or one of `terminal_ids` could not be
-    /// verified as having released its persistent session — i.e. a process may
-    /// still own its former working directory. Pass the terminals the caller is
-    /// about to delete; an empty slice asks only about the drain.
-    pub fn flush_teardown_with_timeout(&self, timeout: Duration, terminal_ids: &[String]) -> bool {
+    /// An error means the wait timed out, or some of `terminal_ids` could not be
+    /// verified as having released their persistent session — i.e. a process
+    /// may still own its former working directory. Pass the terminals the caller
+    /// is about to delete; an empty slice asks only about the drain.
+    pub fn flush_teardown_with_timeout(
+        &self,
+        timeout: Duration,
+        terminal_ids: &[String],
+    ) -> Result<(), TeardownIncomplete> {
         self.teardown_tracker.flush_timeout(timeout, terminal_ids)
     }
 
@@ -2099,56 +2395,56 @@ impl PtyManager {
         #[cfg(windows)]
         {
             let terminals = self.terminals.lock();
-            if let Some(handle) = terminals.get(terminal_id) {
-                if matches!(handle.wsl_backend, Some(ResolvedBackend::Tmux)) {
-                    let session_name = ResolvedBackend::Tmux.session_name(terminal_id);
-                    let output_path = std::env::temp_dir().join(format!(
-                        "terminal-{}.txt",
-                        &terminal_id[..8.min(terminal_id.len())]
-                    ));
-                    let distro = handle.wsl_distro.clone();
-                    drop(terminals); // Release lock before subprocess call
+            if let Some(handle) = terminals.get(terminal_id)
+                && matches!(handle.wsl_backend, Some(ResolvedBackend::Tmux))
+            {
+                let session_name = ResolvedBackend::Tmux.session_name(terminal_id);
+                let output_path = std::env::temp_dir().join(format!(
+                    "terminal-{}.txt",
+                    &terminal_id[..8.min(terminal_id.len())]
+                ));
+                let distro = handle.wsl_distro.clone();
+                drop(terminals); // Release lock before subprocess call
 
-                    let mut cmd = crate::process::command("wsl.exe");
-                    if let Some(d) = &distro {
-                        cmd.args(["-d", d]);
-                    }
-                    cmd.args([
-                        "--",
-                        "tmux",
-                        "capture-pane",
-                        "-t",
-                        &session_name,
-                        "-p",
-                        "-S",
-                        "-",
-                    ]);
-                    return match crate::process::safe_output(&mut cmd) {
-                        Ok(output) if output.status.success() => {
-                            match std::fs::write(&output_path, &output.stdout) {
-                                Ok(_) => {
-                                    log::info!("Captured WSL terminal buffer to {:?}", output_path);
-                                    Some(output_path)
-                                }
-                                Err(e) => {
-                                    log::error!("Failed to write capture file: {}", e);
-                                    None
-                                }
+                let mut cmd = crate::process::command("wsl.exe");
+                if let Some(d) = &distro {
+                    cmd.args(["-d", d]);
+                }
+                cmd.args([
+                    "--",
+                    "tmux",
+                    "capture-pane",
+                    "-t",
+                    &session_name,
+                    "-p",
+                    "-S",
+                    "-",
+                ]);
+                return match crate::process::safe_output(&mut cmd) {
+                    Ok(output) if output.status.success() => {
+                        match std::fs::write(&output_path, &output.stdout) {
+                            Ok(_) => {
+                                log::info!("Captured WSL terminal buffer to {:?}", output_path);
+                                Some(output_path)
+                            }
+                            Err(e) => {
+                                log::error!("Failed to write capture file: {}", e);
+                                None
                             }
                         }
-                        Ok(output) => {
-                            log::error!(
-                                "WSL tmux capture-pane failed: {}",
-                                String::from_utf8_lossy(&output.stderr)
-                            );
-                            None
-                        }
-                        Err(e) => {
-                            log::error!("Failed to run WSL tmux capture-pane: {}", e);
-                            None
-                        }
-                    };
-                }
+                    }
+                    Ok(output) => {
+                        log::error!(
+                            "WSL tmux capture-pane failed: {}",
+                            String::from_utf8_lossy(&output.stderr)
+                        );
+                        None
+                    }
+                    Err(e) => {
+                        log::error!("Failed to run WSL tmux capture-pane: {}", e);
+                        None
+                    }
+                };
             }
         }
 
@@ -2325,8 +2621,26 @@ impl Drop for PtyManager {
     }
 }
 
+#[cfg(windows)]
+fn windows_exit_code(process: &std::os::windows::io::OwnedHandle) -> Option<u32> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Foundation::WAIT_OBJECT_0;
+    use windows_sys::Win32::System::Threading::{GetExitCodeProcess, WaitForSingleObject};
+
+    // SAFETY: the handle is owned by the caller, and the status pointer is
+    // valid for a u32. A signaled handle disambiguates exit code STILL_ACTIVE.
+    unsafe {
+        if WaitForSingleObject(process.as_raw_handle(), 100) != WAIT_OBJECT_0 {
+            return None;
+        }
+        let mut status = 0;
+        (GetExitCodeProcess(process.as_raw_handle(), &mut status) != 0).then_some(status)
+    }
+}
+
 /// Try to retrieve the exit code for a process that has exited.
 /// Uses `waitpid` on Unix to get the actual exit status.
+#[cfg(not(windows))]
 fn wait_for_exit_code(pid: u32) -> Option<u32> {
     #[cfg(unix)]
     {
@@ -2558,16 +2872,11 @@ fn find_pids_for_unix_sockets_lsof(
     result
 }
 
-/// Return the first direct child pid of `pid` via `/proc/<pid>/task/<pid>/children`.
+/// Return the first direct child pid of `pid` (oldest first, see `linux_children`).
 /// Used to walk from a dtach daemon down to the actual shell process.
 #[cfg(target_os = "linux")]
 fn first_proc_child(pid: u32) -> Option<u32> {
-    let path = format!("/proc/{}/task/{}/children", pid, pid);
-    let contents = std::fs::read_to_string(path).ok()?;
-    contents
-        .split_whitespace()
-        .next()
-        .and_then(|s| s.parse().ok())
+    crate::terminal::linux_children(pid)?.into_iter().next()
 }
 
 #[cfg(target_os = "macos")]
@@ -2636,6 +2945,67 @@ pub(crate) fn terminal_launch_environment(
 #[cfg(unix)]
 fn slave_pty_path(master: &dyn MasterPty) -> Option<String> {
     Some(master.tty_name()?.to_string_lossy().into_owned())
+}
+
+/// Variables terminal emulators export to identify themselves. Okena inherits
+/// them from whatever terminal launched it, and a pane that keeps them is
+/// detected as that terminal: Claude Code skips OSC 52 under VTE.
+const PARENT_TERMINAL_VARS: &[&str] = &[
+    "VTE_VERSION",
+    "GNOME_TERMINAL_SCREEN",
+    "GNOME_TERMINAL_SERVICE",
+    "KONSOLE_VERSION",
+    "KONSOLE_DBUS_SERVICE",
+    "KONSOLE_DBUS_SESSION",
+    "KONSOLE_DBUS_WINDOW",
+    "XTERM_VERSION",
+    "XTERM_SHELL",
+    "XTERM_LOCALE",
+    "TILIX_ID",
+    "TERMINATOR_UUID",
+    "TERMINATOR_DBUS_NAME",
+    "TERMINATOR_DBUS_PATH",
+    "KITTY_WINDOW_ID",
+    "KITTY_PID",
+    "KITTY_PUBLIC_KEY",
+    "KITTY_LISTEN_ON",
+    "ALACRITTY_WINDOW_ID",
+    "ALACRITTY_LOG",
+    "ALACRITTY_SOCKET",
+    "WEZTERM_PANE",
+    "WEZTERM_UNIX_SOCKET",
+    "WEZTERM_EXECUTABLE",
+    "WEZTERM_EXECUTABLE_DIR",
+    "GHOSTTY_RESOURCES_DIR",
+    "GHOSTTY_BIN_DIR",
+    "ITERM_SESSION_ID",
+    "ITERM_PROFILE",
+    "LC_TERMINAL",
+    "LC_TERMINAL_VERSION",
+    "TERM_SESSION_ID",
+    "TERM_PROGRAM_VERSION",
+    "TERMINAL_EMULATOR",
+    "WT_SESSION",
+    "WT_PROFILE_ID",
+    "COLORFGBG",
+];
+
+/// Pane environment that replaces the parent terminal's identity with
+/// Okena's: removes each inherited [`PARENT_TERMINAL_VARS`] entry and agent
+/// session variable ([`okena_core::process::AGENT_SESSION_VARS`]: a daemon
+/// started from inside an agent would mark every pane as that agent's child)
+/// that `is_inherited` reports, and names Okena as `TERM_PROGRAM`.
+fn parent_terminal_environment(
+    is_inherited: impl Fn(&str) -> bool,
+) -> Vec<(String, Option<String>)> {
+    let mut environment: Vec<(String, Option<String>)> = PARENT_TERMINAL_VARS
+        .iter()
+        .chain(okena_core::process::AGENT_SESSION_VARS)
+        .filter(|name| is_inherited(name))
+        .map(|name| (name.to_string(), None))
+        .collect();
+    environment.push(("TERM_PROGRAM".to_string(), Some("okena".to_string())));
+    environment
 }
 
 #[cfg(test)]
@@ -2724,6 +3094,111 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
+    fn conpty_drains_output_before_reporting_the_child_exit_code() {
+        let (manager, events) = PtyManager::new(SessionBackend::None);
+        let shell = ShellType::Custom {
+            path: "cmd.exe".into(),
+            args: vec![
+                "/D".into(),
+                "/C".into(),
+                "echo final-output & exit /b 7".into(),
+            ],
+        };
+        let cwd = std::env::temp_dir();
+        let id = manager
+            .create_terminal_with_shell(cwd.to_str().unwrap(), Some(&shell))
+            .expect("create ConPTY");
+
+        // Feed ConPTY's startup queries through the same emulator used by the daemon.
+        let manager = Arc::new(manager);
+        let terminal = crate::terminal::Terminal::new(
+            id.clone(),
+            Default::default(),
+            manager.clone(),
+            cwd.to_string_lossy().into_owned(),
+        );
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        let mut output = Vec::new();
+        loop {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "ConPTY stays open after child exit"
+            );
+            match events.try_recv() {
+                Ok(PtyEvent::Data { data, .. }) => {
+                    terminal.process_output(&data);
+                    output.extend(data);
+                }
+                Ok(PtyEvent::Exit {
+                    terminal_id,
+                    generation,
+                    exit_code,
+                }) => {
+                    assert_eq!(terminal_id, id);
+                    assert_eq!(exit_code, Some(7));
+                    assert!(String::from_utf8_lossy(&output).contains("final-output"));
+                    assert!(manager.cleanup_exited(&id, generation));
+                    break;
+                }
+                Err(async_channel::TryRecvError::Empty) => {
+                    std::thread::sleep(Duration::from_millis(10))
+                }
+                Err(error) => panic!("ConPTY event channel closed: {error}"),
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn conpty_input_closure_after_child_exit_does_not_interrupt_the_reader() {
+        struct ClosedInput;
+
+        impl Write for ClosedInput {
+            fn write(&mut self, _bytes: &[u8]) -> std::io::Result<usize> {
+                Err(std::io::ErrorKind::BrokenPipe.into())
+            }
+
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        for child_exited in [false, true] {
+            let terminal_id = String::from("conpty");
+            let shutdown = Arc::new(PtyShutdownState::new(terminal_id.clone(), PtyGeneration(1)));
+            shutdown.child_exited.store(child_exited, Ordering::Release);
+            let queue = Arc::new(PtyWriteQueue::new());
+            assert_eq!(queue.push_input(b"pending input"), Queued::Ok);
+            let (tx, events) = async_channel::bounded(1);
+            let writer: Box<dyn Write + Send> = Box::new(ClosedInput);
+            PtyManager::write_loop(
+                Arc::new(Mutex::new(writer)),
+                queue,
+                shutdown.clone(),
+                tx,
+                terminal_id,
+            );
+
+            assert_eq!(shutdown.is_broken(), !child_exited);
+            if child_exited {
+                assert!(
+                    events.try_recv().is_err(),
+                    "only the reader reports natural exit"
+                );
+            } else {
+                assert!(matches!(
+                    events.try_recv(),
+                    Ok(PtyEvent::Exit {
+                        exit_code: None,
+                        ..
+                    })
+                ));
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
     fn exited_generation_retains_wsl_teardown_target() {
         let mut instances = PtyInstances::default();
         let generation = PtyGeneration(1);
@@ -2746,6 +3221,194 @@ mod tests {
             PtyManager::wsl_teardown_target(None, Some(&exited)),
             (Some("Ubuntu".to_string()), Some(ResolvedBackend::Dtach))
         );
+    }
+
+    #[test]
+    fn launch_environment_gets_the_plan_project_and_yields_to_plan_variables() {
+        let (manager, _events) = PtyManager::new(SessionBackend::None);
+        manager.set_launch_environment(Arc::new(|project| {
+            vec![
+                ("PROJECT".to_string(), project.map(str::to_owned)),
+                ("SHARED".to_string(), Some("launch".to_string())),
+            ]
+        }));
+        let plan = TerminalLaunchPlan::for_shell(ShellType::Default)
+            .with_environment(vec![("SHARED".to_string(), "plan".to_string())])
+            .for_project("main");
+        assert_eq!(
+            manager.launch_environment(&plan, "t-1"),
+            [
+                ("PROJECT".to_string(), Some("main".to_string())),
+                ("SHARED".to_string(), Some("plan".to_string())),
+                ("OKENA_TERMINAL_ID".to_string(), Some("t-1".to_string())),
+            ]
+        );
+        let plain = TerminalLaunchPlan::for_shell(ShellType::Default);
+        assert_eq!(
+            manager.launch_environment(&plain, "t-1")[0],
+            ("PROJECT".to_string(), None)
+        );
+    }
+
+    /// Runs on a machine without a systemd user manager too: there the pane
+    /// must start unconfined rather than fail.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn pane_runs_in_its_own_memory_scope_and_keeps_its_environment() {
+        let fixture = std::env::temp_dir().join(format!(
+            "okena-pty-scope-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&fixture).expect("create fixture");
+        let out = fixture.join("report");
+        let limits = crate::pane_scope::PaneMemoryLimits {
+            enabled: true,
+            memory_high: "1G".parse().expect("limit"),
+            memory_max: "2G".parse().expect("limit"),
+            memory_swap_max: "512M".parse().expect("limit"),
+        };
+        let (manager, _events) = PtyManager::new(SessionBackend::None);
+        manager.set_pane_memory_limits(limits.clone());
+        manager.set_launch_environment(Arc::new(|_| {
+            vec![("OKENA_SCOPE_MARKER".to_string(), Some("kept".to_string()))]
+        }));
+        // `$$` and `${…}` are canaries: systemd-run must not expand them.
+        // The pane stays alive so the test can look its cgroup up from outside.
+        let plan = TerminalLaunchPlan {
+            route: ShellType::Default,
+            initial_command: Some(crate::backend::TerminalLaunchCommand {
+                program: "/bin/sh".to_string(),
+                args: vec![
+                    "-c".to_string(),
+                    "cg=$(sed -n 's/^0:://p' /proc/self/cgroup); \
+                     { echo \"$OKENA_SCOPE_MARKER\"; echo $$; echo \"${OKENA_SCOPE_MARKER#k}\"; \
+                       cat \"/sys/fs/cgroup$cg/memory.high\" \"/sys/fs/cgroup$cg/memory.max\" \"/sys/fs/cgroup$cg/memory.swap.max\" 2>/dev/null; \
+                     } > \"$1.tmp\"; mv \"$1.tmp\" \"$1\"; exec sleep 30"
+                        .to_string(),
+                    "okena-test".to_string(),
+                    out.to_string_lossy().into_owned(),
+                ],
+            }),
+            ..TerminalLaunchPlan::for_shell(ShellType::Default)
+        };
+        let cwd = fixture.to_string_lossy().into_owned();
+        let terminal_id = manager
+            .create_terminal_with_plan(&cwd, &plan)
+            .expect("create PTY");
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while !out.exists() {
+            assert!(std::time::Instant::now() < deadline, "pane wrote nothing");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let report = std::fs::read_to_string(&out).expect("read report");
+        let lines: Vec<&str> = report.lines().collect();
+        let cgroup = lines
+            .get(1)
+            .and_then(|pid| std::fs::read_to_string(format!("/proc/{pid}/cgroup")).ok())
+            .unwrap_or_default();
+        manager.kill(&terminal_id);
+        assert_eq!(
+            manager.flush_teardown_with_timeout(Duration::from_secs(5), &[]),
+            Ok(())
+        );
+        let _ = std::fs::remove_dir_all(&fixture);
+
+        assert_eq!(lines.first(), Some(&"kept"), "report: {report:?}");
+        assert_eq!(lines.get(2), Some(&"ept"), "report: {report:?}");
+        let scoped = crate::pane_scope::scope_command_prefix(&limits, &terminal_id).is_some();
+        assert_eq!(
+            cgroup.contains(crate::pane_scope::PANE_SCOPE_PREFIX),
+            scoped,
+            "cgroup: {cgroup:?}, report: {report:?}"
+        );
+        if scoped {
+            assert_eq!(
+                lines[3..],
+                [
+                    (1u64 << 30).to_string(),
+                    (2u64 << 30).to_string(),
+                    (512u64 << 20).to_string()
+                ],
+                "report: {report:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn parent_terminal_identity_is_removed_and_okena_named() {
+        // A pane keeps the user's Claude Code configuration, only the
+        // launching agent's session identity goes.
+        let environment = parent_terminal_environment(|name| {
+            matches!(
+                name,
+                "VTE_VERSION"
+                    | "WT_SESSION"
+                    | "CLAUDECODE"
+                    | "CLAUDE_CODE_ENTRYPOINT"
+                    | "CLAUDE_CODE_USE_BEDROCK"
+            )
+        });
+        assert_eq!(
+            environment,
+            [
+                ("VTE_VERSION".to_string(), None),
+                ("WT_SESSION".to_string(), None),
+                ("CLAUDECODE".to_string(), None),
+                ("CLAUDE_CODE_ENTRYPOINT".to_string(), None),
+                ("TERM_PROGRAM".to_string(), Some("okena".to_string())),
+            ]
+        );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn pane_names_okena_unless_the_launch_environment_overrides_it() {
+        let fixture = std::env::temp_dir().join(format!(
+            "okena-pty-term-program-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&fixture).expect("create fixture");
+        let read_term_program = |manager: &PtyManager, name: &str| {
+            let out = fixture.join(name);
+            let plan = TerminalLaunchPlan {
+                route: ShellType::Default,
+                initial_command: Some(crate::backend::TerminalLaunchCommand {
+                    program: "/bin/sh".to_string(),
+                    args: vec![
+                        "-c".to_string(),
+                        "printf %s \"${TERM_PROGRAM-unset}\" > \"$1.tmp\"; mv \"$1.tmp\" \"$1\""
+                            .to_string(),
+                        "okena-test".to_string(),
+                        out.to_string_lossy().into_owned(),
+                    ],
+                }),
+                ..TerminalLaunchPlan::for_shell(ShellType::Default)
+            };
+            let cwd = fixture.to_string_lossy().into_owned();
+            let terminal_id = manager
+                .create_terminal_with_plan(&cwd, &plan)
+                .expect("create PTY");
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            while !out.exists() {
+                assert!(std::time::Instant::now() < deadline, "pane wrote nothing");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            manager.kill(&terminal_id);
+            std::fs::read_to_string(&out).expect("read TERM_PROGRAM")
+        };
+
+        let (manager, _events) = PtyManager::new(SessionBackend::None);
+        assert_eq!(read_term_program(&manager, "default"), "okena");
+
+        manager.set_launch_environment(Arc::new(|_| {
+            vec![("TERM_PROGRAM".to_string(), Some("profile".to_string()))]
+        }));
+        assert_eq!(read_term_program(&manager, "override"), "profile");
+
+        manager.flush_teardown();
+        let _ = std::fs::remove_dir_all(&fixture);
     }
 
     #[test]
@@ -2836,6 +3499,7 @@ mod tests {
                 ],
             }),
             environment: Vec::new(),
+            project_id: None,
         };
         let terminal_id = manager
             .create_terminal_with_plan(&fixture.to_string_lossy(), &plan)
@@ -2858,10 +3522,13 @@ mod tests {
         };
 
         manager.kill(&terminal_id);
-        assert!(manager.flush_teardown_with_timeout(
-            Duration::from_secs(2),
-            std::slice::from_ref(&terminal_id)
-        ));
+        assert_eq!(
+            manager.flush_teardown_with_timeout(
+                Duration::from_secs(2),
+                std::slice::from_ref(&terminal_id)
+            ),
+            Ok(())
+        );
 
         let deadline = std::time::Instant::now() + Duration::from_secs(1);
         while unsafe { libc::kill(child_pid, 0) == 0 } && std::time::Instant::now() < deadline {
@@ -2976,7 +3643,10 @@ mod tests {
         reader_done_rx
             .recv_timeout(Duration::from_secs(1))
             .expect("manager reaper joins released reader");
-        assert!(manager.flush_teardown_with_timeout(Duration::from_secs(1), &[]));
+        assert_eq!(
+            manager.flush_teardown_with_timeout(Duration::from_secs(1), &[]),
+            Ok(())
+        );
     }
 
     /// A child that stopped draining its PTY blocks the writer thread inside
@@ -3198,8 +3868,9 @@ mod tests {
             "N stuck children must not create N reaper threads"
         );
         assert_eq!(*manager.teardown_tracker.pending.lock(), STUCK_CHILDREN);
-        assert!(
-            !manager.flush_teardown_with_timeout(Duration::from_millis(50), &[]),
+        assert_eq!(
+            manager.flush_teardown_with_timeout(Duration::from_millis(50), &[]),
+            Err(TeardownIncomplete::TimedOut),
             "destructive flush must remain blocked while children may own a CWD"
         );
 
@@ -3212,7 +3883,10 @@ mod tests {
                 .recv_timeout(Duration::from_secs(1))
                 .expect("all reaper-owned readers finish");
         }
-        assert!(manager.flush_teardown_with_timeout(Duration::from_secs(1), &[]));
+        assert_eq!(
+            manager.flush_teardown_with_timeout(Duration::from_secs(1), &[]),
+            Ok(())
+        );
     }
 
     #[cfg(unix)]
@@ -3231,6 +3905,7 @@ mod tests {
                 args: vec!["-c".to_string(), "sleep 30".to_string()],
             }),
             environment: Vec::new(),
+            project_id: None,
         };
         let terminal_id = manager
             .create_terminal_with_plan(&cwd, &plan)
@@ -3261,6 +3936,100 @@ mod tests {
         );
     }
 
+    /// A dtach session started without a scope (an older Okena, or scopes
+    /// off) is moved into one when a restarted daemon reattaches it.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn reattached_unscoped_dtach_session_is_moved_into_a_pane_scope() {
+        if SessionBackend::Dtach.resolve() != ResolvedBackend::Dtach {
+            return;
+        }
+        let cwd = std::env::temp_dir().to_string_lossy().into_owned();
+        let plan = TerminalLaunchPlan {
+            route: ShellType::Default,
+            initial_command: Some(crate::backend::TerminalLaunchCommand {
+                program: "/bin/sh".to_string(),
+                args: vec!["-c".to_string(), "sleep 30".to_string()],
+            }),
+            environment: Vec::new(),
+            project_id: None,
+        };
+        let cgroup_of =
+            |pid: i32| std::fs::read_to_string(format!("/proc/{pid}/cgroup")).unwrap_or_default();
+
+        let (first, _first_events) = PtyManager::new(SessionBackend::Dtach);
+        let terminal_id = first
+            .create_terminal_with_plan(&cwd, &plan)
+            .expect("create dtach-backed PTY");
+        let session_name = ResolvedBackend::Dtach.session_name(&terminal_id);
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let program = loop {
+            if let Some(&pid) =
+                crate::session_backend::dtach_session_programs(&session_name).first()
+            {
+                break pid;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "dtach session never started"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        assert!(
+            !cgroup_of(program).contains(crate::pane_scope::PANE_SCOPE_PREFIX),
+            "scopes are off in the first manager"
+        );
+
+        let limits = crate::pane_scope::PaneMemoryLimits {
+            enabled: true,
+            memory_high: "1G".parse().expect("limit"),
+            memory_max: "2G".parse().expect("limit"),
+            memory_swap_max: "512M".parse().expect("limit"),
+        };
+        let (second, _second_events) = PtyManager::new(SessionBackend::Dtach);
+        second.set_pane_memory_limits(limits.clone());
+        second
+            .create_or_reconnect_terminal_with_plan(Some(&terminal_id), &cwd, &plan)
+            .expect("reattach");
+        let scoped = crate::pane_scope::scope_command_prefix(&limits, &terminal_id).is_some();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let mut adopted = false;
+        while scoped && !adopted && std::time::Instant::now() < deadline {
+            adopted = cgroup_of(program).contains(crate::pane_scope::PANE_SCOPE_PREFIX);
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let cgroup = cgroup_of(program);
+        let adopted_limits: Vec<String> = ["memory.high", "memory.max", "memory.swap.max"]
+            .iter()
+            .map(|file| {
+                let dir = cgroup.trim().strip_prefix("0::").unwrap_or_default();
+                std::fs::read_to_string(format!("/sys/fs/cgroup{dir}/{file}"))
+                    .unwrap_or_default()
+                    .trim()
+                    .to_string()
+            })
+            .collect();
+
+        second.kill(&terminal_id);
+        assert_eq!(
+            second.flush_teardown_with_timeout(Duration::from_secs(5), &[]),
+            Ok(())
+        );
+        drop(first);
+        assert_eq!(adopted, scoped, "cgroup: {cgroup}");
+        if adopted {
+            assert_eq!(
+                adopted_limits,
+                [
+                    (1u64 << 30).to_string(),
+                    (2u64 << 30).to_string(),
+                    (512u64 << 20).to_string()
+                ],
+                "cgroup: {cgroup}"
+            );
+        }
+    }
+
     /// A pane outlives the Okena that launched it, so its `$OKENA_TTY` goes
     /// stale and an agent hook ends up writing status into whatever pane
     /// inherited that pty number. The pointer file is what keeps the pane's
@@ -3278,6 +4047,7 @@ mod tests {
                 args: vec!["-c".to_string(), "sleep 30".to_string()],
             }),
             environment: Vec::new(),
+            project_id: None,
         };
         let terminal_id = manager
             .create_terminal_with_plan(&cwd, &plan)
@@ -3292,8 +4062,9 @@ mod tests {
         );
 
         manager.kill(&terminal_id);
-        assert!(
+        assert_eq!(
             manager.flush_teardown_with_timeout(Duration::from_secs(5), &[]),
+            Ok(()),
             "teardown must complete"
         );
         assert!(!pointer.exists(), "pointer must not outlive the pane");
@@ -3326,7 +4097,7 @@ mod tests {
             Box::new(std::io::Cursor::new(b"stale".to_vec())),
             tx,
             shutdown,
-            None,
+            || None,
             Some(sink.clone()),
             instances,
         );
@@ -3339,28 +4110,75 @@ mod tests {
     fn unverified_teardown_is_scoped_to_its_own_terminal() {
         let tracker = TeardownTracker::default();
         tracker.mark_unverified("term-a");
+        let term_a_unreleased = Err(TeardownIncomplete::Unreleased(vec!["term-a".to_string()]));
 
-        assert!(
-            !tracker.flush_timeout(Duration::ZERO, &["term-a".to_string()]),
-            "the terminal that failed must block its own destructive flush"
+        assert_eq!(
+            tracker.flush_timeout(
+                Duration::ZERO,
+                &["term-a".to_string(), "term-b".to_string()]
+            ),
+            term_a_unreleased,
+            "the terminal that failed must block its own destructive flush, and only it is named"
         );
-        assert!(
+        assert_eq!(
             tracker.flush_timeout(Duration::ZERO, &["term-b".to_string()]),
+            Ok(()),
             "an unrelated terminal must not inherit that failure"
         );
-        assert!(
-            !tracker.flush_timeout(Duration::ZERO, &["term-a".to_string()]),
+        assert_eq!(
+            tracker.flush_timeout(Duration::ZERO, &["term-a".to_string()]),
+            term_a_unreleased,
             "reading the failure must not consume it"
         );
 
         // A plain drain must not erase the signal either.
         tracker.flush();
-        assert!(!tracker.flush_timeout(Duration::ZERO, &["term-a".to_string()]));
+        assert_eq!(
+            tracker.flush_timeout(Duration::ZERO, &["term-a".to_string()]),
+            term_a_unreleased
+        );
 
         tracker.mark_verified("term-a");
-        assert!(
+        assert_eq!(
             tracker.flush_timeout(Duration::ZERO, &["term-a".to_string()]),
+            Ok(()),
             "a later successful teardown clears the terminal"
+        );
+    }
+
+    /// A finished hook's terminal stays in the project after its PTY is gone, so
+    /// worktree removal kills an id this manager no longer owns.
+    #[test]
+    fn killing_a_terminal_without_a_pty_does_not_block_teardown() {
+        let (manager, _events) = PtyManager::new(SessionBackend::None);
+        let terminal_id = "finished-hook".to_string();
+
+        manager.kill(&terminal_id);
+
+        assert_eq!(
+            manager.flush_teardown_with_timeout(
+                Duration::from_secs(2),
+                std::slice::from_ref(&terminal_id)
+            ),
+            Ok(())
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn killing_a_terminal_without_a_pty_keeps_an_earlier_failure() {
+        let (manager, _events) = PtyManager::new(SessionBackend::None);
+        let terminal_id = "leaked-descendants".to_string();
+        manager.teardown_tracker.mark_unverified(&terminal_id);
+
+        manager.kill(&terminal_id);
+
+        assert_eq!(
+            manager.flush_teardown_with_timeout(
+                Duration::from_secs(2),
+                std::slice::from_ref(&terminal_id)
+            ),
+            Err(TeardownIncomplete::Unreleased(vec![terminal_id.clone()]))
         );
     }
 

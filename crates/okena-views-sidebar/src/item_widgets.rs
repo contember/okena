@@ -11,8 +11,12 @@ use okena_ui::icon_button::icon_button;
 use okena_ui::rename_state::{RenameState, rename_input};
 use okena_ui::simple_input::SimpleInput;
 use okena_ui::tokens::{ui_text_md, ui_text_sm, ui_text_xs};
+use okena_ui::truncated_text::truncated_text;
 
-/// Expand/collapse arrow (chevron-down/right, 16x16).
+/// Width of [`sidebar_expand_arrow`]; the family guide centres under it.
+pub(crate) const EXPAND_ARROW_WIDTH: f32 = 12.0;
+
+/// Expand/collapse arrow (chevron-down/right, 12x16).
 ///
 /// Caller chains `.on_click()` to toggle.
 pub fn sidebar_expand_arrow(
@@ -23,7 +27,7 @@ pub fn sidebar_expand_arrow(
     div()
         .id(id)
         .flex_shrink_0()
-        .w(px(12.0))
+        .w(px(EXPAND_ARROW_WIDTH))
         .h(px(16.0))
         .flex()
         .items_center()
@@ -104,7 +108,7 @@ pub fn sidebar_name_label(
         .text_size(ui_text_md(cx))
         .text_color(rgb(t.text_primary))
         .text_ellipsis()
-        .child(name.into())
+        .child(truncated_text("name", name, None))
 }
 
 /// Collapsible group header (e.g. "Terminals (3)" or "Services (2)").
@@ -227,12 +231,32 @@ pub fn sidebar_visibility_button(
     group_name: &'static str,
     tooltip_text: &'static str,
     t: &ThemeColors,
+    shortcut_target: Option<(Entity<okena_workspace::focus::FocusManager>, String)>,
 ) -> Stateful<Div> {
     icon_button(id, "icons/eye.svg", t)
         .opacity(0.0)
         .when(show_in_overview, |d| d.opacity(1.0))
         .group_hover(group_name, |s| s.opacity(1.0))
-        .tooltip(move |_window, cx| Tooltip::new(tooltip_text).build(_window, cx))
+        .tooltip(move |window, cx| {
+            let matches = shortcut_target.as_ref().is_some_and(|(focus, project_id)| {
+                let fm = focus.read(cx);
+                fm.focused_terminal_state()
+                    .map(|state| state.project_id)
+                    .or_else(|| fm.focused_project_id().cloned())
+                    .as_ref()
+                    == Some(project_id)
+            });
+            if matches {
+                okena_ui::shortcuts::named_action_tooltip(
+                    tooltip_text,
+                    "okena::ToggleProjectVisibility",
+                    window,
+                    cx,
+                )
+            } else {
+                Tooltip::new(tooltip_text).build(window, cx)
+            }
+        })
 }
 
 /// Project/worktree name with optional terminal count badge.
@@ -262,7 +286,7 @@ pub fn sidebar_name_or_badge(
                     .text_ellipsis()
                     .text_size(ui_text_md(cx))
                     .text_color(rgb(t.text_primary))
-                    .child(name.to_string()),
+                    .child(truncated_text("name", name.to_string(), None)),
             )
             .child(sidebar_terminal_count_badge(terminal_count, t, cx))
             .into_any_element()

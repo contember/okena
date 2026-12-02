@@ -226,8 +226,7 @@ impl CopilotUsage {
                     working,
                     // Copilot's usage is not recorded over time, so the chart
                     // has no past samples to draw.
-                    &okena_usage::history::History::default(),
-                    "premium_requests",
+                    Vec::new(),
                     &self.chart_state,
                 ))
                 .child(usage_kv_row(

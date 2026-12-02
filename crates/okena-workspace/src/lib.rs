@@ -5,6 +5,7 @@
 pub mod access_history;
 pub mod actions;
 pub mod claude_env;
+pub mod claude_remote_env;
 pub mod context;
 pub mod focus;
 #[cfg(feature = "gpui")]
@@ -30,5 +31,6 @@ pub mod spaces;
 pub mod spaces_state;
 pub mod sidebar_controller;
 pub mod state;
+pub mod status_board;
 pub mod toast;
 pub mod visibility;

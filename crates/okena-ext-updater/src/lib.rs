@@ -6,14 +6,13 @@ pub mod downloader;
 pub mod installer;
 mod local_build;
 pub mod manager;
-#[cfg(feature = "gpui-ui")]
-pub mod orchestrator;
 mod process;
 #[cfg(feature = "gpui-ui")]
 mod settings;
 mod status;
 #[cfg(feature = "gpui-ui")]
 mod update_checker;
+pub mod whats_new;
 
 #[cfg(feature = "gpui-ui")]
 use gpui::AppContext as _;
@@ -27,24 +26,40 @@ use std::sync::Arc;
 pub const RELEASE_REPO: &str = "n1rna/okena";
 
 // Re-export public types used by the host app
-pub use checker::{ReleaseCatalog, RevertRelease};
+pub use checker::{ReleaseCatalog, ReleaseNote, ReleaseNotes, RevertRelease};
 #[cfg(feature = "gpui-ui")]
 pub use installer::restart_app;
 #[cfg(feature = "gpui-ui")]
 pub use local_build::{GlobalLocalBuild, LocalBuildState, LocalBuildStatus};
 pub use local_build::{LocalCheckout, detect_local_checkout};
 pub use status::{
-    GlobalUpdateInfo, UpdateInfo, UpdateReservation, UpdateStatus, UpdateStatusSnapshot,
+    GlobalUpdateInfo, UpdateChannel, UpdateInfo, UpdateReservation, UpdateStatus,
+    UpdateStatusSnapshot,
 };
 
 #[cfg(feature = "gpui-ui")]
-gpui::actions!(updater, [RebuildLocal, RestartLocalBuild]);
+gpui::actions!(
+    updater,
+    [RebuildLocal, RestartLocalBuild, OpenUpdateSettings]
+);
+
+#[cfg(feature = "gpui-ui")]
+pub const EXTENSION_ID: &str = "updater";
+
+/// The GitHub tag for a candidate reported by update status.
+pub fn update_version_label(version: &str) -> String {
+    if version.starts_with("nightly-") {
+        version.to_string()
+    } else {
+        format!("v{version}")
+    }
+}
 
 #[cfg(feature = "gpui-ui")]
 pub fn register() -> ExtensionRegistration {
     ExtensionRegistration {
         manifest: ExtensionManifest {
-            id: "updater",
+            id: EXTENSION_ID,
             name: "Auto Update",
             default_enabled: true,
         },
@@ -71,7 +86,7 @@ pub fn init(app_version: &str, cx: &mut gpui::App) {
     }
     installer::cleanup_old_binary();
 
-    let update_info = UpdateInfo::new(app_version.to_string());
+    let update_info = UpdateInfo::for_desktop(app_version.to_string());
     cx.set_global(GlobalUpdateInfo(update_info));
 
     if let Some(checkout) = detect_local_checkout() {

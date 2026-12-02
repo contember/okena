@@ -35,7 +35,6 @@ pub use simple_input::{SimpleInput, SimpleInputState};
 pub mod worktree_card;
 pub use ui_helpers::{
     badge, button, input_container, keyboard_hints_footer, labeled_input, menu_item,
-    search_input_area, search_input_area_selected,
 };
 pub use worktree_card::{WorktreeSummary, render_worktree_card};
 pub mod asset_row;

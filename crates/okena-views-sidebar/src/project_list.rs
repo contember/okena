@@ -2,8 +2,8 @@
 
 use gpui::prelude::*;
 use gpui::*;
-use gpui_component::tooltip::Tooltip;
 use okena_core::api::ActionRequest;
+use okena_core::types::WorktreeMarker;
 use okena_ui::color_dot::color_dot;
 use okena_ui::icon_button::icon_button;
 use okena_ui::rename_state::is_renaming;
@@ -13,6 +13,7 @@ use okena_views_terminal::actions::{MinimizeTerminal, ToggleFullscreen};
 
 use crate::drag::{FolderDrag, ProjectDrag, ProjectDragView, WorktreeDrag, WorktreeDragView};
 use crate::item_widgets::*;
+use crate::sidebar::status_groups::FamilyDropSpot;
 use crate::sidebar::{Sidebar, SidebarProjectInfo};
 use std::collections::HashMap;
 
@@ -34,12 +35,45 @@ pub enum ProjectRowStyle {
         is_orphan: bool,
         is_busy: bool,
         busy_label: String,
+        marker: WorktreeMarker,
+        /// A terminal in this worktree has an unseen bell or notification and
+        /// the `sidebar.worktree_attention` setting is on.
+        has_attention: bool,
     },
     /// Child under a group header: plain solid dot, no rename.
     GroupChild,
 }
 
 impl Sidebar {
+    /// Sidebar rows address explicit terminals; keyboard commands address focus.
+    fn is_shortcut_terminal(
+        &self,
+        project_id: &str,
+        terminal_id: &str,
+        window: &Window,
+        cx: &App,
+    ) -> bool {
+        if !window
+            .context_stack()
+            .iter()
+            .any(|context| context.contains("TerminalPane"))
+        {
+            return false;
+        }
+        let fm = self.focus_manager.read(cx);
+        let Some(focused) = fm.focused_terminal_state() else {
+            return false;
+        };
+        focused.project_id == project_id
+            && self
+                .workspace
+                .read(cx)
+                .project(project_id)
+                .and_then(|project| project.layout.as_ref())
+                .and_then(|layout| layout.get_at_path(&focused.layout_path))
+                .is_some_and(|node| node.pane_id() == Some(terminal_id))
+    }
+
     /// Appends standard project row content (expand arrow, color dot, name, badges, visibility)
     /// to a pre-configured container div. Each caller sets up its own container with drag/drop.
     pub fn append_project_row_content(
@@ -52,12 +86,19 @@ impl Sidebar {
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
         let t = theme(cx);
-        let is_expanded = self.expanded_projects.contains(&project.id);
+        let is_expanded = self.is_project_expanded(&project.id, cx);
         let project_id = project.id.clone();
         let project_name = project.name.clone();
         let is_renaming_now = is_renaming(&self.project_rename, &project.id);
         let is_busy = matches!(style, ProjectRowStyle::Worktree { is_busy: true, .. });
         let is_worktree_style = matches!(style, ProjectRowStyle::Worktree { .. });
+        let has_attention = matches!(
+            style,
+            ProjectRowStyle::Worktree {
+                has_attention: true,
+                ..
+            }
+        );
         let supports_rename = !matches!(style, ProjectRowStyle::GroupChild);
 
         let has_expandable = match style {
@@ -94,7 +135,7 @@ impl Sidebar {
                 .on_click(cx.listener({
                     let project_id = project_id.clone();
                     move |this, _, _window, cx| {
-                        this.toggle_expanded(&project_id);
+                        this.toggle_expanded(&project_id, cx);
                         cx.notify();
                         cx.stop_propagation();
                     }
@@ -121,8 +162,17 @@ impl Sidebar {
                     )
                     .into_any_element()
                 }
-                ProjectRowStyle::Worktree { is_orphan, .. } => {
-                    let folder_color = t.get_folder_color(project.folder_color);
+                ProjectRowStyle::Worktree {
+                    is_orphan, marker, ..
+                } => {
+                    let base_color = match marker {
+                        WorktreeMarker::Status => {
+                            okena_ui::board::status_color(project.status.as_deref(), cx)
+                                .unwrap_or(project.folder_color)
+                        }
+                        _ => project.folder_color,
+                    };
+                    let folder_color = t.get_folder_color(base_color);
                     let dot_color = if *is_orphan { t.warning } else { folder_color };
                     let pid = project.id.clone();
                     sidebar_color_indicator(
@@ -211,6 +261,17 @@ impl Sidebar {
             .when(idle_count > 0 && !is_busy, |d| {
                 d.child(sidebar_idle_dot(&t))
             })
+            // 4b. Attention bell (Worktree style, opt-in): the same bell the
+            // terminal row shows, so a finished agent reads on the collapsed row.
+            .when(has_attention && !is_busy, |d| {
+                d.child(
+                    svg()
+                        .flex_shrink_0()
+                        .path("icons/bell.svg")
+                        .size(px(12.0))
+                        .text_color(rgb(t.border_bell)),
+                )
+            })
             // 5. Worktree badge (Project style only)
             .when(
                 matches!(style, ProjectRowStyle::Project) && project.worktree_count > 0,
@@ -243,6 +304,8 @@ impl Sidebar {
                             vis_tooltip_show
                         },
                         &t,
+                        (!is_worktree_style)
+                            .then(|| (self.focus_manager.clone(), project_id.clone())),
                     )
                     .on_click(cx.listener({
                         let project_id = project_id.clone();
@@ -381,6 +444,8 @@ impl Sidebar {
         worktree_index: usize,
         is_cursor: bool,
         is_focused_project: bool,
+        marker: WorktreeMarker,
+        focused_terminal_id: Option<&str>,
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
@@ -390,7 +455,12 @@ impl Sidebar {
         let is_busy = is_closing || is_creating;
         let project_id = project.id.clone();
         let project_name = project.name.clone();
-        let parent_id = project.parent_project_id.clone().unwrap_or_default();
+        // The family the row is drawn in: none for an orphan, whose parent
+        // is gone and which stands alone.
+        let family_id = project
+            .parent_project_id
+            .clone()
+            .filter(|_| !project.is_orphan);
 
         let row = div()
             .id(ElementId::Name(
@@ -411,43 +481,6 @@ impl Sidebar {
                 d.border_l_2().border_color(rgb(t.border_active))
             })
             .when(!project.show_in_overview && !is_busy, |d| d.opacity(0.75))
-            .when(!parent_id.is_empty(), |d| {
-                let wt_id = project_id.clone();
-                let wt_name = project_name.clone();
-                let pid = parent_id.clone();
-                d.on_drag(
-                    WorktreeDrag {
-                        worktree_id: wt_id,
-                        parent_id: pid,
-                        worktree_name: wt_name,
-                    },
-                    move |drag, _position, _window, cx| {
-                        cx.new(|_| WorktreeDragView {
-                            name: drag.worktree_name.clone(),
-                        })
-                    },
-                )
-            })
-            .drag_over::<WorktreeDrag>(move |style, _, _, _| {
-                style.border_t_2().border_color(rgb(t.border_active))
-            })
-            .on_drop(cx.listener({
-                let project_id = project_id.clone();
-                let parent_id = parent_id.clone();
-                move |this, drag: &WorktreeDrag, _window, cx| {
-                    if drag.worktree_id != project_id && drag.parent_id == parent_id {
-                        this.dispatch_action_for_project(
-                            &parent_id,
-                            ActionRequest::ReorderWorktree {
-                                parent_id: parent_id.clone(),
-                                worktree_id: drag.worktree_id.clone(),
-                                new_index: worktree_index,
-                            },
-                            cx,
-                        );
-                    }
-                }
-            }))
             .on_mouse_down(
                 MouseButton::Right,
                 cx.listener({
@@ -464,6 +497,34 @@ impl Sidebar {
                     this.focus_project_from_sidebar(project_id.clone(), true, cx);
                 }
             }));
+
+        // A family member drags within its family: to reorder inside its
+        // status group, or to another status.
+        let row = match family_id {
+            Some(family_id) => self.family_drop_target(
+                row.on_drag(
+                    WorktreeDrag {
+                        worktree_id: project_id.clone(),
+                        parent_id: family_id.clone(),
+                        worktree_name: project_name.clone(),
+                        main_checkout: false,
+                    },
+                    |drag, _position, _window, cx| {
+                        cx.new(|_| WorktreeDragView {
+                            name: drag.worktree_name.clone(),
+                        })
+                    },
+                ),
+                family_id,
+                FamilyDropSpot::Row {
+                    project_id: project_id.clone(),
+                    status: project.status.clone(),
+                    worktree_index: Some(worktree_index),
+                },
+                cx,
+            ),
+            None => row,
+        };
 
         let busy_label = if is_creating {
             // Prefer git's own percentage: a clone can run for minutes, and a
@@ -484,6 +545,9 @@ impl Sidebar {
                 is_orphan: project.is_orphan,
                 is_busy,
                 busy_label,
+                marker,
+                has_attention: self.sidebar_settings(cx).worktree_attention
+                    && self.terminals_need_attention(&project.terminal_ids, focused_terminal_id),
             },
             cx,
         )
@@ -508,11 +572,19 @@ impl Sidebar {
         let project_id = project_id.to_string();
         let terminal_id = terminal_id.to_string();
 
-        // Priority: user-set custom name > non-prompt OSC title > directory fallback
-        // Also check for bell notification and cached idle/waiting state
-        let (terminal_name, has_bell, is_waiting, idle_label) = {
-            let ws = self.workspace.read(cx);
-            let project = ws.project(&project_id);
+        let ws = self.workspace.read(cx);
+        let project = ws.project(&project_id);
+        let layout = project.and_then(|project| project.layout.as_ref());
+        let pane_path = layout.and_then(|layout| layout.find_terminal_path(&terminal_id));
+        let is_start_page = layout
+            .zip(pane_path.as_deref())
+            .and_then(|(layout, path)| layout.get_at_path(path))
+            .is_some_and(|pane| pane.start_page().is_some());
+
+        let (terminal_name, has_bell, is_waiting, idle_label) = if is_start_page {
+            ("Start Page".to_owned(), false, false, None)
+        } else {
+            // User-set name > non-prompt OSC title > directory fallback.
             let terminals = self.terminals.lock();
             let terminal = terminals.get(terminal_id.as_str());
             let osc_title = terminal.and_then(|t| t.title());
@@ -525,35 +597,20 @@ impl Sidebar {
             };
             let bell = terminal.is_some_and(|t| t.has_bell());
             let waiting = terminal.is_some_and(|t| t.is_waiting_for_input());
-            let idle = if waiting {
-                terminal.map(|t| t.idle_duration_display())
-            } else {
-                None
-            };
+            let idle = terminal
+                .filter(|_| waiting)
+                .map(|t| t.idle_duration_display());
             (name, bell, waiting, idle)
         };
 
-        // Check if this terminal is being renamed
-        let is_renaming = is_renaming(
-            &self.terminal_rename,
-            &(project_id.clone(), terminal_id.clone()),
-        );
-
-        // Check if this terminal is currently focused
-        let is_focused = {
-            let ws = self.workspace.read(cx);
-            let fm = self.focus_manager.read(cx);
-            fm.focused_terminal_state().is_some_and(|ft| {
-                if let Some(proj) = ws.project(&project_id) {
-                    proj.layout
-                        .as_ref()
-                        .and_then(|l| l.find_terminal_path(&terminal_id))
-                        .is_some_and(|path| ft.project_id == project_id && ft.layout_path == path)
-                } else {
-                    false
-                }
-            })
-        };
+        let is_renaming = !is_start_page
+            && is_renaming(
+                &self.terminal_rename,
+                &(project_id.clone(), terminal_id.clone()),
+            );
+        let is_focused = pane_path
+            .as_ref()
+            .is_some_and(|path| self.focus_manager.read(cx).is_focused(&project_id, path));
 
         div()
             .id(ElementId::Name(
@@ -657,7 +714,7 @@ impl Sidebar {
                         let terminal_id = terminal_id.clone();
                         let terminal_name = terminal_name.clone();
                         move |this, _event: &ClickEvent, window, cx| {
-                            if this.check_double_click(&terminal_id) {
+                            if !is_start_page && this.check_double_click(&terminal_id) {
                                 this.start_rename(
                                     project_id.clone(),
                                     terminal_id.clone(),
@@ -699,45 +756,62 @@ impl Sidebar {
                     .gap(px(2.0))
                     .opacity(0.0)
                     .group_hover("terminal-item", |s| s.opacity(1.0))
-                    .child(
-                        // Minimize/restore button
-                        icon_button(
-                            ElementId::Name(
-                                format!("{}minimize-{}", id_prefix, terminal_id).into(),
-                            ),
-                            "icons/minimize.svg",
-                            &t,
-                        )
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|_this, _, _, cx| {
-                                cx.stop_propagation();
+                    .when(!is_start_page, |actions| {
+                        actions.child(
+                            // Minimize/restore button
+                            icon_button(
+                                ElementId::Name(
+                                    format!("{}minimize-{}", id_prefix, terminal_id).into(),
+                                ),
+                                "icons/minimize.svg",
+                                &t,
+                            )
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|_this, _, _, cx| {
+                                    cx.stop_propagation();
+                                }),
+                            )
+                            .on_click(cx.listener({
+                                let project_id = project_id.clone();
+                                let terminal_id = terminal_id.clone();
+                                move |this, _, _window, cx| {
+                                    cx.stop_propagation();
+                                    this.dispatch_action_for_project(
+                                        &project_id,
+                                        ActionRequest::ToggleMinimized {
+                                            project_id: project_id.clone(),
+                                            terminal_id: terminal_id.clone(),
+                                        },
+                                        cx,
+                                    );
+                                }
+                            }))
+                            .tooltip({
+                                let tooltip_text =
+                                    if is_minimized { "Restore" } else { "Minimize" };
+                                let sidebar = cx.entity().downgrade();
+                                let project_id = project_id.clone();
+                                let terminal_id = terminal_id.clone();
+                                move |window, cx| {
+                                    let matches = sidebar.upgrade().is_some_and(|sidebar| {
+                                        sidebar.read(cx).is_shortcut_terminal(
+                                            &project_id,
+                                            &terminal_id,
+                                            window,
+                                            cx,
+                                        )
+                                    });
+                                    okena_ui::shortcuts::action_tooltip(
+                                        tooltip_text,
+                                        matches.then_some(&MinimizeTerminal as &dyn Action),
+                                        window,
+                                        cx,
+                                    )
+                                }
                             }),
                         )
-                        .on_click(cx.listener({
-                            let project_id = project_id.clone();
-                            let terminal_id = terminal_id.clone();
-                            move |this, _, _window, cx| {
-                                cx.stop_propagation();
-                                this.dispatch_action_for_project(
-                                    &project_id,
-                                    ActionRequest::ToggleMinimized {
-                                        project_id: project_id.clone(),
-                                        terminal_id: terminal_id.clone(),
-                                    },
-                                    cx,
-                                );
-                            }
-                        }))
-                        .tooltip({
-                            let tooltip_text = if is_minimized { "Restore" } else { "Minimize" };
-                            move |_window, cx| {
-                                Tooltip::new(tooltip_text)
-                                    .action(&MinimizeTerminal as &dyn Action, None)
-                                    .build(_window, cx)
-                            }
-                        }),
-                    )
+                    })
                     .child(
                         // Fullscreen button
                         icon_button(
@@ -769,10 +843,28 @@ impl Sidebar {
                                 );
                             }
                         }))
-                        .tooltip(|_window, cx| {
-                            Tooltip::new("Fullscreen")
-                                .action(&ToggleFullscreen as &dyn Action, None)
-                                .build(_window, cx)
+                        .tooltip({
+                            let sidebar = cx.entity().downgrade();
+                            let project_id = project_id.clone();
+                            let terminal_id = terminal_id.clone();
+                            move |window, cx| {
+                                let matches = sidebar.upgrade().is_some_and(|sidebar| {
+                                    let sidebar = sidebar.read(cx);
+                                    !sidebar.focus_manager.read(cx).has_fullscreen()
+                                        && sidebar.is_shortcut_terminal(
+                                            &project_id,
+                                            &terminal_id,
+                                            window,
+                                            cx,
+                                        )
+                                });
+                                okena_ui::shortcuts::action_tooltip(
+                                    "Fullscreen",
+                                    matches.then_some(&ToggleFullscreen as &dyn Action),
+                                    window,
+                                    cx,
+                                )
+                            }
                         }),
                     ),
             )
@@ -796,7 +888,7 @@ impl Sidebar {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let t = theme(cx);
-        let is_expanded = self.is_project_expanded(&project.id, true);
+        let is_expanded = self.are_worktrees_expanded(&project.id, cx);
         let project_id = project.id.clone();
         let project_name = project.name.clone();
         let is_renaming = is_renaming(&self.project_rename, &project.id);
@@ -920,7 +1012,7 @@ impl Sidebar {
             .on_click(cx.listener({
                 let project_id = project_id.clone();
                 move |this, _, _window, cx| {
-                    this.toggle_worktrees_collapsed(&project_id);
+                    this.toggle_worktrees_collapsed(&project_id, cx);
                     cx.notify();
                     cx.stop_propagation();
                 }
@@ -1032,6 +1124,36 @@ impl Sidebar {
                     }
                 }),
             );
+
+        // With the board on, the main checkout moves from status to status
+        // like its worktrees (it has no place in the worktree order), and a
+        // member dropped on it takes its status.
+        let row = if okena_ui::board::status_board_enabled(cx) {
+            self.family_drop_target(
+                row.on_drag(
+                    WorktreeDrag {
+                        worktree_id: project_id.clone(),
+                        parent_id: project_id.clone(),
+                        worktree_name: project.name.clone(),
+                        main_checkout: true,
+                    },
+                    |drag, _position, _window, cx| {
+                        cx.new(|_| WorktreeDragView {
+                            name: drag.worktree_name.clone(),
+                        })
+                    },
+                ),
+                project_id.clone(),
+                FamilyDropSpot::Row {
+                    project_id: project_id.clone(),
+                    status: project.status.clone(),
+                    worktree_index: None,
+                },
+                cx,
+            )
+        } else {
+            row
+        };
 
         self.append_project_row_content(
             row,

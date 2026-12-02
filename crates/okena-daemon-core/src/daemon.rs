@@ -53,19 +53,23 @@ use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::net::IpAddr;
 use std::pin::Pin;
-use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
+use std::sync::{Arc, Weak};
 
 use async_channel::Receiver;
-use okena_core::api::{ApiGitStatus, ApiProcessMemory, ApiTerminalFocusRequest, ApiToast};
+use okena_core::api::{ApiGitStatus, ApiProcessMemory, ApiToast};
 use okena_core::git_poll::GitPollTrigger;
+use okena_core::ws::ClientPresentationRequest;
 use okena_hooks::{HookMonitor, HookRunner};
 use okena_remote_server::auth::AuthStore;
 use okena_remote_server::bridge::{self, BridgeReceiver};
+use okena_remote_server::claude_remote::ClaudeRemoteHub;
 use okena_remote_server::pty_broadcaster::PtyBroadcaster;
 use okena_remote_server::server::RemoteServer;
+use okena_remote_server::usage::UsageHub;
 use okena_terminal::TerminalsRegistry;
 use okena_terminal::backend::{LocalBackend, TerminalBackend, TerminalSessionTeardown};
+use okena_terminal::dtach_pool::DtachPoolLease;
 use okena_terminal::pty_manager::{PtyEvent, PtyManager};
 use okena_terminal::session_backend::{SessionBackend, reconcile_dtach_sessions};
 use okena_workspace::persistence::{self, AppSettings, LockGuard, acquire_instance_lock};
@@ -91,17 +95,22 @@ fn workspace_terminal_ids(data: &WorkspaceData) -> HashSet<String> {
         .collect()
 }
 
-/// The default profile owns the pre-profile shared dtach directory. During the
-/// migration window, preserve terminals referenced by every profile before
-/// classifying a legacy socket as orphaned. Named profiles reconcile only their
-/// isolated directories, so they need no cross-profile state.
-fn reconciliation_terminal_ids(data: &WorkspaceData) -> Option<HashSet<String>> {
-    let mut retained = workspace_terminal_ids(data);
+/// The terminals each profile's workspace holds, keyed by profile id, for
+/// dtach reconciliation. The default profile owns the pre-profile shared dtach
+/// directory: during the migration window, every profile's terminals are
+/// included, so a legacy socket is not classified as orphaned and each is
+/// tagged with its own profile. Named profiles reconcile only their isolated
+/// directories, so they list only themselves.
+fn reconciliation_terminal_owners(
+    data: &WorkspaceData,
+) -> Option<HashMap<String, HashSet<String>>> {
+    let own = workspace_terminal_ids(data);
     let Some(active_profile) = okena_core::profiles::try_current() else {
-        return Some(retained);
+        return Some(HashMap::from([("default".to_string(), own)]));
     };
+    let mut owners = HashMap::from([(active_profile.id.clone(), own)]);
     if active_profile.id != "default" {
-        return Some(retained);
+        return Some(owners);
     }
 
     let index = match okena_core::profiles::ProfileIndex::load(&active_profile.config_root) {
@@ -142,9 +151,12 @@ fn reconciliation_terminal_ids(data: &WorkspaceData) -> Option<HashSet<String>> 
                 return None;
             }
         };
-        retained.extend(workspace_terminal_ids(&profile_workspace));
+        owners.insert(
+            profile.id.clone(),
+            workspace_terminal_ids(&profile_workspace),
+        );
     }
-    Some(retained)
+    Some(owners)
 }
 
 fn kill_stale_terminal_sessions(
@@ -262,10 +274,26 @@ pub struct DaemonCore {
     settings: Arc<Mutex<AppSettings>>,
     /// GPUI-free settings/theme handler for the app-scoped remote actions.
     daemon_config: DaemonConfig,
+    /// Recomputes the PTY env (Claude account + Claude remote) on settings changes.
+    claude_pane_env: Arc<crate::claude_remote::PaneEnv>,
+    /// Open Claude dialogs for `GetState`. Weak: the hub holds a bridge sender,
+    /// and the command loop must still end once the server drops its senders.
+    claude_hub: Weak<ClaudeRemoteHub>,
+    /// Agent usage state shared with the remote server; the usage poller
+    /// (spawned in [`run`](DaemonCore::run)) publishes into it.
+    usage_hub: UsageHub,
+    /// Refresh requests from `POST /v1/usage/refresh`, drained by the poller.
+    usage_refresh_rx: mpsc::UnboundedReceiver<okena_remote_server::usage::UsageRefresh>,
+    /// This daemon's lease on the dtach session pool it shares with every other
+    /// daemon of the user (`okena_terminal::dtach_pool`). While held, no other
+    /// daemon's start-up reconciliation kills our sessions. `None` when it could
+    /// not be taken; this daemon then skipped its own reconciliation too.
+    _dtach_pool_lease: Option<DtachPoolLease>,
     /// Single-writer instance lock (§5). The daemon is the sole owner of the
     /// profile's `workspace.json` + lock; held for the daemon's lifetime so a
     /// second instance (or a classic in-process GUI) cannot clobber the profile.
     /// Released on drop at the end of [`run`](DaemonCore::run).
+    /// Declared after `_dtach_pool_lease`, so the lease goes first.
     _instance_lock: LockGuard,
     /// Graceful-shutdown trigger fired by `POST /v1/shutdown` (via the remote
     /// server's `AppState`). [`run`](DaemonCore::run) awaits it and returns,
@@ -318,10 +346,25 @@ impl DaemonCore {
         // successfully reloading authoritative state, before starting a PTY
         // manager. This closes the crash window where workspace state no longer
         // owns a terminal but its persistent dtach process tree survived.
+        //
+        // The dtach pool is shared with every other daemon of this user, so take
+        // our lease on it first: from here on no other daemon's reconciliation
+        // treats our sessions as orphans, and ours stands down while another
+        // daemon holds one.
+        let dtach_pool_lease = match DtachPoolLease::acquire() {
+            Ok(lease) => Some(lease),
+            Err(error) => {
+                log::warn!(
+                    "Could not take a dtach pool lease; skipping dtach reconciliation: {error}"
+                );
+                None
+            }
+        };
         if workspace_revalidated
-            && let Some(retained_terminal_ids) = reconciliation_terminal_ids(&params.workspace_data)
+            && let Some(lease) = dtach_pool_lease.as_ref()
+            && let Some(terminal_owners) = reconciliation_terminal_owners(&params.workspace_data)
         {
-            reconcile_dtach_sessions(&retained_terminal_ids);
+            reconcile_dtach_sessions(lease, &terminal_owners);
         }
 
         // ── 1. Multi-thread tokio runtime backing the reactor ────────────────
@@ -340,9 +383,11 @@ impl DaemonCore {
         // right account — the same override the GUI's `sync_claude_pty_env`
         // applies, computed by the gpui-free `okena_workspace::claude_env` from
         // the daemon's own settings (the GUI's `ExtensionSettingsStore` is gpui).
-        pty_manager.set_extra_env(okena_workspace::claude_env::claude_pty_env_for_settings(
-            &params.settings,
-        ));
+        // With the AI proxy enabled, new shells also get its ANTHROPIC_BASE_URL;
+        // Claude remote's preload env rides along when that setting is on.
+        let claude_pane_env = Arc::new(crate::claude_remote::PaneEnv::resolve());
+        pty_manager.set_launch_environment(claude_pane_env.launch_environment(&params.settings));
+        pty_manager.set_pane_memory_limits(params.settings.pane_memory.clone());
         let broadcaster = Arc::new(PtyBroadcaster::new());
         pty_manager.set_output_sink(broadcaster.clone());
         let terminals: TerminalsRegistry = Arc::new(Mutex::new(HashMap::new()));
@@ -374,6 +419,11 @@ impl DaemonCore {
             handle.clone(),
         ));
 
+        // Agent usage hub, seeded from the settings so clients connecting
+        // before the poller's first pass already see which providers are on.
+        let (usage_hub, usage_refresh_rx) =
+            UsageHub::new(crate::usage_poll::initial_usage(&params.settings));
+
         // ── 4. Settings + config ─────────────────────────────────────────────
         // The GitHub poller reads Settings' enterprise hosts process-wide;
         // `DaemonConfig` keeps them current from here on.
@@ -401,6 +451,9 @@ impl DaemonCore {
         // `AppSettings`. Terminals created before this point would silently get
         // alacritty's 10 000-line default, so set it before any PTY spawns.
         okena_terminal::terminal::set_process_scrollback_lines(settings.lock().scrollback_lines);
+
+        // The proxy outlives daemons; this starts it only if none is running.
+        crate::ai_proxy::start_if_enabled(&settings, &backend, &claude_pane_env, &handle);
 
         // Retire hook terminals that piled up before eviction existed (or under
         // an older build). Their PTYs did not survive the restart, so this only
@@ -441,8 +494,8 @@ impl DaemonCore {
         // producer; each connected client subscribes a receiver. Capacity bounds
         // the per-client backlog — a lagging client drops non-critical toasts.
         let toast_tx = Arc::new(tokio::sync::broadcast::channel::<ApiToast>(64).0);
-        let terminal_focus_tx =
-            Arc::new(tokio::sync::broadcast::channel::<ApiTerminalFocusRequest>(64).0);
+        let presentation_tx =
+            Arc::new(tokio::sync::broadcast::channel::<ClientPresentationRequest>(64).0);
         let auth_store = Arc::new(AuthStore::new());
         let remote_subscribed_terminals = Arc::new(std::sync::RwLock::new(HashMap::new()));
         let remote_visible_projects = Arc::new(std::sync::RwLock::new(HashMap::new()));
@@ -459,8 +512,11 @@ impl DaemonCore {
         // ── 6. Start the remote server ───────────────────────────────────────
         // It owns its OWN internal tokio runtime and talks to us only via the
         // channels above; that is fine — the daemon's runtime drives the reactor.
+        let claude_hub = ClaudeRemoteHub::new(bridge_tx.clone(), state_version.clone());
+        let command_loop_claude_hub = Arc::downgrade(&claude_hub);
         let remote_server = RemoteServer::start(
             bridge_tx,
+            claude_hub,
             auth_store.clone(),
             broadcaster.clone(),
             state_version.clone(),
@@ -468,7 +524,7 @@ impl DaemonCore {
             git_status_tx.clone(),
             process_memory_tx.clone(),
             toast_tx.clone(),
-            terminal_focus_tx,
+            presentation_tx,
             remote_subscribed_terminals.clone(),
             remote_visible_projects.clone(),
             Some(git_poll_trigger_tx.clone()),
@@ -478,6 +534,7 @@ impl DaemonCore {
             params.ui_owned,
             params.tls_enabled,
             env!("CARGO_PKG_VERSION"),
+            usage_hub.clone(),
         )?;
 
         // ── 7. Print pairing info to stdout ──────────────────────────────────
@@ -516,6 +573,11 @@ impl DaemonCore {
             git_poll_trigger_rx,
             settings,
             daemon_config,
+            claude_pane_env,
+            claude_hub: command_loop_claude_hub,
+            usage_hub,
+            usage_refresh_rx,
+            _dtach_pool_lease: dtach_pool_lease,
             _instance_lock: instance_lock,
             shutdown_requested,
         })
@@ -549,9 +611,17 @@ impl DaemonCore {
             git_poll_trigger_rx,
             settings,
             daemon_config,
+            claude_pane_env,
+            claude_hub,
+            usage_hub,
+            usage_refresh_rx,
             // Bound (not `..`) so the lock is held until the end of `run`, then
             // released on drop after the server is stopped.
             _instance_lock,
+            // Bound after `_instance_lock`, so it drops first: a successor that
+            // takes the freed instance lock never sees our lease and skips its
+            // reconciliation for nothing.
+            _dtach_pool_lease,
             shutdown_requested,
         } = self;
         let handle = runtime.handle().clone();
@@ -608,14 +678,24 @@ impl DaemonCore {
                 reactor.hook_monitor.clone(),
                 reactor.state_version.clone(),
             ));
+            let (git_index_change_tx, git_index_change_rx) = mpsc::unbounded_channel();
             tokio::task::spawn_local(crate::git_poll::run_git_poll(
                 reactor.workspace.clone(),
                 git_status_tx.clone(),
-                reactor.state_version.clone(),
                 reactor.workspace_tick.clone(),
                 remote_subscribed_terminals.clone(),
                 remote_visible_projects.clone(),
                 git_poll_trigger_rx,
+                crate::git_poll::GitChangeSignals {
+                    terminals: terminals.clone(),
+                    index_change_rx: git_index_change_rx,
+                },
+            ));
+            let ai_proxy_poll = claude_pane_env.ai_proxy().clone();
+            tokio::task::spawn_local(crate::ai_proxy::run_accounts_poll(
+                ai_proxy_poll.clone(),
+                settings.clone(),
+                usage_hub.clone(),
             ));
             tokio::task::spawn_local(crate::agent_usage::run_agent_usage_poll(
                 agent_usage.clone(),
@@ -635,6 +715,19 @@ impl DaemonCore {
                 remote_subscribed_terminals,
                 remote_visible_projects,
                 git_poll_trigger_tx.clone(),
+                git_index_change_tx,
+            ));
+            tokio::task::spawn_local(crate::claude_remote::run_preload_refresh(
+                claude_pane_env.clone(),
+                settings.clone(),
+            ));
+            // Claude Code / Codex usage for the remote API (`/v1/usage`) and
+            // the `usage_changed` WS push. Reads the extension toggles from
+            // the daemon's settings.
+            tokio::task::spawn_local(crate::usage_poll::run_usage_poll(
+                settings.clone(),
+                usage_hub,
+                usage_refresh_rx,
             ));
             // Forward the daemon's HookMonitor toasts to clients. The daemon has
             // no surface; this drains its pending toasts and broadcasts them over
@@ -703,9 +796,19 @@ impl DaemonCore {
             // to run in the GUI, which no longer owns any of these projects.
             tokio::task::spawn_local(crate::worktree_stale_sweep::run_worktree_stale_sweep(
                 reactor.workspace.clone(),
+                backend.clone(),
+                terminals.clone(),
                 reactor.workspace_tick.clone(),
                 reactor.hook_runner.clone(),
                 reactor.hook_monitor.clone(),
+            ));
+            // Track worktrees created outside Okena (a terminal, Claude Code).
+            tokio::task::spawn_local(crate::worktree_discovery::run_worktree_discovery(
+                reactor.workspace.clone(),
+                reactor.workspace_tick.clone(),
+                reactor.hook_runner.clone(),
+                reactor.hook_monitor.clone(),
+                settings.clone(),
             ));
 
             // The command loop is the "main" task; it runs until the bridge
@@ -731,6 +834,10 @@ impl DaemonCore {
                 agent_usage.clone(),
                 extension_host,
                 Some(self_bridge),
+                claude_pane_env,
+                claude_hub,
+                ai_proxy_poll,
+                crate::command_loop::inspect_docker_compose_containers,
             );
             tokio::pin!(cmd);
             let interrupted = tokio::select! {
@@ -782,8 +889,9 @@ impl DaemonCore {
             || {
                 // Shutdown only needs the queue to drain; per-terminal session
                 // verification is the destructive paths' concern.
-                if !shutdown_pty_manager
+                if shutdown_pty_manager
                     .flush_teardown_with_timeout(std::time::Duration::from_secs(5), &[])
+                    .is_err()
                 {
                     log::warn!("terminal teardown still owns a process at daemon shutdown");
                 }
@@ -917,15 +1025,16 @@ mod shutdown_tests {
             path: "/tmp".to_string(),
             layout: Some(okena_state::LayoutNode::Terminal {
                 terminal_id: Some("layout".to_string()),
+                start_page: None,
                 pending_agent_resume: None,
                 minimized: false,
                 detached: false,
                 shell_type: Default::default(),
                 zoom_level: 1.0,
                 agent: false,
-                show_name_when_inactive: false,
             }),
             terminal_names: HashMap::new(),
+            status: None,
             hidden_terminals: HashMap::new(),
             worktree_info: None,
             worktree_ids: Vec::new(),
@@ -1043,6 +1152,7 @@ mod shutdown_tests {
             path: "/tmp".to_string(),
             layout: None,
             terminal_names: HashMap::new(),
+            status: None,
             hidden_terminals: HashMap::new(),
             worktree_info: None,
             worktree_ids: Vec::new(),
@@ -1139,15 +1249,16 @@ mod shutdown_tests {
             path: "/tmp".to_string(),
             layout: Some(okena_state::LayoutNode::Terminal {
                 terminal_id: Some("ordinary".to_string()),
+                start_page: None,
                 pending_agent_resume: None,
                 minimized: false,
                 detached: false,
                 shell_type: ShellType::Default,
                 zoom_level: 1.0,
                 agent: false,
-                show_name_when_inactive: false,
             }),
             terminal_names: HashMap::new(),
+            status: None,
             hidden_terminals: HashMap::new(),
             worktree_info: None,
             worktree_ids: Vec::new(),

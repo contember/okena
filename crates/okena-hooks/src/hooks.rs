@@ -48,6 +48,7 @@ pub struct HookActionPlan {
     hook_type: &'static str,
     project_name: String,
     project_id: String,
+    root_project_id: String,
     keep_alive: bool,
 }
 
@@ -65,6 +66,7 @@ pub fn execute_hook_action_plan(
         &plan.project_name,
         runner,
         &plan.project_id,
+        &plan.root_project_id,
         plan.keep_alive,
     )
 }
@@ -118,6 +120,7 @@ impl PreparedHookTerminal {
 impl HookRunner {
     /// Create a PTY-backed terminal for a hook command.
     /// Returns (terminal_id, full_cmd). The terminal is registered in the TerminalsRegistry.
+    /// `root_project_id` selects the AI routing policy; a worktree hook passes its main project.
     ///
     /// When `keep_alive` is true, the terminal starts a regular interactive shell and
     /// types the command into it — the shell stays alive after the command finishes.
@@ -128,6 +131,7 @@ impl HookRunner {
         command: &str,
         env_vars: &HashMap<String, String>,
         project_path: &str,
+        root_project_id: &str,
         keep_alive: bool,
     ) -> Result<(String, String), String> {
         // Store an independently rerunnable command, including persistent env setup.
@@ -145,8 +149,9 @@ impl HookRunner {
             // Use sh -c so the PTY exits when the command completes.
             ShellType::for_command(full_cmd.clone())
         };
-        let plan =
-            TerminalLaunchPlan::for_shell(shell).with_environment(safe_hook_environment(env_vars));
+        let plan = TerminalLaunchPlan::for_shell(shell)
+            .for_project(root_project_id)
+            .with_environment(safe_hook_environment(env_vars));
         let terminal_id = self
             .backend
             .create_terminal_with_plan(cwd, &plan)
@@ -206,6 +211,7 @@ pub fn prepare_project_open_hook(
     terminal_id: String,
     project_hooks: &HooksConfig,
     project_id: &str,
+    root_project_id: &str,
     project_name: &str,
     project_path: &str,
     folder_id: Option<&str>,
@@ -227,6 +233,7 @@ pub fn prepare_project_open_hook(
         project_path.to_string()
     };
     let launch_plan = TerminalLaunchPlan::for_shell(keep_alive_hook_shell(&full_command))
+        .for_project(root_project_id)
         .with_environment(safe_hook_environment(&env_vars));
     Some(PreparedHookTerminal {
         result: HookTerminalResult {
@@ -368,7 +375,7 @@ fn safe_hook_environment(env_vars: &HashMap<String, String>) -> Vec<(String, Str
 fn rerunnable_hook_command(command: &str, env_vars: &HashMap<String, String>) -> String {
     #[cfg(windows)]
     {
-        return windows_encoded_hook_command(command, env_vars);
+        windows_encoded_hook_command(command, env_vars)
     }
     #[cfg(not(windows))]
     {
@@ -481,6 +488,7 @@ fn run_hook_actions(
     project_name: &str,
     runner: Option<&HookRunner>,
     project_id: &str,
+    root_project_id: &str,
     keep_alive: bool,
 ) -> HookActionOutcome {
     let actions = parse_hook_actions(command);
@@ -498,6 +506,7 @@ fn run_hook_actions(
                     project_name,
                     runner,
                     project_id,
+                    root_project_id,
                     keep_alive,
                 ) {
                     hook_results.push(result);
@@ -564,6 +573,7 @@ fn run_hook(
     project_name: &str,
     runner: Option<&HookRunner>,
     project_id: &str,
+    root_project_id: &str,
     keep_alive: bool,
 ) -> Option<HookTerminalResult> {
     // PTY path: create a real terminal so output is visible in the service panel
@@ -579,7 +589,13 @@ fn run_hook(
             project_path.clone()
         };
 
-        match runner.create_hook_terminal(&command, &env_vars, &project_path, keep_alive) {
+        match runner.create_hook_terminal(
+            &command,
+            &env_vars,
+            &project_path,
+            root_project_id,
+            keep_alive,
+        ) {
             Ok((terminal_id, full_cmd)) => {
                 // exec_id not needed — PTY hooks are finished via finish_by_terminal_id
                 let _ = monitor.map(|m| {
@@ -678,6 +694,7 @@ fn run_hook_sync(
     project_name: &str,
     runner: Option<&HookRunner>,
     project_id: &str,
+    root_project_id: &str,
 ) -> Result<Option<HookTerminalResult>, String> {
     // PTY path: requires both runner and monitor (monitor provides the exit waiter channel).
     // If runner exists but monitor is missing, fall through to headless execution.
@@ -694,8 +711,13 @@ fn run_hook_sync(
         };
 
         let exit_reservation = monitor.reserve_exit_waiter();
-        let (terminal_id, full_cmd) =
-            runner.create_hook_terminal(command, &env_vars, &project_path, false)?;
+        let (terminal_id, full_cmd) = runner.create_hook_terminal(
+            command,
+            &env_vars,
+            &project_path,
+            root_project_id,
+            false,
+        )?;
 
         // exec_id not needed — PTY hooks are finished via finish_by_terminal_id
         let _ = monitor.record_start(hook_type, command, project_name, Some(terminal_id.clone()));
@@ -822,6 +844,7 @@ fn project_env(
 pub fn fire_on_project_open(
     project_hooks: &HooksConfig,
     project_id: &str,
+    root_project_id: &str,
     project_name: &str,
     project_path: &str,
     folder_id: Option<&str>,
@@ -850,6 +873,7 @@ pub fn fire_on_project_open(
             project_name,
             runner,
             project_id,
+            root_project_id,
             true,
         ) {
             return vec![result];
@@ -893,6 +917,7 @@ pub fn fire_on_project_close(
             project_name,
             None,
             project_id,
+            project_id,
             true,
         );
     }
@@ -931,6 +956,7 @@ pub fn fire_on_project_close_headless_sync(
         project_name,
         None,
         project_id,
+        project_id,
     )?;
     Ok(())
 }
@@ -941,6 +967,7 @@ pub fn fire_on_project_close_headless_sync(
 pub fn fire_on_worktree_create(
     project_hooks: &HooksConfig,
     project_id: &str,
+    root_project_id: &str,
     project_name: &str,
     project_path: &str,
     branch: &str,
@@ -968,6 +995,7 @@ pub fn fire_on_worktree_create(
             project_name,
             runner,
             project_id,
+            root_project_id,
             true,
         ) {
             return vec![result];
@@ -1014,6 +1042,7 @@ pub fn fire_on_worktree_close_with_services(
             project_name,
             None,
             project_id,
+            project_id,
             true,
         );
     }
@@ -1056,6 +1085,7 @@ pub fn fire_on_worktree_close_headless_sync(
         project_name,
         None,
         project_id,
+        project_id,
     )?;
     Ok(())
 }
@@ -1095,7 +1125,7 @@ fn run_hook_sync_bare(
     command: &str,
     env_vars: HashMap<String, String>,
 ) -> Result<Option<HookTerminalResult>, String> {
-    run_hook_sync(command, env_vars, None, "", "", None, "")
+    run_hook_sync(command, env_vars, None, "", "", None, "", "")
 }
 
 /// Build extended environment for merge/worktree-remove hooks.
@@ -1127,6 +1157,7 @@ pub fn fire_pre_merge(
     project_hooks: &HooksConfig,
     global_hooks: &HooksConfig,
     project_id: &str,
+    root_project_id: &str,
     project_name: &str,
     project_path: &str,
     branch: &str,
@@ -1157,6 +1188,7 @@ pub fn fire_pre_merge(
             project_name,
             runner,
             project_id,
+            root_project_id,
         );
     }
     Ok(None)
@@ -1167,6 +1199,7 @@ pub fn fire_post_merge(
     project_hooks: &HooksConfig,
     global_hooks: &HooksConfig,
     project_id: &str,
+    root_project_id: &str,
     project_name: &str,
     project_path: &str,
     branch: &str,
@@ -1197,6 +1230,7 @@ pub fn fire_post_merge(
             project_name,
             runner,
             project_id,
+            root_project_id,
             true,
         ) {
             return vec![result];
@@ -1242,6 +1276,7 @@ pub fn fire_post_merge_headless_sync(
         project_name,
         None,
         project_id,
+        project_id,
     )?;
     Ok(())
 }
@@ -1251,6 +1286,7 @@ pub fn fire_before_worktree_remove(
     project_hooks: &HooksConfig,
     global_hooks: &HooksConfig,
     project_id: &str,
+    root_project_id: &str,
     project_name: &str,
     project_path: &str,
     branch: &str,
@@ -1282,6 +1318,7 @@ pub fn fire_before_worktree_remove(
             project_name,
             runner,
             project_id,
+            root_project_id,
         );
     }
     Ok(None)
@@ -1294,6 +1331,7 @@ pub fn fire_before_worktree_remove_async(
     project_hooks: &HooksConfig,
     global_hooks: &HooksConfig,
     project_id: &str,
+    root_project_id: &str,
     project_name: &str,
     project_path: &str,
     branch: &str,
@@ -1325,6 +1363,7 @@ pub fn fire_before_worktree_remove_async(
             project_name,
             runner,
             project_id,
+            root_project_id,
             false,
         ) {
             return vec![result];
@@ -1339,6 +1378,7 @@ pub fn plan_on_rebase_conflict(
     project_hooks: &HooksConfig,
     global_hooks: &HooksConfig,
     project_id: &str,
+    root_project_id: &str,
     project_name: &str,
     project_path: &str,
     branch: &str,
@@ -1372,6 +1412,7 @@ pub fn plan_on_rebase_conflict(
             hook_type: "on_rebase_conflict",
             project_name: project_name.to_string(),
             project_id: project_id.to_string(),
+            root_project_id: root_project_id.to_string(),
             keep_alive: true,
         });
     }
@@ -1384,6 +1425,7 @@ pub fn fire_on_rebase_conflict(
     project_hooks: &HooksConfig,
     global_hooks: &HooksConfig,
     project_id: &str,
+    root_project_id: &str,
     project_name: &str,
     project_path: &str,
     branch: &str,
@@ -1399,6 +1441,7 @@ pub fn fire_on_rebase_conflict(
         project_hooks,
         global_hooks,
         project_id,
+        root_project_id,
         project_name,
         project_path,
         branch,
@@ -1420,6 +1463,7 @@ pub fn fire_on_dirty_worktree_close(
     project_hooks: &HooksConfig,
     global_hooks: &HooksConfig,
     project_id: &str,
+    root_project_id: &str,
     project_name: &str,
     project_path: &str,
     branch: &str,
@@ -1449,6 +1493,7 @@ pub fn fire_on_dirty_worktree_close(
             project_name,
             runner,
             project_id,
+            root_project_id,
             true,
         );
     }
@@ -1497,6 +1542,7 @@ pub fn fire_on_dirty_worktree_close_headless(
             project_name,
             None,
             project_id,
+            project_id,
         )?;
     }
     Ok(())
@@ -1507,6 +1553,7 @@ pub fn fire_worktree_removed(
     project_hooks: &HooksConfig,
     global_hooks: &HooksConfig,
     project_id: &str,
+    root_project_id: &str,
     project_name: &str,
     project_path: &str,
     branch: &str,
@@ -1538,6 +1585,7 @@ pub fn fire_worktree_removed(
             project_name,
             runner,
             project_id,
+            root_project_id,
             true,
         ) {
             return vec![result];
@@ -1588,11 +1636,12 @@ pub fn apply_on_create(
     ShellType::for_command(script)
 }
 
-/// Separator that chains two startup commands for `shell` (`; ` for POSIX
-/// shells and PowerShell, ` & ` for cmd). Exposed so callers that need to run
-/// something *after* the user's `on_create` hook — e.g. resuming an agent
-/// session — can compose one command string for [`terminal_launch_plan`]
-/// instead of duplicating the per-dialect separator.
+/// Separator that chains two startup commands for `shell` (a newline for
+/// POSIX shells, `; ` for PowerShell and WSL, ` & ` for cmd). Exposed so
+/// callers that need to run something *after* the user's `on_create` hook —
+/// e.g. resuming an agent session or a Start Page button — can compose one
+/// command string for [`terminal_launch_plan`] instead of duplicating the
+/// per-dialect separator.
 pub fn startup_command_separator(shell: &ShellType) -> &'static str {
     terminal_launch_parts(shell).3
 }
@@ -1604,7 +1653,10 @@ pub fn terminal_launch_plan(
     on_create: Option<&str>,
     env_vars: &HashMap<String, String>,
 ) -> TerminalLaunchPlan {
-    if shell_wrapper.is_none() && on_create.is_none() {
+    // A direct program owns the pane: no hook or wrapper runs in front of it.
+    if (shell_wrapper.is_none() && on_create.is_none())
+        || matches!(shell, ShellType::Program { .. })
+    {
         return TerminalLaunchPlan::for_shell(shell);
     }
 
@@ -1628,24 +1680,23 @@ pub fn terminal_launch_plan(
             args: command_args,
         }),
         environment: safe_hook_environment(env_vars),
+        project_id: None,
     }
 }
 
 fn terminal_launch_parts(shell: &ShellType) -> (String, Vec<String>, String, &'static str, bool) {
     #[cfg(windows)]
     match shell {
-        ShellType::Cmd | ShellType::Default => {
-            return (
-                "cmd.exe".to_string(),
-                vec!["/D".to_string(), "/S".to_string(), "/C".to_string()],
-                "cmd.exe /K".to_string(),
-                " & ",
-                true,
-            );
-        }
+        ShellType::Cmd | ShellType::Default => (
+            "cmd.exe".to_string(),
+            vec!["/D".to_string(), "/S".to_string(), "/C".to_string()],
+            "cmd.exe /K".to_string(),
+            " & ",
+            true,
+        ),
         ShellType::PowerShell { core } => {
             let program = if *core { "pwsh.exe" } else { "powershell.exe" };
-            return (
+            (
                 program.to_string(),
                 vec![
                     "-NoLogo".to_string(),
@@ -1655,34 +1706,34 @@ fn terminal_launch_parts(shell: &ShellType) -> (String, Vec<String>, String, &'s
                 format!("{program} -NoLogo -NoExit"),
                 "; ",
                 false,
-            );
+            )
         }
-        ShellType::Wsl { .. } => {
-            return (
-                "sh".to_string(),
-                vec!["-lc".to_string()],
-                "exec \"${SHELL:-sh}\"".to_string(),
-                "; ",
-                true,
-            );
-        }
-        ShellType::Custom { path, args } => {
+        ShellType::Wsl { .. } => (
+            "sh".to_string(),
+            vec!["-lc".to_string()],
+            "exec \"${SHELL:-sh}\"".to_string(),
+            "; ",
+            true,
+        ),
+        ShellType::Custom { path, args } | ShellType::Program { path, args } => {
             let mut command_args = args.clone();
             command_args.push("-ic".to_string());
-            return (
+            (
                 path.clone(),
                 command_args,
                 format!("exec {}", shell.to_command_string()),
                 "; ",
                 true,
-            );
+            )
         }
     }
 
     #[cfg(not(windows))]
     {
         let (program, mut args) = match shell {
-            ShellType::Custom { path, args } => (path.clone(), args.clone()),
+            ShellType::Custom { path, args } | ShellType::Program { path, args } => {
+                (path.clone(), args.clone())
+            }
             ShellType::Default => (
                 std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".to_string()),
                 Vec::new(),
@@ -1693,7 +1744,9 @@ fn terminal_launch_parts(shell: &ShellType) -> (String, Vec<String>, String, &'s
             program,
             args,
             format!("exec {}", shell.to_command_string()),
-            "; ",
+            // A newline, not `; `: a trailing `# comment` or `&` in the
+            // previous command must not swallow or break the next one.
+            "\n",
             true,
         )
     }
@@ -1758,6 +1811,7 @@ pub fn fire_terminal_on_close_with_services(
             "terminal.on_close",
             project_name,
             None,
+            project_id,
             project_id,
             true,
         );
@@ -1844,6 +1898,45 @@ mod tests {
     use super::*;
     use okena_state::WorktreeHooks;
 
+    /// A startup command ending in a comment or `&` must still hand off to
+    /// the interactive shell instead of swallowing or breaking the handoff.
+    #[cfg(unix)]
+    #[test]
+    fn posix_startup_command_with_comment_or_background_reaches_the_shell() {
+        use std::io::Write;
+        use std::process::Stdio;
+
+        let shell = ShellType::Custom {
+            path: "/bin/bash".into(),
+            args: vec!["--noprofile".into(), "--norc".into()],
+        };
+        let separator = startup_command_separator(&shell);
+        for command in ["echo started # note", "true &"] {
+            let composed = format!("echo hook{separator}{command}");
+            let plan = terminal_launch_plan(shell.clone(), None, Some(&composed), &HashMap::new());
+            let launch = plan.initial_command.expect("hook launch");
+            let mut child = std::process::Command::new(&launch.program)
+                .args(&launch.args)
+                .env_remove("ENV")
+                .env_remove("BASH_ENV")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .expect("start bash");
+            child
+                .stdin
+                .take()
+                .unwrap()
+                .write_all(b"echo handoff-reached\nexit\n")
+                .unwrap();
+            let output = child.wait_with_output().unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(stdout.starts_with("hook\n"), "{command}: {output:?}");
+            assert!(stdout.contains("handoff-reached"), "{command}: {output:?}");
+        }
+    }
+
     #[test]
     fn run_hook_sync_returns_ok_for_true() {
         let result = run_hook_sync_bare("true", HashMap::new());
@@ -1869,18 +1962,39 @@ mod tests {
         let terminals: TerminalsRegistry = Default::default();
         let runner = HookRunner::new(backend, terminals.clone());
         let event_monitor = monitor.clone();
+        let event_transport = pty_manager.clone();
+        let drain = events.clone();
         let event_thread = std::thread::spawn(move || {
-            loop {
-                if let PtyEvent::Exit {
-                    terminal_id,
-                    exit_code,
-                    ..
-                } = events.recv_blocking().expect("receive hook PTY event")
-                {
-                    event_monitor.notify_exit(&terminal_id, exit_code);
-                    return terminal_id;
+            let mut terminal = None;
+            while let Ok(event) = drain.recv_blocking() {
+                match event {
+                    PtyEvent::Data {
+                        terminal_id, data, ..
+                    } => {
+                        // The hook fixture has no daemon PTY loop. Use a real
+                        // emulator to handle terminal queries in its place.
+                        terminal
+                            .get_or_insert_with(|| {
+                                Terminal::new(
+                                    terminal_id,
+                                    TerminalSize::default(),
+                                    event_transport.clone(),
+                                    ".".into(),
+                                )
+                            })
+                            .process_output(&data);
+                    }
+                    PtyEvent::Exit {
+                        terminal_id,
+                        exit_code,
+                        ..
+                    } => {
+                        event_monitor.notify_exit(&terminal_id, exit_code);
+                        return Some(terminal_id);
+                    }
                 }
             }
+            None
         });
 
         let result = run_hook_sync(
@@ -1891,8 +2005,13 @@ mod tests {
             "Project",
             Some(&runner),
             "p1",
+            "p1",
         );
-        let terminal_id = event_thread.join().expect("event thread joins");
+        events.close();
+        let terminal_id = event_thread
+            .join()
+            .expect("event thread joins")
+            .expect("hook reports its PTY exit");
 
         assert!(matches!(result, Err(message) if message == "Hook failed (exit 7)"));
         assert!(!terminals.lock().contains_key(&terminal_id));
@@ -1996,6 +2115,7 @@ mod tests {
             "proj",
             None,
             "proj-id",
+            "proj-id",
             true,
         );
         assert_eq!(terminal_actions.len(), 1);
@@ -2015,6 +2135,7 @@ mod tests {
         let plan = plan_on_rebase_conflict(
             &hooks,
             &HooksConfig::default(),
+            "p1",
             "p1",
             "Project",
             ".",
@@ -2094,6 +2215,136 @@ mod tests {
         assert_eq!(history.len(), 1);
         assert!(history[0].terminal_id.is_none());
         assert!(matches!(history[0].status, HookStatus::Succeeded { .. }));
+    }
+
+    #[derive(Default)]
+    struct PlanRecordingBackend {
+        plans: parking_lot::Mutex<Vec<TerminalLaunchPlan>>,
+    }
+
+    struct NullTransport;
+
+    impl okena_terminal::terminal::TerminalTransport for NullTransport {
+        fn send_input(&self, _terminal_id: &str, _data: &[u8]) {}
+
+        fn resize(&self, _terminal_id: &str, _cols: u16, _rows: u16) {}
+
+        fn uses_mouse_backend(&self) -> bool {
+            false
+        }
+    }
+
+    impl TerminalBackend for PlanRecordingBackend {
+        fn transport(&self) -> Arc<dyn okena_terminal::terminal::TerminalTransport> {
+            Arc::new(NullTransport)
+        }
+
+        fn create_terminal(
+            &self,
+            _cwd: &str,
+            _shell: Option<&ShellType>,
+        ) -> anyhow::Result<String> {
+            unreachable!("hook terminals launch through a plan")
+        }
+
+        fn create_terminal_with_plan(
+            &self,
+            _cwd: &str,
+            plan: &TerminalLaunchPlan,
+        ) -> anyhow::Result<String> {
+            let mut plans = self.plans.lock();
+            plans.push(plan.clone());
+            Ok(format!("hook-{}", plans.len()))
+        }
+
+        fn reconnect_terminal(
+            &self,
+            _terminal_id: &str,
+            _cwd: &str,
+            _shell: Option<&ShellType>,
+        ) -> anyhow::Result<String> {
+            unreachable!("hook tests do not reconnect terminals")
+        }
+
+        fn kill(&self, _terminal_id: &str) {}
+
+        fn capture_buffer(&self, _terminal_id: &str) -> Option<std::path::PathBuf> {
+            None
+        }
+
+        fn supports_buffer_capture(&self) -> bool {
+            false
+        }
+
+        fn is_remote(&self) -> bool {
+            false
+        }
+
+        fn get_shell_pid(&self, _terminal_id: &str) -> Option<u32> {
+            None
+        }
+
+        fn get_service_pids(&self, _terminal_id: &str) -> Vec<u32> {
+            Vec::new()
+        }
+    }
+
+    #[test]
+    fn worktree_hook_terminals_launch_under_the_main_project() {
+        let hooks = HooksConfig {
+            worktree: WorktreeHooks {
+                on_create: Some("true".into()),
+                on_rebase_conflict: Some("true".into()),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let backend = Arc::new(PlanRecordingBackend::default());
+        let runner = HookRunner::new(backend.clone(), Default::default());
+
+        let created = fire_on_worktree_create(
+            &hooks,
+            "worktree",
+            "main",
+            "feature",
+            ".",
+            "feature",
+            None,
+            None,
+            &HooksConfig::default(),
+            Some(&runner),
+            None,
+        );
+        let plan = plan_on_rebase_conflict(
+            &hooks,
+            &HooksConfig::default(),
+            "worktree",
+            "main",
+            "feature",
+            ".",
+            "feature",
+            "main",
+            ".",
+            "conflict",
+            None,
+            None,
+        )
+        .unwrap();
+        let (_, conflict) = execute_hook_action_plan(plan, None, Some(&runner));
+
+        assert_eq!(created[0].project_id, "worktree");
+        assert_eq!(conflict[0].project_id, "worktree");
+        let plans = backend.plans.lock();
+        assert_eq!(plans.len(), 2);
+        assert!(
+            plans
+                .iter()
+                .all(|plan| plan.project_id.as_deref() == Some("main"))
+        );
+        assert!(plans.iter().all(|plan| {
+            plan.environment
+                .contains(&("OKENA_PROJECT_ID".to_string(), "worktree".to_string()))
+        }));
     }
 
     #[test]
@@ -2333,6 +2584,23 @@ mod tests {
         }
     }
 
+    #[test]
+    fn direct_program_skips_create_hook_and_shell_wrapper() {
+        let program = ShellType::Program {
+            path: "codex".into(),
+            args: vec!["--no-daemon".into()],
+        };
+        let env = HashMap::from([("OKENA_PROJECT_ID".to_string(), "p".to_string())]);
+        let plan = terminal_launch_plan(
+            program.clone(),
+            Some("wrap {shell}"),
+            Some("echo ready"),
+            &env,
+        );
+
+        assert_eq!(plan, TerminalLaunchPlan::for_shell(program));
+    }
+
     #[cfg(windows)]
     #[test]
     fn cmd_on_create_uses_cmd_handoff_without_posix_exec() {
@@ -2376,10 +2644,9 @@ mod tests {
         let bytes = base64::engine::general_purpose::STANDARD
             .decode(encoded)
             .expect("base64 command");
-        let utf16: Vec<u16> = bytes
-            .chunks_exact(2)
-            .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
-            .collect();
+        let (pairs, remainder) = bytes.as_chunks::<2>();
+        assert!(remainder.is_empty());
+        let utf16: Vec<u16> = pairs.iter().copied().map(u16::from_le_bytes).collect();
         let script = String::from_utf16(&utf16).expect("UTF-16LE command");
 
         assert!(!script.contains(hostile));

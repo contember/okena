@@ -518,7 +518,7 @@ impl FileRenderer {
             );
         }
         container
-            .on_scroll_wheel(cx.listener(|this, event: &ScrollWheelEvent, _, cx| {
+            .on_scroll(cx.listener(|this, event: &ScrollEvent, _, cx| {
                 let delta = event.delta.pixel_delta(px(17.0));
                 let dx = f32::from(delta.x);
                 let dy = f32::from(delta.y);
@@ -846,7 +846,7 @@ fn decode_gif_frames(bytes: &[u8], budget: u64) -> Result<Vec<image::Frame>, Str
             );
             break;
         }
-        for pixel in buffer.chunks_exact_mut(4) {
+        for pixel in buffer.as_chunks_mut::<4>().0 {
             pixel.swap(0, 2);
         }
         frames.push(frame);

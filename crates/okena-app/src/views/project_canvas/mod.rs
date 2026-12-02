@@ -318,7 +318,7 @@ impl ProjectCanvas {
         }));
     }
 
-    fn scroll(&mut self, event: &ScrollWheelEvent, cx: &mut Context<Self>) {
+    fn scroll(&mut self, event: &ScrollEvent, cx: &mut Context<Self>) {
         let delta = event.delta.pixel_delta(px(17.0));
         let (dx, dy) = (f32::from(delta.x), f32::from(delta.y));
         let view = self.view.unwrap_or_default();

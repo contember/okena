@@ -2,18 +2,33 @@
  * WorkspaceScreen.tsx — the connected workspace.
  *
  * Port of `mobile/lib/src/screens/workspace_screen.dart`. Composes:
- *   - an app bar: a drawer-toggle (☰), the selected project name (tap to switch
- *     when there are several), a small connection-quality dot, a fullscreen
- *     toggle, and a "＋" terminal-actions menu (new / split V / split H /
- *     minimize). StatusIndicator is NOT imported (owned by another agent) — the
- *     dot is inline.
- *   - the layout area: the parsed project layout tree rendered by
- *     {@link LayoutRenderer}; when fullscreen, only the fullscreen terminal is
- *     shown via a single {@link TerminalPane}. Empty/no-terminal states match
- *     the Dart screen.
+ *   - an app bar: a drawer-toggle (☰), a dashboard button (also the Android
+ *     back button), the selected project name (tap to switch
+ *     when there are several), a Terminal / Chat switch for a terminal with a
+ *     connected `claude`, the agent usage rings (tap for the
+ *     {@link UsageSheet}), a small connection-quality dot, and a "＋"
+ *     terminal-actions menu (new / split V / split H). StatusIndicator is NOT
+ *     imported (owned by another agent) — the dot is inline.
+ *   - when the project has several terminals, a {@link TerminalTabs} chip row
+ *     to switch between them.
+ *   - the terminal area: ONE {@link TerminalPane}, full size. With the "Open
+ *     keyboard with terminal" setting it focuses itself when shown, but never
+ *     while the drawer, the switcher or the actions sheet is open. The desktop split
+ *     layout is not reproduced on the phone (it made every pane too small); the
+ *     server layout is left untouched. No fullscreen toggle either: with one
+ *     pane on screen it would only change the desktop's fullscreen state.
+ *     Empty/no-terminal states match the Dart screen. In the Chat view the
+ *     terminal's {@link ClaudeChat} takes its place and the key toolbar is
+ *     hidden.
  *   - the {@link KeyToolbar} pinned above the soft keyboard (rendered inside a
  *     `KeyboardAvoidingView` so it sits on top of the keyboard).
  *   - the slide-in {@link ProjectDrawer}.
+ *   - the project switcher (tap the project name). In the Activity order the
+ *     current project comes first and the previously viewed one right under
+ *     it, so two projects toggle with one tap; the rest follow in activity
+ *     order with tier headers, frozen while the switcher is open. A search
+ *     narrows to matching projects in activity order. The Manual order keeps
+ *     the desktop's manual list with folders.
  *
  * Fonts are loaded here with Skia's `useFont` (see README) and threaded down to
  * every terminal pane; the layout area guards on fonts being loaded.
@@ -22,27 +37,68 @@
  * screen only reads + dispatches actions).
  */
 
-import React, { useMemo, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  BackHandler,
   View,
   Text,
   Pressable,
   KeyboardAvoidingView,
   Platform,
   Modal,
-  ScrollView,
+  FlatList,
   StyleSheet,
+  TextInput,
 } from 'react-native';
 import { useFont } from '@shopify/react-native-skia';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
-import { useWorkspaceStore, useConnectionStore } from '../state';
-import { parseLayout } from '../models';
-import { getOkenaNative, type OkenaNative } from '../native/okena';
+import {
+  useWorkspaceStore,
+  useConnectionStore,
+  selectIsReconnecting,
+  type TerminalViewMode,
+} from '../state';
+import { ReconnectBanner } from '../components/ReconnectBanner';
+import {
+  buildProjectList,
+  filterProjectList,
+  findTerminalPath,
+  flattenProjectList,
+  type ProjectListRow,
+  parseLayout,
+  pickTerminal,
+  projectDisplayName,
+  projectMatches,
+  switcherRows as splitSwitcherRows,
+  type ActivityTier,
+  type ProjectSignals,
+} from '../models';
+import { useSettingsStore } from '../state/settingsStore';
+import {
+  ActivityDot,
+  TierHeader,
+  useActivityRows,
+} from '../components/projectActivity';
+import {
+  getOkenaNative,
+  type OkenaNative,
+  type ProjectInfo,
+} from '../native/okena';
 import { OkenaColors, TerminalTheme } from '../theme';
-import { LayoutRenderer } from '../components/LayoutRenderer';
-import { TerminalPane, type TerminalPaneHandle } from '../components/TerminalPane';
+import { TerminalTabs } from '../components/TerminalTabs';
+import {
+  TerminalPane,
+  type TerminalPaneHandle,
+} from '../components/TerminalPane';
 import { KeyToolbar, KeyModifiers } from '../components/KeyToolbar';
 import { ProjectDrawer } from '../components/ProjectDrawer';
+import { ClaudeChat } from '../components/ClaudeChat';
+import { DialogBadge } from '../components/ClaudeIndicator';
+import { ConnectionDot } from '../components/ConnectionDot';
+import { Icon } from '../components/Icon';
+import { ConnectedUsageIndicator } from '../components/UsageIndicator';
+import { ConnectedUsageSheet } from './UsageSheet';
 import type { TerminalFonts } from '../components/TerminalView';
 
 const native: OkenaNative = (() => {
@@ -56,12 +112,25 @@ const native: OkenaNative = (() => {
 })();
 
 export const WorkspaceScreen: React.FC = () => {
+  const insets = useSafeAreaInsets();
   // ── fonts (Skia useFont; null until loaded) ────────────────────────────────
   const fontSize = TerminalTheme.defaultFontSize;
-  const regular = useFont(require('../../assets/JetBrainsMono-Regular.ttf'), fontSize);
-  const bold = useFont(require('../../assets/JetBrainsMono-Bold.ttf'), fontSize);
-  const italic = useFont(require('../../assets/JetBrainsMono-Italic.ttf'), fontSize);
-  const boldItalic = useFont(require('../../assets/JetBrainsMono-BoldItalic.ttf'), fontSize);
+  const regular = useFont(
+    require('../../assets/JetBrainsMono-Regular.ttf'),
+    fontSize,
+  );
+  const bold = useFont(
+    require('../../assets/JetBrainsMono-Bold.ttf'),
+    fontSize,
+  );
+  const italic = useFont(
+    require('../../assets/JetBrainsMono-Italic.ttf'),
+    fontSize,
+  );
+  const boldItalic = useFont(
+    require('../../assets/JetBrainsMono-BoldItalic.ttf'),
+    fontSize,
+  );
 
   const fonts: TerminalFonts | null = useMemo(
     () =>
@@ -82,24 +151,110 @@ export const WorkspaceScreen: React.FC = () => {
 
   // ── stores ──────────────────────────────────────────────────────────────────
   const projects = useWorkspaceStore((s) => s.projects);
+  const folders = useWorkspaceStore((s) => s.folders);
+  const projectOrder = useWorkspaceStore((s) => s.projectOrder);
   const selectedProjectId = useWorkspaceStore((s) => s.selectedProjectId);
   const selectedTerminalId = useWorkspaceStore((s) => s.selectedTerminalId);
-  const fullscreenTerminal = useWorkspaceStore((s) => s.fullscreenTerminal);
   const layoutJson = useWorkspaceStore((s) => s.projectLayoutJson);
-  const secondsSinceActivity = useWorkspaceStore((s) => s.secondsSinceActivity);
   const selectProject = useWorkspaceStore((s) => s.selectProject);
   const selectTerminal = useWorkspaceStore((s) => s.selectTerminal);
+  const restoreProjectMissing = useWorkspaceStore(
+    (s) => s.restoreProjectMissing,
+  );
+  const clearRestoreProjectMissing = useWorkspaceStore(
+    (s) => s.clearRestoreProjectMissing,
+  );
+  const previousProjectId = useWorkspaceStore((s) => s.previousProjectId);
+  const signals = useWorkspaceStore((s) => s.projectSignals);
+  const claudeDialogs = useWorkspaceStore((s) => s.claudeDialogs);
+  const claudeSessions = useWorkspaceStore((s) => s.claudeSessions);
+  const terminalViews = useWorkspaceStore((s) => s.terminalViews);
+  const setTerminalView = useWorkspaceStore((s) => s.setTerminalView);
+  const showDashboard = useWorkspaceStore((s) => s.showDashboard);
+  const sortMode = useSettingsStore((s) => s.projectSortMode);
   // Recompute the selected project from the live id (cheap selector helper).
   const project = useMemo(() => {
     if (selectedProjectId === null) return projects[0] ?? null;
-    return projects.find((p) => p.id === selectedProjectId) ?? projects[0] ?? null;
+    return (
+      projects.find((p) => p.id === selectedProjectId) ?? projects[0] ?? null
+    );
   }, [projects, selectedProjectId]);
 
   const connId = useConnectionStore((s) => s.connId);
+  const connStatus = useConnectionStore((s) => s.status);
+  const reconnecting = useConnectionStore(selectIsReconnecting);
+  const connectingSince = useConnectionStore((s) => s.connectingSince);
+  const retryNow = useConnectionStore((s) => s.retryNow);
 
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [switcherOpen, setSwitcherOpen] = useState(false);
   const [actionsOpen, setActionsOpen] = useState(false);
+  const [switcherQuery, setSwitcherQuery] = useState('');
+  const [usageOpen, setUsageOpen] = useState(false);
+
+  // Android back returns to the dashboard; the drawer and the other modals
+  // take the back press themselves while open.
+  useEffect(() => {
+    const subscription = BackHandler.addEventListener(
+      'hardwareBackPress',
+      () => {
+        showDashboard();
+        return true;
+      },
+    );
+    return () => subscription.remove();
+  }, [showDashboard]);
+
+  // The remembered project is gone: show the project list instead.
+  useEffect(() => {
+    if (!restoreProjectMissing) return;
+    setDrawerOpen(true);
+    clearRestoreProjectMissing();
+  }, [restoreProjectMissing, clearRestoreProjectMissing]);
+
+  // Switcher rows in desktop sidebar order, filtered by the search field.
+  const projectList = useMemo(
+    () => buildProjectList(projects, folders, projectOrder),
+    [projects, folders, projectOrder],
+  );
+  const manualRows = useMemo(
+    () => flattenProjectList(filterProjectList(projectList, switcherQuery)),
+    [projectList, switcherQuery],
+  );
+  const activityRows = useActivityRows(switcherOpen);
+  // Activity order as switcher rows: `tier` set on a row that starts a tier
+  // section (none for the current / previous rows on top, or while searching).
+  const activitySwitcherRows = useMemo(() => {
+    const needle = switcherQuery.trim().toLowerCase();
+    if (needle.length > 0) {
+      return activityRows
+        .filter((r) => projectMatches(r.project, needle))
+        .map((r) => ({
+          project: r.project,
+          tier: undefined as ActivityTier | undefined,
+        }));
+    }
+    const { top, rest } = splitSwitcherRows(
+      activityRows,
+      project?.id ?? null,
+      previousProjectId,
+    );
+    return [
+      ...top.map((r) => ({
+        project: r.project,
+        tier: undefined as ActivityTier | undefined,
+      })),
+      ...rest.map((r, i) => ({
+        project: r.project,
+        tier: i === 0 || rest[i - 1]!.tier !== r.tier ? r.tier : undefined,
+      })),
+    ];
+  }, [activityRows, switcherQuery, project?.id, previousProjectId]);
+  const isActivity = sortMode === 'activity';
+  const closeSwitcher = () => {
+    setSwitcherOpen(false);
+    setSwitcherQuery('');
+  };
 
   // Layout tree for the selected project. Keyed on the authoritative JSON, so
   // tab switches, minimizes and split changes re-render even though they leave
@@ -109,34 +264,39 @@ export const WorkspaceScreen: React.FC = () => {
     [layoutJson],
   );
 
-  const dotColor =
-    secondsSinceActivity < 3
-      ? OkenaColors.success
-      : secondsSinceActivity < 10
-        ? OkenaColors.warning
-        : OkenaColors.error;
+  // The one terminal on screen. The store keeps the selection valid; this only
+  // covers the frame before its next poll.
+  const activeTerminalId = project
+    ? pickTerminal(project.terminalIds, [selectedTerminalId])
+    : null;
 
-  const projectName = project?.name ?? 'No Project';
+  const activeDialogs = activeTerminalId
+    ? claudeDialogs[activeTerminalId] ?? 0
+    : 0;
+  const activeView = activeTerminalId
+    ? terminalViews[activeTerminalId] ?? 'terminal'
+    : 'terminal';
+  const canChat =
+    activeTerminalId !== null &&
+    (claudeSessions.includes(activeTerminalId) ||
+      activeDialogs > 0 ||
+      activeView === 'chat');
+  const showChat = canChat && activeView === 'chat';
+
+  const projectName = project ? projectDisplayName(project) : 'No Project';
 
   // ── terminal actions ──────────────────────────────────────────────────────
   const onNewTerminal = () => {
     if (connId && project) void native?.createTerminal(connId, project.id);
   };
+  // Split next to the terminal on screen; the store auto-selects the new one.
   const onSplit = (direction: 'vertical' | 'horizontal') => {
-    if (connId && project) void native?.splitTerminal(connId, project.id, [], direction);
-  };
-  const onMinimize = () => {
-    if (connId && project && selectedTerminalId) {
-      void native?.toggleMinimized(connId, project.id, selectedTerminalId);
-    }
-  };
-  const onToggleFullscreen = () => {
     if (!connId || !project) return;
-    if (fullscreenTerminal) {
-      void native?.setFullscreen(connId, project.id, undefined);
-    } else if (selectedTerminalId) {
-      void native?.setFullscreen(connId, project.id, selectedTerminalId);
-    }
+    const path =
+      layoutNode && activeTerminalId
+        ? findTerminalPath(layoutNode, activeTerminalId) ?? []
+        : [];
+    void native?.splitTerminal(connId, project.id, path, direction);
   };
 
   // ── body ──────────────────────────────────────────────────────────────────
@@ -155,22 +315,7 @@ export const WorkspaceScreen: React.FC = () => {
         </Centered>
       );
     }
-    // Fullscreen: just the one terminal.
-    if (fullscreenTerminal && fullscreenTerminal.projectId === project.id) {
-      return (
-        <TerminalPane
-          ref={paneRef}
-          connId={connId}
-          terminalId={fullscreenTerminal.terminalId}
-          fonts={fonts}
-          modifiers={modifiers}
-          onSelect={selectTerminal}
-          selected={selectedTerminalId === fullscreenTerminal.terminalId}
-          native={native}
-        />
-      );
-    }
-    if (project.terminalIds.length === 0) {
+    if (!activeTerminalId) {
       return (
         <Centered>
           <Text style={styles.dim}>No terminals</Text>
@@ -180,46 +325,67 @@ export const WorkspaceScreen: React.FC = () => {
         </Centered>
       );
     }
-    if (layoutNode) {
+    if (showChat) {
       return (
-        <LayoutRenderer
+        <ClaudeChat
+          key={activeTerminalId}
           connId={connId}
-          projectId={project.id}
-          node={layoutNode}
-          fonts={fonts}
-          modifiers={modifiers}
-          terminalIds={project.terminalIds}
-          paneRef={paneRef}
-          focusTerminalId={selectedTerminalId}
-          onSelectTerminal={selectTerminal}
-          native={native}
+          terminalId={activeTerminalId}
+          onShowTerminal={() => setTerminalView(activeTerminalId, 'terminal')}
         />
       );
     }
-    // Fallback: render the selected (or first) terminal directly.
-    const tid = selectedTerminalId ?? project.terminalIds[0]!;
+    // Keyed on the terminal: a fresh pane measures itself and sends the PTY
+    // resize for the newly shown terminal (an in-place id swap would not).
     return (
       <TerminalPane
+        key={activeTerminalId}
         ref={paneRef}
         connId={connId}
-        terminalId={tid}
+        terminalId={activeTerminalId}
         fonts={fonts}
         modifiers={modifiers}
         onSelect={selectTerminal}
-        selected={selectedTerminalId === tid}
+        selected
+        focusBlocked={drawerOpen || switcherOpen || actionsOpen || usageOpen}
         native={native}
       />
     );
   };
 
-  const showToolbar = connId !== null && project !== null && selectedTerminalId !== null;
+  const switcherRows: ProjectListRow[] = isActivity
+    ? activitySwitcherRows.map(({ project: entry }) => ({
+        kind: 'project',
+        project: entry,
+        depth: 0,
+      }))
+    : manualRows;
+
+  const showToolbar =
+    connId !== null &&
+    project !== null &&
+    activeTerminalId !== null &&
+    !showChat;
 
   return (
     <View style={styles.root}>
       {/* App bar */}
       <View style={styles.appBar}>
-        <Pressable hitSlop={8} style={styles.appBarBtn} onPress={() => setDrawerOpen(true)}>
-          <Text style={styles.appBarIcon}>{'☰'}</Text>
+        <Pressable
+          hitSlop={8}
+          style={styles.appBarBtn}
+          onPress={() => setDrawerOpen(true)}
+        >
+          <Icon name="menu" size={22} color={OkenaColors.textPrimary} />
+        </Pressable>
+        <Pressable
+          hitSlop={8}
+          style={styles.appBarBtn}
+          onPress={showDashboard}
+          accessibilityRole="button"
+          accessibilityLabel="Dashboard"
+        >
+          <Icon name="dashboard" size={20} color={OkenaColors.textPrimary} />
         </Pressable>
         <Pressable
           style={styles.titleWrap}
@@ -229,76 +395,170 @@ export const WorkspaceScreen: React.FC = () => {
           <Text style={styles.title} numberOfLines={1}>
             {projectName}
           </Text>
-          {projects.length > 1 ? <Text style={styles.titleCaret}>{' ▾'}</Text> : null}
+          {projects.length > 1 ? (
+            <Icon
+              name="caretDown"
+              size={14}
+              color={OkenaColors.textSecondary}
+              style={styles.titleCaret}
+            />
+          ) : null}
         </Pressable>
         <View style={styles.flexSpacer} />
-        {connId ? <View style={[styles.dot, { backgroundColor: dotColor }]} /> : null}
-        {connId && project && selectedTerminalId ? (
-          <Pressable hitSlop={8} style={styles.appBarBtn} onPress={onToggleFullscreen}>
-            <Text style={styles.appBarIcon}>{fullscreenTerminal ? '🗗' : '⛶'}</Text>
-          </Pressable>
+        {canChat && activeTerminalId ? (
+          <ViewSwitch
+            view={activeView}
+            dialogs={activeDialogs}
+            onChange={(view) => setTerminalView(activeTerminalId, view)}
+          />
         ) : null}
+        {connId ? (
+          <ConnectedUsageIndicator onPress={() => setUsageOpen(true)} />
+        ) : null}
+        {connId ? <ConnectionDot /> : null}
         {connId && project ? (
-          <Pressable hitSlop={8} style={styles.appBarBtn} onPress={() => setActionsOpen(true)}>
-            <Text style={styles.appBarIcon}>{'＋'}</Text>
+          <Pressable
+            hitSlop={8}
+            style={styles.appBarBtn}
+            onPress={() => setActionsOpen(true)}
+          >
+            <Icon name="plus" size={22} color={OkenaColors.textPrimary} />
           </Pressable>
         ) : null}
       </View>
+
+      {reconnecting ? (
+        <ReconnectBanner
+          status={connStatus}
+          since={connectingSince}
+          onRetry={retryNow}
+        />
+      ) : null}
+
+      {connId && project && project.terminalIds.length > 1 ? (
+        <TerminalTabs
+          project={project}
+          activeTerminalId={activeTerminalId}
+          claudeDialogs={claudeDialogs}
+          onSelect={selectTerminal}
+        />
+      ) : null}
 
       {/* Body + key toolbar (toolbar rides above the keyboard) */}
       <KeyboardAvoidingView
         style={styles.flex}
         behavior={Platform.OS === 'ios' ? 'padding' : undefined}
+        // The keyboard frame is in screen coordinates, but this view's frame is
+        // relative to the safe-area container; offset by the top inset.
+        keyboardVerticalOffset={insets.top}
       >
         <View style={styles.flex}>{renderBody()}</View>
-        {showToolbar && connId ? (
+        {showToolbar && connId && activeTerminalId ? (
           <KeyToolbar
             connId={connId}
-            terminalId={selectedTerminalId}
+            terminalId={activeTerminalId}
             modifiers={modifiers}
             native={native}
             onHideKeyboard={() => paneRef.current?.blur()}
+            onShowKeyboard={() => paneRef.current?.focus()}
+            onSelectText={() => paneRef.current?.openSelectText()}
+            onInputSent={() => {
+              paneRef.current?.resetInput();
+              paneRef.current?.scrollToBottom();
+            }}
           />
         ) : null}
       </KeyboardAvoidingView>
 
       {/* Drawer */}
-      <ProjectDrawer open={drawerOpen} onClose={() => setDrawerOpen(false)} native={native} />
+      <ProjectDrawer
+        open={drawerOpen}
+        onClose={() => setDrawerOpen(false)}
+        native={native}
+      />
+
+      <ConnectedUsageSheet
+        visible={usageOpen}
+        onClose={() => setUsageOpen(false)}
+      />
 
       {/* Project switcher */}
       <Modal
         visible={switcherOpen}
         transparent
         animationType="fade"
-        onRequestClose={() => setSwitcherOpen(false)}
+        onRequestClose={closeSwitcher}
       >
-        <Pressable style={styles.menuBackdrop} onPress={() => setSwitcherOpen(false)}>
-          <View style={styles.menu}>
-            <ScrollView>
-              {projects.map((p) => {
-                const isSel = p.id === project?.id;
-                return (
-                  <Pressable
-                    key={p.id}
-                    style={styles.menuItem}
-                    onPress={() => {
-                      selectProject(p.id);
-                      setSwitcherOpen(false);
-                    }}
-                  >
-                    <Text style={[styles.menuItemText, isSel && styles.menuItemSelected]} numberOfLines={1}>
-                      {p.name}
+        <Pressable style={styles.menuBackdrop} onPress={closeSwitcher}>
+          {/* Inner Pressable swallows taps so they don't close the menu. */}
+          <Pressable style={styles.menu} onPress={() => {}}>
+            <TextInput
+              style={styles.menuSearch}
+              placeholder="Search projects"
+              placeholderTextColor={OkenaColors.textTertiary}
+              value={switcherQuery}
+              onChangeText={setSwitcherQuery}
+              autoCapitalize="none"
+              autoCorrect={false}
+              spellCheck={false}
+              clearButtonMode="while-editing"
+              returnKeyType="search"
+              keyboardAppearance="dark"
+            />
+            <FlatList
+              data={switcherRows}
+              initialNumToRender={12}
+              maxToRenderPerBatch={12}
+              windowSize={5}
+              keyboardShouldPersistTaps="handled"
+              keyboardDismissMode="on-drag"
+              automaticallyAdjustKeyboardInsets
+              keyExtractor={(row) =>
+                row.kind === 'folder'
+                  ? `folder-${row.folder.id}`
+                  : row.project.id
+              }
+              ListEmptyComponent={
+                <Text style={[styles.menuItem, styles.dim]}>
+                  No matching projects
+                </Text>
+              }
+              renderItem={({ item, index }) => {
+                if (item.kind === 'folder') {
+                  return (
+                    <Text style={styles.menuFolder} numberOfLines={1}>
+                      {item.folder.name}
                     </Text>
-                    {p.gitBranch ? (
-                      <Text style={styles.menuBranch} numberOfLines={1}>
-                        {`⎇ ${p.gitBranch}`}
-                      </Text>
+                  );
+                }
+                const tier = isActivity
+                  ? activitySwitcherRows[index]?.tier
+                  : undefined;
+                return (
+                  <>
+                    {tier ? (
+                      <TierHeader tier={tier} style={styles.menuTier} />
                     ) : null}
-                  </Pressable>
+                    <SwitcherRow
+                      project={item.project}
+                      depth={item.depth}
+                      selected={item.project.id === project?.id}
+                      previous={
+                        isActivity &&
+                        item.project.id === previousProjectId &&
+                        item.project.id !== project?.id
+                      }
+                      signals={signals[item.project.id]}
+                      onPress={() => {
+                        selectProject(item.project.id);
+                        closeSwitcher();
+                      }}
+                    />
+                  </>
                 );
-              })}
-            </ScrollView>
-          </View>
+              }}
+            />
+          </Pressable>
         </Pressable>
       </Modal>
 
@@ -309,7 +569,10 @@ export const WorkspaceScreen: React.FC = () => {
         animationType="slide"
         onRequestClose={() => setActionsOpen(false)}
       >
-        <Pressable style={styles.sheetBackdrop} onPress={() => setActionsOpen(false)} />
+        <Pressable
+          style={styles.sheetBackdrop}
+          onPress={() => setActionsOpen(false)}
+        />
         <View style={styles.sheet}>
           <ActionItem
             label="New Terminal"
@@ -318,7 +581,7 @@ export const WorkspaceScreen: React.FC = () => {
               onNewTerminal();
             }}
           />
-          {selectedTerminalId ? (
+          {activeTerminalId ? (
             <>
               <ActionItem
                 label="Split Vertical"
@@ -334,13 +597,6 @@ export const WorkspaceScreen: React.FC = () => {
                   onSplit('horizontal');
                 }}
               />
-              <ActionItem
-                label="Minimize"
-                onPress={() => {
-                  setActionsOpen(false);
-                  onMinimize();
-                }}
-              />
             </>
           ) : null}
         </View>
@@ -349,11 +605,103 @@ export const WorkspaceScreen: React.FC = () => {
   );
 };
 
+/** Terminal / Chat segmented switch; the Chat side counts open dialogs. */
+const ViewSwitch: React.FC<{
+  view: TerminalViewMode;
+  dialogs: number;
+  onChange: (view: TerminalViewMode) => void;
+}> = ({ view, dialogs, onChange }) => (
+  <View style={styles.viewSwitch} accessibilityRole="tablist">
+    <ViewSwitchSegment
+      icon="prompt"
+      label="Terminal"
+      active={view === 'terminal'}
+      onPress={() => onChange('terminal')}
+    />
+    <ViewSwitchSegment
+      icon="chat"
+      label={dialogs > 0 ? `Chat, ${dialogs} open dialogs` : 'Chat'}
+      active={view === 'chat'}
+      onPress={() => onChange('chat')}
+    >
+      {dialogs > 0 && view !== 'chat' ? (
+        <View style={styles.viewSwitchBadge}>
+          <DialogBadge count={dialogs} />
+        </View>
+      ) : null}
+    </ViewSwitchSegment>
+  </View>
+);
+
+const ViewSwitchSegment: React.FC<{
+  icon: 'prompt' | 'chat';
+  label: string;
+  active: boolean;
+  onPress: () => void;
+  children?: React.ReactNode;
+}> = ({ icon, label, active, onPress, children }) => (
+  <Pressable
+    hitSlop={4}
+    style={[styles.viewSwitchSegment, active && styles.viewSwitchSegmentActive]}
+    onPress={onPress}
+    accessibilityRole="tab"
+    accessibilityLabel={label}
+    accessibilityState={{ selected: active }}
+  >
+    <Icon
+      name={icon}
+      size={16}
+      color={active ? OkenaColors.textPrimary : OkenaColors.textTertiary}
+    />
+    {children}
+  </Pressable>
+);
+
+const SwitcherRow: React.FC<{
+  project: ProjectInfo;
+  depth: number;
+  selected: boolean;
+  /** The previously viewed project (one tap back). */
+  previous: boolean;
+  signals?: ProjectSignals;
+  onPress: () => void;
+}> = ({ project: p, depth, selected, previous, signals, onPress }) => (
+  <Pressable
+    style={[styles.menuItem, styles.menuRow, { paddingLeft: 16 + depth * 12 }]}
+    onPress={onPress}
+  >
+    <View style={styles.flexShrink}>
+      <Text
+        style={[styles.menuItemText, selected && styles.menuItemSelected]}
+        numberOfLines={1}
+      >
+        {projectDisplayName(p)}
+      </Text>
+      {p.gitBranch && !p.parentProjectId ? (
+        <View style={styles.menuBranchRow}>
+          <Icon name="gitBranch" size={11} color={OkenaColors.textTertiary} />
+          <Text style={styles.menuBranch} numberOfLines={1}>
+            {p.gitBranch}
+          </Text>
+        </View>
+      ) : null}
+    </View>
+    <View style={styles.flexSpacer} />
+    {selected || previous ? (
+      <Text style={styles.menuTag}>{selected ? 'current' : 'previous'}</Text>
+    ) : null}
+    <ActivityDot signals={signals} />
+  </Pressable>
+);
+
 const Centered: React.FC<{ children: React.ReactNode }> = ({ children }) => (
   <View style={styles.centered}>{children}</View>
 );
 
-const ActionItem: React.FC<{ label: string; onPress: () => void }> = ({ label, onPress }) => (
+const ActionItem: React.FC<{ label: string; onPress: () => void }> = ({
+  label,
+  onPress,
+}) => (
   <Pressable style={styles.sheetItem} onPress={onPress}>
     <Text style={styles.sheetItemText}>{label}</Text>
   </Pressable>
@@ -364,8 +712,7 @@ const styles = StyleSheet.create({
   flex: { flex: 1 },
   flexSpacer: { flex: 1 },
   appBar: {
-    height: 96,
-    paddingTop: 44,
+    height: 52,
     paddingHorizontal: 8,
     flexDirection: 'row',
     alignItems: 'center',
@@ -374,12 +721,36 @@ const styles = StyleSheet.create({
     borderBottomColor: OkenaColors.border,
   },
   appBarBtn: { padding: 8 },
-  appBarIcon: { color: OkenaColors.textPrimary, fontSize: 18 },
   titleWrap: { flexDirection: 'row', alignItems: 'center', flexShrink: 1 },
-  title: { color: OkenaColors.textPrimary, fontSize: 17, fontWeight: '600', flexShrink: 1 },
-  titleCaret: { color: OkenaColors.textSecondary, fontSize: 14 },
-  dot: { width: 8, height: 8, borderRadius: 4, marginHorizontal: 6 },
-  centered: { flex: 1, alignItems: 'center', justifyContent: 'center', padding: 24 },
+  title: {
+    color: OkenaColors.textPrimary,
+    fontSize: 17,
+    fontWeight: '600',
+    flexShrink: 1,
+  },
+  titleCaret: { marginLeft: 4 },
+  viewSwitch: {
+    flexDirection: 'row',
+    padding: 2,
+    marginHorizontal: 4,
+    borderRadius: 10,
+    backgroundColor: OkenaColors.surfaceElevated,
+  },
+  viewSwitchSegment: {
+    width: 40,
+    height: 30,
+    borderRadius: 8,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  viewSwitchSegmentActive: { backgroundColor: OkenaColors.keyBgPressed },
+  viewSwitchBadge: { position: 'absolute', top: -4, right: -2 },
+  centered: {
+    flex: 1,
+    alignItems: 'center',
+    justifyContent: 'center',
+    padding: 24,
+  },
   dim: { color: OkenaColors.textTertiary, fontSize: 14 },
   primaryBtn: {
     marginTop: 16,
@@ -390,7 +761,12 @@ const styles = StyleSheet.create({
   },
   primaryBtnText: { color: '#ffffff', fontSize: 14, fontWeight: '600' },
   // project switcher menu
-  menuBackdrop: { flex: 1, backgroundColor: 'rgba(0,0,0,0.3)', paddingTop: 96, paddingLeft: 48 },
+  menuBackdrop: {
+    flex: 1,
+    backgroundColor: 'rgba(0,0,0,0.3)',
+    paddingTop: 96,
+    paddingLeft: 48,
+  },
   menu: {
     backgroundColor: OkenaColors.surfaceElevated,
     borderRadius: 10,
@@ -399,9 +775,38 @@ const styles = StyleSheet.create({
     paddingVertical: 4,
   },
   menuItem: { paddingHorizontal: 16, paddingVertical: 10 },
+  menuSearch: {
+    marginHorizontal: 8,
+    marginVertical: 4,
+    paddingHorizontal: 10,
+    paddingVertical: 8,
+    borderRadius: 8,
+    backgroundColor: OkenaColors.surface,
+    color: OkenaColors.textPrimary,
+    fontSize: 14,
+  },
+  menuFolder: {
+    paddingHorizontal: 16,
+    paddingTop: 10,
+    paddingBottom: 2,
+    color: OkenaColors.textSecondary,
+    fontSize: 11,
+    fontWeight: '600',
+    letterSpacing: 0.5,
+  },
   menuItemText: { color: OkenaColors.textPrimary, fontSize: 14 },
+  menuRow: { flexDirection: 'row', alignItems: 'center' },
+  menuTier: { paddingTop: 10, paddingBottom: 2 },
+  menuTag: { color: OkenaColors.textTertiary, fontSize: 11, marginLeft: 8 },
+  flexShrink: { flexShrink: 1 },
   menuItemSelected: { color: OkenaColors.accent, fontWeight: '700' },
-  menuBranch: { color: OkenaColors.textTertiary, fontSize: 11, marginTop: 2 },
+  menuBranchRow: { flexDirection: 'row', alignItems: 'center', marginTop: 2 },
+  menuBranch: {
+    color: OkenaColors.textTertiary,
+    fontSize: 11,
+    marginLeft: 4,
+    flexShrink: 1,
+  },
   // action sheet
   sheetBackdrop: { flex: 1, backgroundColor: 'rgba(0,0,0,0.4)' },
   sheet: {

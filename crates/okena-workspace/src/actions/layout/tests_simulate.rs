@@ -7,13 +7,13 @@ use okena_terminal::shell_config::ShellType;
 fn terminal_node(id: &str) -> LayoutNode {
     LayoutNode::Terminal {
         terminal_id: Some(id.to_string()),
+        start_page: None,
         pending_agent_resume: None,
         minimized: false,
         detached: false,
         shell_type: ShellType::Default,
         zoom_level: 1.0,
         agent: false,
-        show_name_when_inactive: false,
     }
 }
 

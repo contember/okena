@@ -29,6 +29,8 @@
  *              project / layout calls, readContent).
  */
 
+import { toAgentLifecycle, type AgentLifecycle } from './claude';
+
 // ─────────────────────────────────────────────────────────────────────────
 // Scalar / id aliases (documentation only — all are `string`/`number` at runtime)
 // ─────────────────────────────────────────────────────────────────────────
@@ -50,8 +52,9 @@ export type SpaceId = string;
 
 /**
  * Connection status — mirrors the FFI `ConnectionStatus` enum in
- * `api/connection.rs` (the simplified mobile variant; `Reconnecting` is
- * collapsed into `Connecting` Rust-side).
+ * `api/connection.rs`. `reconnecting` means an established session dropped
+ * and the transport is re-dialing (`attempt` is 1-based); `connecting` is the
+ * first connect (or a restarted one).
  *
  * `Error` carries a message, so this is a discriminated union rather than a
  * bare string-union.
@@ -59,6 +62,7 @@ export type SpaceId = string;
 export type ConnectionStatus =
   | { kind: 'disconnected' }
   | { kind: 'connecting' }
+  | { kind: 'reconnecting'; attempt: number }
   | { kind: 'connected' }
   | { kind: 'pairing' }
   | { kind: 'error'; message: string };
@@ -163,6 +167,13 @@ export interface ServiceInfo {
   isExtra: boolean;
 }
 
+/** AI agent status of one terminal — mirrors FFI `AgentStatusInfo` (`types.rs`). */
+export interface AgentStatusInfo {
+  lifecycle: AgentLifecycle;
+  /** Free-form text the agent set, e.g. "running tests 3/5". */
+  custom?: string;
+}
+
 /** Project info — mirrors FFI `ProjectInfo` (`api/state.rs`). */
 export interface ProjectInfo {
   id: ProjectId;
@@ -178,6 +189,30 @@ export interface ProjectInfo {
   services: ServiceInfo[];
   /** Lowercased folder color name (e.g. `"blue"`). */
   folderColor: string;
+  /** Parent project id when this project is a git worktree. */
+  parentProjectId?: ProjectId;
+  /** Worktree child ids, in the order the desktop sidebar lists them. */
+  worktreeIds: ProjectId[];
+  /** Per-terminal AI agent status, for terminals currently reporting one. */
+  terminalAgentStatus: Record<TerminalId, AgentStatusInfo>;
+  /** Pinned in the desktop sidebar (top tier of the activity order). */
+  pinned: boolean;
+  /**
+   * Unix millis of the project's last meaningful activity (daemon-stamped on
+   * focus, a finished command and a bell); `undefined` = never.
+   */
+  lastActivityAt?: number;
+}
+
+/** Activity signals of one mirrored terminal — mirrors FFI `TerminalActivity`. */
+export interface TerminalActivity {
+  terminalId: TerminalId;
+  /** A BEL arrived in live output since the terminal was last marked seen. */
+  bellUnseen: boolean;
+  /** An OSC 9 / OSC 777 notification arrived since the terminal was last seen. */
+  notificationUnseen: boolean;
+  /** Milliseconds since the last live output; `undefined` when there was none. */
+  lastOutputMsAgo?: number;
 }
 
 /** Folder info — mirrors FFI `FolderInfo` (`api/state.rs`). */
@@ -207,6 +242,164 @@ export interface SpaceInfo {
   name: string;
   /** One of this space's agents is waiting on you. Marks its dot from anywhere. */
   agentWaiting: boolean;
+}
+
+// ── Agent usage (mirrors `crates/okena-mobile-ffi/src/usage.rs`) ─────────
+
+/** One history sample of a usage window. Epoch seconds, percent 0–100. */
+export interface UsagePointInfo {
+  recordedAt: number;
+  usedPercent: number;
+}
+
+/** One rate-limit window. Timestamps are epoch seconds on the daemon's clock. */
+export interface UsageWindowInfo {
+  /**
+   * Stable key: Claude `five_hour` / `seven_day` / `seven_day_<model>`; Codex `primary` /
+   * `secondary` / `code_review`; Grok `included` / `on_demand`.
+   */
+  id: string;
+  /** Label the desktop uses (`Session`, `Weekly`, `Rate Limit`, …). */
+  label: string;
+  /** `five_hour` | `weekly` | `weekly_scoped` | `code_review` | `other`. */
+  kind: string;
+  /** Model of a `weekly_scoped` window. */
+  scopedModel?: string;
+  usedPercent: number;
+  windowSeconds: number;
+  resetAt?: number;
+  /** Scoped Claude limits: currently binding. Always true for unscoped windows. */
+  active: boolean;
+  /** Samples in the current window, oldest first. */
+  history: UsagePointInfo[];
+}
+
+/** Claude paid usage beyond the plan (cents). */
+export interface ExtraUsageInfo {
+  isEnabled: boolean;
+  monthlyLimitCents: number;
+  usedCreditsCents: number;
+  utilization: number;
+}
+
+/** Codex credit balance (USD). */
+export interface UsageCreditsInfo {
+  hasCredits: boolean;
+  unlimited: boolean;
+  balance: number;
+}
+
+export interface ResetCreditInfo {
+  title: string;
+  expiresAt?: number;
+}
+
+/** Codex rate-limit reset credits. */
+export interface ResetCreditsInfo {
+  availableCount: number;
+  credits: ResetCreditInfo[];
+}
+
+/** Weighted weekly quota of the account pool, as work and as a share of a week. */
+export interface PoolAmountInfo {
+  /** Work time at the pool's pace, in seconds. */
+  workSeconds: number;
+  /** Percent of one average pool account's week. */
+  accountWeekPercent: number;
+}
+
+/** The pool's soft limit: what today may use so every working day still has quota. */
+export interface PoolTodayInfo {
+  /** `safePerDay - used`; negative when today already used more. */
+  left: PoolAmountInfo;
+  /** Used since the daemon's local midnight. */
+  used: PoolAmountInfo;
+  safePerDay: PoolAmountInfo;
+  /** What each non-working day uses, as last week. */
+  offDay: PoolAmountInfo;
+  /** Using more than `safePerDay` makes the pool run short at this time; unset: it only takes from later weeks. */
+  runsShortAt?: number;
+  /** Label of the account whose weekly reset next follows `runsShortAt`. */
+  runsShortBefore?: string;
+  /** At the last 24 hours' pace the pool runs out at this time; unset: it lasts the week. */
+  runsOutAtRecentPace?: number;
+}
+
+/** The pool's hard limit: nonstop work until every account is blocked. */
+export interface PoolNonstopInfo {
+  /** `lasts` | `beyond_horizon` | `blocked` | `unknown`. */
+  kind: string;
+  /** `lasts`: seconds of work until every account is blocked. */
+  workSeconds?: number;
+  /** `beyond_horizon`: the simulated horizon in seconds. */
+  horizonSeconds?: number;
+  /** `blocked`: when the first account is back, if known. */
+  until?: number;
+}
+
+/** The pace that converts quota into work time. */
+export interface PoolPaceInfo {
+  /** Work time that fills one 5h window of an average account, in seconds. */
+  sessionFillSeconds: number;
+  /** Percent of a week one full 5h window costs. */
+  sessionWeekPercent: number;
+  /** Measured from the last 7 days; `false` means defaults. */
+  fromHistory: boolean;
+}
+
+/** One account of the pool. */
+export interface PoolAccountInfo {
+  id: string;
+  label: string;
+  /** `Max 20x` / `Max 5x`; unset for the base plan. */
+  tier?: string;
+  /** Why the proxy skips the account now (`7d limit`, `429 cooldown`). */
+  blocked?: string;
+  /** Weekly percent of this account used since the daemon's local midnight. */
+  usedTodayPercent: number;
+  /** The `five_hour` and `seven_day` windows. */
+  windows: UsageWindowInfo[];
+}
+
+/** The AI proxy's Claude account pool; severity rules are on `ApiPool` in okena-core. */
+export interface PoolInfo {
+  today: PoolTodayInfo;
+  nonstop: PoolNonstopInfo;
+  pace: PoolPaceInfo;
+  /** Accounts that serve requests, in pool order. */
+  accounts: PoolAccountInfo[];
+}
+
+/** Usage of one provider on the daemon's machine. */
+export interface ProviderUsageInfo {
+  /** `claude` | `codex` | `grok` | `unknown`. */
+  provider: string;
+  /** `disabled` | `no_credentials` | `pending` | `ok` | `error` | `unknown`. */
+  status: string;
+  plan?: string;
+  fetchedAt?: number;
+  lastAttemptAt?: number;
+  nextAttemptAt?: number;
+  fetching: boolean;
+  error?: string;
+  consecutiveFailures: number;
+  rateLimitedUntil?: number;
+  windows: UsageWindowInfo[];
+  extraUsage?: ExtraUsageInfo;
+  credits?: UsageCreditsInfo;
+  resetCredits?: ResetCreditsInfo;
+  /** Grok prepaid credit balance, in the provider's credit units. */
+  prepaidBalance?: number;
+  /** Claude only: the AI proxy's account pool; shown instead of `windows` when set. */
+  pool?: PoolInfo;
+}
+
+/** Agent usage snapshot of one server (`usage_changed`). */
+export interface UsageInfo {
+  providers: ProviderUsageInfo[];
+  /** `0 = Monday .. 6 = Sunday`; never empty. */
+  workingDays: number[];
+  generatedAt: number;
 }
 
 // ─────────────────────────────────────────────────────────────────────────
@@ -275,6 +468,39 @@ export interface OkenaNative {
    */
   secondsSinceActivity(connId: ConnId): number;
 
+  /**
+   * The app returned to the foreground: resume reconnect attempts and retry
+   * every connection now with a fresh attempt budget; an established session
+   * gets a quick liveness probe. (No-op with bindings that predate it.)
+   */
+  onAppForeground(): void;
+
+  /**
+   * The app went to the background: pause reconnect attempts until
+   * {@link onAppForeground}. Established sessions keep running.
+   */
+  onAppBackground(): void;
+
+  /**
+   * The app went to (`true`) or left (`false`) the background. Call on every
+   * change, also while the Android connection service runs: in the background
+   * no workspace state is fetched; a changed state is fetched once on return.
+   */
+  setAppInBackground(background: boolean): void;
+
+  /** Payload bytes the connection has received since it connected, by kind. */
+  getTrafficStats(connId: ConnId): TrafficStats | undefined;
+
+  /**
+   * Retry one connection now: skip the backoff and reset the attempt budget,
+   * keeping terminals and cached state. Only meaningful when
+   * {@link canReconnectNow} is true.
+   */
+  reconnectNow(connId: ConnId): void;
+
+  /** Whether this binding build implements {@link reconnectNow}. Adapter-provided. */
+  canReconnectNow(): boolean;
+
   // ── terminal.rs ────────────────────────────────────────────────────────
 
   /**
@@ -299,6 +525,19 @@ export interface OkenaNative {
 
   /** Scroll the display: positive = up (into scrollback), negative = down. */
   scroll(connId: ConnId, terminalId: TerminalId, delta: number): void;
+
+  /**
+   * Scroll gesture of `lines` notches at cell `col`/`row` (positive = up). Like
+   * the desktop: wheel events to the app when it enabled mouse reporting,
+   * otherwise the local scrollback moves.
+   */
+  scrollWheel(
+    connId: ConnId,
+    terminalId: TerminalId,
+    lines: number,
+    col: number,
+    row: number,
+  ): void;
 
   /** Total/visible line counts and the current display offset. */
   getScrollInfo(connId: ConnId, terminalId: TerminalId): ScrollInfo;
@@ -368,20 +607,55 @@ export interface OkenaNative {
   /** The server's project ordering. */
   getProjectOrder(connId: ConnId): ProjectId[];
 
+  /**
+   * Activity signals of every terminal the connection mirrors. Output time
+   * only moves for streamed terminals (see {@link setStreamedTerminals});
+   * bells and notifications of the rest arrive with the state. Cheap: one
+   * call per state poll.
+   */
+  getTerminalActivity(connId: ConnId): TerminalActivity[];
+
+  /** The user viewed a terminal: clear its unseen bell / notification. */
+  markTerminalSeen(connId: ConnId, terminalId: TerminalId): void;
+
+  /**
+   * Stream PTY output only for these terminals (the ones on screen); `[]`
+   * streams nothing. A connection starts with nothing streamed. A terminal
+   * that is streamed again gets a fresh snapshot from the server.
+   */
+  setStreamedTerminals(connId: ConnId, terminalIds: TerminalId[]): void;
+
   /** The fullscreen terminal, if one is active. */
   getFullscreenTerminal(connId: ConnId): FullscreenInfo | undefined;
 
   /** Layout tree for a project, serialized as JSON (`ApiLayoutNode`). */
   getProjectLayoutJson(connId: ConnId, projectId: ProjectId): string | undefined;
 
-  /** Whether a terminal has unread output since the last cell fetch. */
+  /** Whether a terminal has changed (output/resize/scroll/selection). Never cleared. */
   isDirty(connId: ConnId, terminalId: TerminalId): boolean;
+
+  /** Consume the dirty flag: true once per batch of changes. Drives the repaint loop. */
+  takeDirty(connId: ConnId, terminalId: TerminalId): boolean;
 
   /** Send a named special key (async — goes over the WS). */
   sendSpecialKey(connId: ConnId, terminalId: TerminalId, key: SpecialKey): Promise<void>;
 
   /** Flat list of every terminal id across all projects. */
   getAllTerminalIds(connId: ConnId): TerminalId[];
+
+  // ── agent usage (usage.rs) ───────────────────────────────────────────────
+
+  /** Latest Claude / Codex / Grok usage snapshot the server pushed; `undefined` before the first. */
+  getUsage(connId: ConnId): UsageInfo | undefined;
+  /** Changes whenever the stored snapshot changes (`0` before the first). Poll this, then `getUsage`. */
+  getUsageRevision(connId: ConnId): number;
+  /**
+   * Ask the daemon to refetch (`provider` `claude` / `codex` / `grok`, or all when
+   * `undefined`). Throttled to 60 s per provider; the result arrives as a new
+   * snapshot. Resolves to whether a fetch is now running for the requested
+   * provider(s): `false` means throttled, so no new result is coming.
+   */
+  requestUsageRefresh(connId: ConnId, provider: string | undefined): Promise<boolean>;
 
   // ── terminal actions (state.rs, async) ───────────────────────────────────
 
@@ -480,6 +754,68 @@ export interface OkenaNative {
     targetTerminalId: TerminalId,
     zone: string,
   ): Promise<void>;
+
+  // ── File upload ─────────────────────────────────────────────────────────
+
+  /**
+   * Upload the file at `localPath` (a filesystem path, not a URI; at most
+   * 64 MiB) to the server host; resolves to its path there.
+   */
+  uploadFile(connId: ConnId, localPath: string): Promise<string>;
+
+  // ── Claude remote (lib.rs; JSON strings — parse them with ./claude) ──────
+
+  /** Open Claude dialogs per terminal, from the cached state (sync). */
+  getClaudeDialogCounts(connId: ConnId): Record<TerminalId, number>;
+  /** Terminals whose `claude` is connected to Claude remote (sync). */
+  getClaudeSessions(connId: ConnId): TerminalId[];
+  /** JSON `ApiClaudeSession`. */
+  claudeGetSession(connId: ConnId, terminalId: TerminalId): Promise<string>;
+  /**
+   * JSON `ApiClaudeTranscriptPage`. Cursor `0n` asks for the first page; pass
+   * back the previous page's `cursor` and `session_id` for newer entries.
+   * `agentId` reads that subagent's transcript.
+   * (`u64` Rust-side, which ubrn maps to `bigint`.)
+   */
+  claudeGetTranscript(
+    connId: ConnId,
+    terminalId: TerminalId,
+    cursor: bigint,
+    sessionId: string | undefined,
+    agentId: string | undefined,
+  ): Promise<string>;
+  /** JSON `ApiClaudeSubagentList`. */
+  claudeGetSubagents(connId: ConnId, terminalId: TerminalId): Promise<string>;
+  /** JSON `ApiClaudePromptResponse`; rejects with the server's reason (400 / 409). */
+  claudeSendPrompt(connId: ConnId, terminalId: TerminalId, text: string): Promise<string>;
+  /**
+   * `decisionJson` is an `ApiClaudeDecision`. Rejects with
+   * {@link CLAUDE_DIALOG_GONE_MESSAGE} when the dialog is no longer open.
+   */
+  claudeAnswerDialog(
+    connId: ConnId,
+    terminalId: TerminalId,
+    dialogId: string,
+    decisionJson: string,
+  ): Promise<void>;
+}
+
+/** Mirrors `DIALOG_GONE_MESSAGE` in `crates/okena-mobile-ffi/src/claude.rs`. */
+export const CLAUDE_DIALOG_GONE_MESSAGE = 'dialog already answered';
+
+/**
+ * The message of an error thrown by a native call. ubrn throws
+ * `MobileFfiError.Action` with the Rust message under `.inner.message`; mocks
+ * and JS code throw plain errors.
+ */
+export function nativeErrorMessage(error: unknown): string {
+  if (typeof error === 'object' && error !== null && 'inner' in error) {
+    const inner = error.inner;
+    if (typeof inner === 'object' && inner !== null && 'message' in inner) {
+      if (typeof inner.message === 'string') return inner.message;
+    }
+  }
+  return error instanceof Error ? error.message : String(error);
 }
 
 /**
@@ -508,17 +844,23 @@ export interface OkenaNative {
  *     `.inner.message`). App wants `{ kind: 'lowercase' }`. → `ConnectionStatus`.
  *   - Fieldless enums → a numeric TS enum (`CursorShape.Block === 0`). App wants
  *     the lowercase string. → `getCursor().shape`.
- *   - Map-typed record fields → a JS `Map`. App indexes them as plain objects.
- *     → `ProjectInfo.terminalNames`.
+ *   - Map-typed record fields and returns → a JS `Map`. App indexes them as
+ *     plain objects. → `ProjectInfo.terminalNames` / `.terminalAgentStatus`,
+ *     `getClaudeDialogCounts()`.
  * Plain-string enums (split direction, diff mode) and all other record fields
  * already match (camelCase), so they pass through untouched.
  */
-function toConnectionStatus(s: {tag?: string; inner?: {message?: string}}): ConnectionStatus {
+function toConnectionStatus(s: {
+  tag?: string;
+  inner?: {message?: string; attempt?: number};
+}): ConnectionStatus {
   switch (s?.tag) {
     case 'Disconnected':
       return {kind: 'disconnected'};
     case 'Connecting':
       return {kind: 'connecting'};
+    case 'Reconnecting':
+      return {kind: 'reconnecting', attempt: Number(s.inner?.attempt ?? 1)};
     case 'Connected':
       return {kind: 'connected'};
     case 'Pairing':
@@ -538,14 +880,100 @@ function toCursorState(c: {col: number; row: number; shape: number; visible: boo
   return {col: c.col, row: c.row, visible: c.visible, shape: CURSOR_SHAPES[c.shape] ?? 'block'};
 }
 
-// Generated records carry `terminalNames` as a JS `Map`; the app reads it as a
-// plain `Record`. Convert and pass everything else through.
-function toProjectInfo(p: ProjectInfo & {terminalNames: unknown}): ProjectInfo {
-  const names = p.terminalNames;
+// Generated records carry `terminalNames` / `terminalAgentStatus` as JS `Map`s
+// and u64 fields as `bigint`; the app reads plain `Record`s and numbers.
+// Convert and pass everything else through. Bindings generated before a field
+// existed omit it, so default it.
+type GenProjectInfo = Omit<
+  ProjectInfo,
+  'worktreeIds' | 'terminalNames' | 'terminalAgentStatus' | 'pinned' | 'lastActivityAt'
+> & {
+  terminalNames: unknown;
+  worktreeIds?: ProjectId[];
+  terminalAgentStatus?: unknown;
+  pinned?: boolean;
+  lastActivityAt?: bigint | number;
+};
+
+function toRecord<V>(value: unknown): Record<string, V> {
+  if (value instanceof Map) return Object.fromEntries(value) as Record<string, V>;
+  return (value as Record<string, V> | undefined) ?? {};
+}
+
+function mapEntries(value: unknown): Array<[unknown, unknown]> {
+  if (value instanceof Map) return Array.from(value.entries());
+  if (typeof value === 'object' && value !== null) return Object.entries(value);
+  return [];
+}
+
+/** A generated `Map` (or plain object) → `Record`, keeping entries `parse` accepts. */
+function parseRecord<V>(value: unknown, parse: (v: unknown) => V | undefined): Record<string, V> {
+  const out: Record<string, V> = {};
+  for (const [key, raw] of mapEntries(value)) {
+    const parsed = parse(raw);
+    if (typeof key === 'string' && parsed !== undefined) out[key] = parsed;
+  }
+  return out;
+}
+
+const asString = (v: unknown): string | undefined => (typeof v === 'string' ? v : undefined);
+
+function parseStrings(value: unknown): string[] {
+  return Array.isArray(value) ? value.filter((v): v is string => typeof v === 'string') : [];
+}
+
+const asCount = (v: unknown): number | undefined =>
+  typeof v === 'number' && Number.isInteger(v) && v >= 0 ? v : undefined;
+
+function toAgentStatusInfo(v: unknown): AgentStatusInfo | undefined {
+  if (typeof v !== 'object' || v === null) return undefined;
+  const lifecycle = 'lifecycle' in v ? toAgentLifecycle(v.lifecycle) : undefined;
+  if (lifecycle === undefined) return undefined;
+  return {lifecycle, custom: 'custom' in v ? asString(v.custom) : undefined};
+}
+
+function toProjectInfo(p: GenProjectInfo): ProjectInfo {
   return {
     ...p,
-    terminalNames:
-      names instanceof Map ? Object.fromEntries(names) : (names as Record<string, string>),
+    terminalNames: toRecord<string>(p.terminalNames),
+    worktreeIds: p.worktreeIds ?? [],
+    terminalAgentStatus: parseRecord(p.terminalAgentStatus, toAgentStatusInfo),
+    pinned: p.pinned ?? false,
+    lastActivityAt: p.lastActivityAt === undefined ? undefined : Number(p.lastActivityAt),
+  };
+}
+
+/** Payload bytes received since connecting (framing overhead excluded). */
+export interface TrafficStats {
+  ptyBytes: number;
+  snapshotBytes: number;
+  stateBytes: number;
+  stateFetches: number;
+  settingsBytes: number;
+  eventBytes: number;
+}
+
+type GenTrafficStats = { [K in keyof TrafficStats]: bigint | number };
+
+function toTrafficStats(s: GenTrafficStats): TrafficStats {
+  return {
+    ptyBytes: Number(s.ptyBytes),
+    snapshotBytes: Number(s.snapshotBytes),
+    stateBytes: Number(s.stateBytes),
+    stateFetches: Number(s.stateFetches),
+    settingsBytes: Number(s.settingsBytes),
+    eventBytes: Number(s.eventBytes),
+  };
+}
+
+type GenTerminalActivity = Omit<TerminalActivity, 'lastOutputMsAgo'> & {
+  lastOutputMsAgo?: bigint | number;
+};
+
+function toTerminalActivity(a: GenTerminalActivity): TerminalActivity {
+  return {
+    ...a,
+    lastOutputMsAgo: a.lastOutputMsAgo === undefined ? undefined : Number(a.lastOutputMsAgo),
   };
 }
 
@@ -580,10 +1008,68 @@ export function getOkenaNative(): OkenaNative {
       getCursor: (connId: ConnId, terminalId: TerminalId) =>
         toCursorState(gen.getCursor(connId, terminalId)),
       getProjects: (connId: ConnId) =>
-        (gen.getProjects(connId) as Array<ProjectInfo & {terminalNames: unknown}>).map(
-          toProjectInfo,
-        ),
+        (gen.getProjects(connId) as GenProjectInfo[]).map(toProjectInfo),
+      // Bindings generated before the activity fns existed: no signals.
+      getTerminalActivity: (connId: ConnId) =>
+        typeof gen.getTerminalActivity === 'function'
+          ? (gen.getTerminalActivity(connId) as GenTerminalActivity[]).map(toTerminalActivity)
+          : [],
+      markTerminalSeen: (connId: ConnId, terminalId: TerminalId) => {
+        if (typeof gen.markTerminalSeen === 'function') gen.markTerminalSeen(connId, terminalId);
+      },
+      // Bindings generated before `set_streamed_terminals` existed stream
+      // every terminal, as before.
+      setStreamedTerminals: (connId: ConnId, terminalIds: TerminalId[]) => {
+        if (typeof gen.setStreamedTerminals === 'function')
+          gen.setStreamedTerminals(connId, terminalIds);
+      },
+      // Bindings generated before `scroll_wheel` / `take_dirty` existed: keep
+      // scrolling the local scrollback and keep the always-repaint loop.
+      scrollWheel:
+        typeof gen.scrollWheel === 'function'
+          ? gen.scrollWheel
+          : (connId: ConnId, terminalId: TerminalId, lines: number) =>
+              gen.scroll(connId, terminalId, lines),
+      takeDirty: typeof gen.takeDirty === 'function' ? gen.takeDirty : gen.isDirty,
+      // Bindings generated before Claude remote existed: no dialogs, no sessions.
+      getClaudeDialogCounts: (connId: ConnId) =>
+        typeof gen.getClaudeDialogCounts === 'function'
+          ? parseRecord(gen.getClaudeDialogCounts(connId), asCount)
+          : {},
+      getClaudeSessions: (connId: ConnId) =>
+        typeof gen.getClaudeSessions === 'function'
+          ? parseStrings(gen.getClaudeSessions(connId))
+          : [],
+      // Bindings generated before the usage API: no usage, refresh is a no-op.
+      getUsage: (connId: ConnId) =>
+        typeof gen.getUsage === 'function' ? (gen.getUsage(connId) as UsageInfo | undefined) : undefined,
+      getUsageRevision: (connId: ConnId) =>
+        typeof gen.getUsageRevision === 'function' ? (gen.getUsageRevision(connId) as number) : 0,
+      requestUsageRefresh: (connId: ConnId, provider: string | undefined) =>
+        typeof gen.requestUsageRefresh === 'function'
+          ? (gen.requestUsageRefresh(connId, provider) as Promise<boolean>)
+          : Promise.resolve(false),
       canReportCertFingerprint: () => pinsReadable,
+      // Bindings generated before the lifecycle hooks existed: no-ops, and
+      // "Retry now" falls back to a fresh connect.
+      onAppForeground: () => {
+        if (typeof gen.onAppForeground === 'function') gen.onAppForeground();
+      },
+      onAppBackground: () => {
+        if (typeof gen.onAppBackground === 'function') gen.onAppBackground();
+      },
+      setAppInBackground: (background: boolean) => {
+        if (typeof gen.setAppInBackground === 'function') gen.setAppInBackground(background);
+      },
+      getTrafficStats: (connId: ConnId) => {
+        if (typeof gen.getTrafficStats !== 'function') return undefined;
+        const stats = gen.getTrafficStats(connId) as GenTrafficStats | undefined;
+        return stats === undefined ? undefined : toTrafficStats(stats);
+      },
+      reconnectNow: (connId: ConnId) => {
+        if (typeof gen.reconnectNow === 'function') gen.reconnectNow(connId);
+      },
+      canReconnectNow: () => typeof gen.reconnectNow === 'function',
       getCertFingerprint: (connId: ConnId) =>
         pinsReadable ? gen.getCertFingerprint(connId) : undefined,
     } as OkenaNative;

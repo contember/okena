@@ -55,6 +55,130 @@ pub fn spawn_and_reap(cmd: &mut std::process::Command) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Variables Claude Code sets for the session it runs, which mark a child as
+/// running inside that agent. An exact list, not the `CLAUDE_CODE_` prefix:
+/// that prefix also names user configuration (`CLAUDE_CODE_USE_BEDROCK`,
+/// `CLAUDE_CODE_OAUTH_TOKEN`, …) that panes must keep.
+pub const AGENT_SESSION_VARS: &[&str] = &[
+    "CLAUDECODE",
+    "CLAUDE_CODE_ENTRYPOINT",
+    "CLAUDE_CODE_SSE_PORT",
+    "CLAUDE_CODE_SESSION_ID",
+    "CLAUDE_CODE_CHILD_SESSION",
+    "CLAUDE_CODE_SESSION_ATTENDED",
+    "CLAUDE_CODE_MESSAGING_SOCKET",
+    "CLAUDE_CODE_MESSAGING_TOKEN",
+    "CLAUDE_CODE_EXECPATH",
+    "CLAUDE_PID",
+];
+
+/// Environment that ties a process to the Okena pane or agent session it was
+/// started from. A detached relaunch must not carry it: a new Okena would
+/// otherwise think it runs inside that pane, and pass it on to its own panes.
+fn is_launcher_variable(name: &str) -> bool {
+    name == "OKENA_TERMINAL_ID"
+        || name.starts_with("OKENA_TTY")
+        || name.starts_with("OKENA_AGENT")
+        || AGENT_SESSION_VARS.contains(&name)
+}
+
+/// Configure `cmd` to run independently of the process that starts it: its own
+/// session (no controlling terminal, no job-control signals from the launching
+/// shell), stdio on `/dev/null`, and none of the launcher's pane or agent
+/// variables. Use it for a process that must outlive its launcher; the caller
+/// owns the returned child. [`spawn_detached`] also reaps it.
+pub fn detach(cmd: &mut std::process::Command) -> &mut std::process::Command {
+    let inherited = std::env::vars_os().map(|(name, _)| name);
+    let explicit: Vec<std::ffi::OsString> =
+        cmd.get_envs().map(|(name, _)| name.to_owned()).collect();
+    for name in inherited.chain(explicit) {
+        if name.to_str().is_some_and(is_launcher_variable) {
+            cmd.env_remove(name);
+        }
+    }
+    cmd.stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        // SAFETY: the closure runs in the forked child before exec and calls
+        // only the async-signal-safe `setsid`.
+        unsafe {
+            cmd.pre_exec(|| {
+                if libc::setsid() == -1 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+    }
+    cmd
+}
+
+/// Spawn `cmd` [`detach`]ed and reap it on a background thread. Returns its pid.
+pub fn spawn_detached(cmd: &mut std::process::Command) -> std::io::Result<u32> {
+    let mut child = detach(cmd).spawn()?;
+    let pid = child.id();
+    std::thread::spawn(move || match child.wait() {
+        // A launcher like macOS `open` reports failure only through its status.
+        Ok(status) if !status.success() => {
+            log::warn!("Detached process {pid} exited with {status}");
+        }
+        Ok(_) => {}
+        Err(err) => log::warn!("Failed to reap detached process {pid}: {err}"),
+    });
+    Ok(pid)
+}
+
+/// Command that starts the Okena app at `exe` with `args`.
+///
+/// On macOS an executable inside a `.app` bundle starts through LaunchServices
+/// (`open -n -a <bundle> --args …`), so it runs like one started from Finder.
+/// LaunchServices does not pass the caller's environment on, so `args` must
+/// carry everything the new instance needs (e.g. `--profile`).
+pub fn app_launch_command(exe: &std::path::Path, args: &[String]) -> std::process::Command {
+    #[cfg(target_os = "macos")]
+    if let Some(bundle) = app_bundle_of(exe) {
+        let mut cmd = command("open");
+        cmd.arg("-n").arg("-a").arg(bundle).arg("--args").args(args);
+        return cmd;
+    }
+    let mut cmd = command(&exe.to_string_lossy());
+    cmd.args(args);
+    cmd
+}
+
+/// The `.app` bundle an executable at `<bundle>/Contents/MacOS/<name>` lives in.
+#[cfg(any(target_os = "macos", test))]
+fn app_bundle_of(exe: &std::path::Path) -> Option<&std::path::Path> {
+    let macos = exe.parent()?;
+    let contents = macos.parent()?;
+    let bundle = contents.parent()?;
+    let is_bundle = macos.file_name()? == "MacOS"
+        && contents.file_name()? == "Contents"
+        && bundle.extension()? == "app";
+    is_bundle.then_some(bundle)
+}
+
+/// Wait for an opener without terminating the application it launches.
+/// The caller must run this off the UI thread: some openers stay alive until
+/// the application closes.
+pub fn run_opener(cmd: &mut std::process::Command) -> std::io::Result<std::process::Output> {
+    let stderr = tempfile::NamedTempFile::new()?;
+    let status = cmd
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        // File-backed stderr has no EOF dependency on the launched application.
+        .stderr(stderr.reopen()?)
+        .status()?;
+    Ok(std::process::Output {
+        status,
+        stdout: Vec::new(),
+        stderr: std::fs::read(stderr.path())?,
+    })
+}
+
 /// Run a command and capture its output, routed through the global command bus
 /// (bounded concurrency + audit). Concurrency is enforced per [`Lane`]; the
 /// lane defaults to the current thread's (see [`with_lane`]).
@@ -276,6 +400,51 @@ pub mod testing {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
+    #[test]
+    fn opener_leaves_the_launched_application_running() {
+        let pid_file = tempfile::NamedTempFile::new().expect("pid file");
+        let started = std::time::Instant::now();
+        let output = super::run_opener(
+            super::command("/bin/sh")
+                .args(["-c", "sleep 30 & echo $! > \"$1\"", "okena-test"])
+                .arg(pid_file.path()),
+        )
+        .expect("run opener");
+        let elapsed = started.elapsed();
+        let application_pid = read_test_pid(pid_file.path());
+        let application_alive = super::is_process_alive(application_pid);
+        kill_test_process(application_pid);
+
+        assert!(output.status.success());
+        assert!(
+            elapsed < std::time::Duration::from_secs(2),
+            "elapsed: {elapsed:?}"
+        );
+        assert!(application_alive, "the opener's application was terminated");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn opener_preserves_failure_status_and_stderr() {
+        let output = super::run_opener(
+            super::command("/bin/sh").args(["-c", "printf 'no application found\\n' >&2; exit 3"]),
+        )
+        .expect("run opener");
+        assert_eq!(output.status.code(), Some(3));
+        assert_eq!(output.stderr, b"no application found\n");
+    }
+
+    #[test]
+    fn opener_reports_spawn_errors() {
+        let directory = tempfile::tempdir().expect("temp directory");
+        let error = super::run_opener(&mut std::process::Command::new(
+            directory.path().join("missing-opener"),
+        ))
+        .expect_err("missing executable must fail");
+        assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
+    }
+
     /// The point of the sink is arrival time, not content: lines must reach it
     /// while the command still runs. Buffering them until exit would make
     /// progress reporting useless, and that is what the plain reader does.
@@ -326,8 +495,10 @@ mod tests {
         let seen: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
         let sink_seen = seen.clone();
         super::run(
+            // printf writes the CRs itself: Git for Windows' bash drops raw CRs
+            // from a `-c` script.
             super::CommandSpec::new("sh")
-                .args(["-c", "printf 'a: 10%%\rb: 50%%\rc: 100%%\n' >&2"])
+                .args(["-c", r"printf 'a: 10%%\rb: 50%%\rc: 100%%\n' >&2"])
                 .on_stderr_line(move |line| {
                     sink_seen.lock().expect("lock").push(line.to_string());
                 }),
@@ -361,6 +532,75 @@ mod tests {
         let sid: i64 = fields.next().and_then(|f| f.parse().ok()).expect("sid");
         let pid: i64 = fields.next().and_then(|f| f.parse().ok()).expect("pid");
         assert_eq!(sid, pid, "child should be a session leader, got {text:?}");
+    }
+
+    /// A detached relaunch must not stay tied to the pane or agent that started
+    /// it: own session, stdin on `/dev/null`, no pane or agent session
+    /// variables — but the user's Claude Code configuration stays.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_detached_child_leaves_its_launcher_behind() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let out = dir.path().join("report");
+        let script = r#"{
+            echo "pid=$$"
+            echo "sid=$(ps -o sid= -p $$ | tr -d ' ')"
+            echo "stdin=$(readlink /proc/$$/fd/0)"
+            env | grep -E '^(OKENA_|CLAUDE)' | sort
+        } > "$1.tmp" && mv "$1.tmp" "$1""#;
+        let mut cmd = std::process::Command::new("sh");
+        cmd.args(["-c", script, "sh"])
+            .arg(&out)
+            .env_clear()
+            .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+            .env("OKENA_TERMINAL_ID", "pane")
+            .env("OKENA_TTY", "/dev/pts/9")
+            .env("OKENA_TTY_FILE", "/tmp/tty")
+            .env("OKENA_AGENT", "claude-code")
+            .env("CLAUDECODE", "1")
+            .env("CLAUDE_CODE_ENTRYPOINT", "cli")
+            .env("CLAUDE_PID", "4242")
+            .env("CLAUDE_CODE_USE_BEDROCK", "1")
+            .env("OKENA_PROFILE", "work");
+        let pid = super::spawn_detached(&mut cmd).expect("spawn");
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        let report = loop {
+            if let Ok(report) = std::fs::read_to_string(&out) {
+                break report;
+            }
+            assert!(std::time::Instant::now() < deadline, "no report from child");
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        let lines: Vec<&str> = report.lines().collect();
+        assert_eq!(
+            lines,
+            [
+                format!("pid={pid}").as_str(),
+                format!("sid={pid}").as_str(),
+                "stdin=/dev/null",
+                "CLAUDE_CODE_USE_BEDROCK=1",
+                "OKENA_PROFILE=work",
+            ],
+            "{report}"
+        );
+    }
+
+    #[test]
+    fn only_bundled_executables_relaunch_through_their_bundle() {
+        use std::path::Path;
+        assert_eq!(
+            super::app_bundle_of(Path::new("/Applications/Okena.app/Contents/MacOS/okena")),
+            Some(Path::new("/Applications/Okena.app"))
+        );
+        assert_eq!(
+            super::app_bundle_of(Path::new("/usr/local/bin/okena")),
+            None
+        );
+        assert_eq!(
+            super::app_bundle_of(Path::new("/opt/Okena/Contents/MacOS/okena")),
+            None
+        );
     }
 
     use super::*;

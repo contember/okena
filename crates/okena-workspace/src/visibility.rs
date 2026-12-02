@@ -18,14 +18,24 @@ use crate::state::{ProjectData, WindowState, WorkspaceData};
 ///   children) is shown.
 /// - When `focus_individual` is true, a focused parent project does NOT expand
 ///   its worktree children.
+/// - A non-individual focus shows only the members of the group (the project
+///   itself and its worktrees) that are not hidden in this window, unless
+///   `show_hidden_worktrees` is set. When every member is hidden, the focused
+///   project is shown anyway so the zoom is never empty.
 /// - When the window has a folder filter, top-level projects are hidden and
 ///   only projects inside the filtered folder are shown. Focus override still
 ///   wins.
+/// - With `hide_projects_without_terminals`, projects with no terminal are
+///   dropped unless they are pinned or being created. Each worktree is judged
+///   on its own. The focused project itself is always kept, so selecting it
+///   still offers Start Terminal; its empty siblings in a zoomed group are not.
 /// - Worktree children are grouped directly after their parent project.
 pub fn compute_visible_projects<'a>(
     data: &'a WorkspaceData,
     focused: Option<&String>,
     focus_individual: bool,
+    show_hidden_worktrees: bool,
+    hide_projects_without_terminals: bool,
     window: &WindowState,
     active_space: &str,
 ) -> Vec<&'a ProjectData> {
@@ -86,6 +96,7 @@ pub fn compute_visible_projects<'a>(
                                 p,
                                 focused,
                                 focus_individual,
+                                show_hidden_worktrees,
                                 window,
                                 &mut result,
                             );
@@ -108,6 +119,7 @@ pub fn compute_visible_projects<'a>(
                         p,
                         focused,
                         focus_individual,
+                        show_hidden_worktrees,
                         window,
                         &mut result,
                     );
@@ -135,14 +147,29 @@ pub fn compute_visible_projects<'a>(
                         p,
                         focused,
                         focus_individual,
+                        show_hidden_worktrees,
                         window,
                         &mut result,
                     );
                 }
                 continue;
             }
-            push_project_with_worktrees(data, p, focused, focus_individual, window, &mut result);
+            push_project_with_worktrees(
+                data,
+                p,
+                focused,
+                focus_individual,
+                show_hidden_worktrees,
+                window,
+                &mut result,
+            );
         }
+    }
+
+    // Filtered before grouping so an orphaned worktree keeps its own
+    // position, as it does when its parent is in the hidden set.
+    if hide_projects_without_terminals {
+        result.retain(|p| has_overview_presence(p) || focused == Some(&p.id));
     }
 
     // Group worktree children right after their parent project.
@@ -189,15 +216,25 @@ pub fn compute_visible_projects<'a>(
     result
 }
 
+/// Whether a project earns an overview column when projects without terminals
+/// are hidden: it has a terminal, is pinned, or shows creation progress.
+/// Closing is not counted, so closing a hidden empty worktree does not pop it in.
+fn has_overview_presence(p: &ProjectData) -> bool {
+    p.layout.is_some() || p.pinned || p.is_creating
+}
+
 /// Push a project and its worktree children into the result list, respecting
 /// focus filtering: when a project is focused, only show that project (not
 /// sibling worktrees). When a worktree is focused, only show that worktree.
-/// When `individual` is true, even a focused parent shows only itself.
+/// When `individual` is true, even a focused parent shows only itself;
+/// otherwise it shows the group's non-hidden members (all of them with
+/// `show_hidden_worktrees`), falling back to the project alone.
 fn push_project_with_worktrees<'a>(
     data: &'a WorkspaceData,
     p: &'a ProjectData,
     focused: Option<&String>,
     individual: bool,
+    show_hidden_worktrees: bool,
     window: &WindowState,
     result: &mut Vec<&'a ProjectData>,
 ) {
@@ -216,13 +253,25 @@ fn push_project_with_worktrees<'a>(
         }
         Some(fid) => {
             if &p.id == fid {
-                result.push(p);
-                if !individual {
-                    for wt_id in &p.worktree_ids {
-                        if let Some(wt) = data.projects.iter().find(|pp| &pp.id == wt_id) {
-                            result.push(wt);
-                        }
+                if individual {
+                    result.push(p);
+                    return;
+                }
+                let shown =
+                    |id: &String| show_hidden_worktrees || !window.hidden_project_ids.contains(id);
+                let start = result.len();
+                if shown(&p.id) {
+                    result.push(p);
+                }
+                for wt_id in &p.worktree_ids {
+                    if let Some(wt) = data.projects.iter().find(|pp| &pp.id == wt_id)
+                        && shown(&wt.id)
+                    {
+                        result.push(wt);
                     }
+                }
+                if result.len() == start {
+                    result.push(p);
                 }
             } else if p.worktree_ids.contains(fid)
                 && let Some(wt) = data.projects.iter().find(|pp| &pp.id == fid)
@@ -251,15 +300,16 @@ mod tests {
             path: "/tmp/test".to_string(),
             layout: Some(LayoutNode::Terminal {
                 terminal_id: Some(format!("term_{}", id)),
+                start_page: None,
                 pending_agent_resume: None,
                 minimized: false,
                 detached: false,
                 shell_type: ShellType::Default,
                 zoom_level: 1.0,
                 agent: false,
-                show_name_when_inactive: false,
             }),
             terminal_names: HashMap::new(),
+            status: None,
             hidden_terminals: HashMap::new(),
             worktree_info: None,
             worktree_ids: Vec::new(),
@@ -298,6 +348,7 @@ mod tests {
         p.worktree_info = Some(WorktreeMetadata {
             parent_project_id: parent.to_string(),
             color_override: None,
+            custom_name: false,
             main_repo_path: "/tmp/repo".to_string(),
             worktree_path: format!("/tmp/{}", id),
             branch_name: format!("branch-{}", id),
@@ -316,6 +367,7 @@ mod tests {
         WorkspaceData {
             version: 1,
             agent_session_history: Default::default(),
+            dismissed_worktree_paths: Vec::new(),
             projects,
             project_order: order.into_iter().map(String::from).collect(),
             service_panel_heights: HashMap::new(),
@@ -364,7 +416,7 @@ mod tests {
             &[],
         ));
         let window = data.main_window.clone();
-        let visible = compute_visible_projects(&data, None, false, &window, DEFAULT_SPACE_ID);
+        let visible = compute_visible_projects(&data, None, false, false, false, &window, DEFAULT_SPACE_ID);
         assert_eq!(
             visible.iter().map(|p| p.id.as_str()).collect::<Vec<_>>(),
             ["a1", "s1"],
@@ -384,14 +436,14 @@ mod tests {
         ));
         data.projects[0].closed_at = Some(1);
         let window = data.main_window.clone();
-        let visible = compute_visible_projects(&data, None, false, &window, DEFAULT_SPACE_ID);
+        let visible = compute_visible_projects(&data, None, false, false, false, &window, DEFAULT_SPACE_ID);
         assert_eq!(
             visible.iter().map(|p| p.id.as_str()).collect::<Vec<_>>(),
             ["a2"]
         );
         // Opened from the history, it shows like any focused session.
         let focused = "a1".to_string();
-        let visible = compute_visible_projects(&data, Some(&focused), true, &window, DEFAULT_SPACE_ID);
+        let visible = compute_visible_projects(&data, Some(&focused), true, false, false, &window, DEFAULT_SPACE_ID);
         assert_eq!(
             visible.iter().map(|p| p.id.as_str()).collect::<Vec<_>>(),
             ["a1"]
@@ -409,7 +461,7 @@ mod tests {
             &[],
         ));
         let window = data.main_window.clone();
-        assert!(compute_visible_projects(&data, None, false, &window, DEFAULT_SPACE_ID).is_empty());
+        assert!(compute_visible_projects(&data, None, false, false, false, &window, DEFAULT_SPACE_ID).is_empty());
     }
 
     #[test]
@@ -425,7 +477,7 @@ mod tests {
         ));
         let window = data.main_window.clone();
         let focused = "a2".to_string();
-        let visible = compute_visible_projects(&data, Some(&focused), true, &window, DEFAULT_SPACE_ID);
+        let visible = compute_visible_projects(&data, Some(&focused), true, false, false, &window, DEFAULT_SPACE_ID);
         assert_eq!(
             visible.iter().map(|p| p.id.as_str()).collect::<Vec<_>>(),
             ["a2"]
@@ -445,7 +497,7 @@ mod tests {
             &["a1"],
         ));
         let window = data.main_window.clone();
-        let visible = compute_visible_projects(&data, None, false, &window, DEFAULT_SPACE_ID);
+        let visible = compute_visible_projects(&data, None, false, false, false, &window, DEFAULT_SPACE_ID);
         assert_eq!(
             visible.iter().map(|p| p.id.as_str()).collect::<Vec<_>>(),
             ["a2"]
@@ -462,7 +514,7 @@ mod tests {
             &[],
         );
         let window = data.main_window.clone();
-        let visible = compute_visible_projects(&data, None, false, &window, DEFAULT_SPACE_ID);
+        let visible = compute_visible_projects(&data, None, false, false, false, &window, DEFAULT_SPACE_ID);
         assert_eq!(
             visible.iter().map(|p| p.id.as_str()).collect::<Vec<_>>(),
             ["repo1", "a1"]
@@ -476,7 +528,7 @@ mod tests {
             vec!["p1", "p2", "p3"],
             &["p2"],
         );
-        let visible = compute_visible_projects(&data, None, false, &data.main_window, DEFAULT_SPACE_ID);
+        let visible = compute_visible_projects(&data, None, false, false, false, &data.main_window, DEFAULT_SPACE_ID);
         assert_eq!(visible.len(), 2);
         assert_eq!(visible[0].id, "p1");
         assert_eq!(visible[1].id, "p3");
@@ -490,7 +542,15 @@ mod tests {
             &["p3"],
         );
         let focused = "p3".to_string();
-        let visible = compute_visible_projects(&data, Some(&focused), false, &data.main_window, DEFAULT_SPACE_ID);
+        let visible = compute_visible_projects(
+            &data,
+            Some(&focused),
+            false,
+            false,
+            false,
+            &data.main_window,
+            DEFAULT_SPACE_ID,
+        );
         assert_eq!(visible.len(), 1);
         assert_eq!(visible[0].id, "p3");
     }
@@ -509,7 +569,8 @@ mod tests {
             project_ids: vec!["p1".to_string(), "p2".to_string()],
             folder_color: FolderColor::default(),
         });
-        let visible = compute_visible_projects(&data, None, false, &WindowState::default(), DEFAULT_SPACE_ID);
+        let visible =
+            compute_visible_projects(&data, None, false, false, false, &WindowState::default(), DEFAULT_SPACE_ID);
         assert_eq!(visible.len(), 2);
     }
 
@@ -531,7 +592,7 @@ mod tests {
             folder_filter: Some("f1".to_string()),
             ..WindowState::default()
         };
-        let visible = compute_visible_projects(&data, None, false, &window, DEFAULT_SPACE_ID);
+        let visible = compute_visible_projects(&data, None, false, false, false, &window, DEFAULT_SPACE_ID);
         assert_eq!(visible.len(), 2);
         assert!(visible.iter().all(|p| p.id != "p3"));
     }
@@ -542,10 +603,73 @@ mod tests {
         parent.worktree_ids = vec!["wt1".to_string()];
         let wt1 = make_wt("wt1", "parent");
         let data = make_data(vec![parent, wt1], vec!["parent"], &[]);
-        let visible = compute_visible_projects(&data, None, false, &WindowState::default(), DEFAULT_SPACE_ID);
+        let visible =
+            compute_visible_projects(&data, None, false, false, false, &WindowState::default(), DEFAULT_SPACE_ID);
         assert_eq!(visible.len(), 2);
         assert_eq!(visible[0].id, "parent");
         assert_eq!(visible[1].id, "wt1");
+    }
+
+    #[test]
+    fn hiding_projects_without_terminals_judges_each_worktree_on_its_own() {
+        let mut parent = make_project("parent");
+        parent.layout = None;
+        parent.worktree_ids = vec!["wt-active".to_string(), "wt-empty".to_string()];
+        let mut empty = make_wt("wt-empty", "parent");
+        empty.layout = None;
+        let data = make_data(
+            vec![parent, make_wt("wt-active", "parent"), empty],
+            vec!["parent"],
+            &[],
+        );
+        let visible: Vec<&str> =
+            compute_visible_projects(&data, None, false, false, true, &WindowState::default(), DEFAULT_SPACE_ID)
+                .iter()
+                .map(|p| p.id.as_str())
+                .collect();
+        assert_eq!(visible, vec!["wt-active"]);
+    }
+
+    #[test]
+    fn hiding_projects_without_terminals_keeps_creation_progress() {
+        let mut creating = make_project("creating");
+        creating.layout = None;
+        creating.is_creating = true;
+        creating.creating_progress = Some("Checking out files 42%".to_string());
+        let mut closing = make_project("closing");
+        closing.layout = None;
+        closing.is_closing = true;
+        let data = make_data(vec![creating, closing], vec!["creating", "closing"], &[]);
+        let visible: Vec<&str> =
+            compute_visible_projects(&data, None, false, false, true, &WindowState::default(), DEFAULT_SPACE_ID)
+                .iter()
+                .map(|p| p.id.as_str())
+                .collect();
+        assert_eq!(visible, vec!["creating"]);
+    }
+
+    #[test]
+    fn zoomed_group_drops_empty_siblings_but_keeps_the_focused_project() {
+        let mut parent = make_project("parent");
+        parent.layout = None;
+        parent.worktree_ids = vec!["wt-active".to_string(), "wt-empty".to_string()];
+        let mut empty = make_wt("wt-empty", "parent");
+        empty.layout = None;
+        let data = make_data(
+            vec![parent, make_wt("wt-active", "parent"), empty],
+            vec!["parent"],
+            &[],
+        );
+        let focused = "parent".to_string();
+        let ids = |focused: &String, individual: bool| -> Vec<String> {
+            compute_visible_projects(&data, Some(focused), individual, false, true, &WindowState::default(), DEFAULT_SPACE_ID)
+            .iter()
+            .map(|p| p.id.clone())
+            .collect()
+        };
+        assert_eq!(ids(&focused, false), vec!["parent", "wt-active"]);
+        assert_eq!(ids(&focused, true), vec!["parent"]);
+        assert_eq!(ids(&"wt-empty".to_string(), false), vec!["wt-empty"]);
     }
 
     #[test]
@@ -555,10 +679,91 @@ mod tests {
         let wt1 = make_wt("wt1", "parent");
         let data = make_data(vec![parent, wt1], vec!["parent"], &[]);
         let focused = "wt1".to_string();
-        let visible =
-            compute_visible_projects(&data, Some(&focused), false, &WindowState::default(), DEFAULT_SPACE_ID);
+        let visible = compute_visible_projects(
+            &data,
+            Some(&focused),
+            false,
+            false,
+            false,
+            &WindowState::default(),
+            DEFAULT_SPACE_ID,
+        );
         assert_eq!(visible.len(), 1);
         assert_eq!(visible[0].id, "wt1");
+    }
+
+    fn parent_with_two_worktrees(hidden: &[&str]) -> WorkspaceData {
+        let mut parent = make_project("parent");
+        parent.worktree_ids = vec!["wt1".to_string(), "wt2".to_string()];
+        let wt1 = make_wt("wt1", "parent");
+        let wt2 = make_wt("wt2", "parent");
+        make_data(vec![parent, wt1, wt2], vec!["parent"], hidden)
+    }
+
+    #[test]
+    fn focus_parent_skips_hidden_worktrees() {
+        let data = parent_with_two_worktrees(&["wt2"]);
+        let focused = "parent".to_string();
+        let visible = compute_visible_projects(&data, Some(&focused), false, false, false, &data.main_window, DEFAULT_SPACE_ID);
+        let ids: Vec<&str> = visible.iter().map(|p| p.id.as_str()).collect();
+        assert_eq!(ids, vec!["parent", "wt1"]);
+    }
+
+    #[test]
+    fn focus_parent_shows_hidden_worktrees_when_enabled() {
+        let data = parent_with_two_worktrees(&["wt2"]);
+        let focused = "parent".to_string();
+        let visible =
+            compute_visible_projects(&data, Some(&focused), false, true, false, &data.main_window, DEFAULT_SPACE_ID);
+        let ids: Vec<&str> = visible.iter().map(|p| p.id.as_str()).collect();
+        assert_eq!(ids, vec!["parent", "wt1", "wt2"]);
+    }
+
+    #[test]
+    fn focus_hidden_parent_shows_only_its_visible_worktrees() {
+        let data = parent_with_two_worktrees(&["parent", "wt1"]);
+        let focused = "parent".to_string();
+        let visible = compute_visible_projects(&data, Some(&focused), false, false, false, &data.main_window, DEFAULT_SPACE_ID);
+        let ids: Vec<&str> = visible.iter().map(|p| p.id.as_str()).collect();
+        assert_eq!(ids, vec!["wt2"]);
+    }
+
+    #[test]
+    fn focus_fully_hidden_group_falls_back_to_the_project() {
+        let data = parent_with_two_worktrees(&["parent", "wt1", "wt2"]);
+        let focused = "parent".to_string();
+        let visible = compute_visible_projects(&data, Some(&focused), false, false, false, &data.main_window, DEFAULT_SPACE_ID);
+        let ids: Vec<&str> = visible.iter().map(|p| p.id.as_str()).collect();
+        assert_eq!(ids, vec!["parent"]);
+    }
+
+    #[test]
+    fn focus_hidden_parent_shows_whole_group_when_enabled() {
+        let data = parent_with_two_worktrees(&["parent", "wt1"]);
+        let focused = "parent".to_string();
+        let visible =
+            compute_visible_projects(&data, Some(&focused), false, true, false, &data.main_window, DEFAULT_SPACE_ID);
+        let ids: Vec<&str> = visible.iter().map(|p| p.id.as_str()).collect();
+        assert_eq!(ids, vec!["parent", "wt1", "wt2"]);
+    }
+
+    #[test]
+    fn focus_hidden_parent_individual_still_shows_it() {
+        let data = parent_with_two_worktrees(&["parent"]);
+        let focused = "parent".to_string();
+        let visible =
+            compute_visible_projects(&data, Some(&focused), true, false, false, &data.main_window, DEFAULT_SPACE_ID);
+        let ids: Vec<&str> = visible.iter().map(|p| p.id.as_str()).collect();
+        assert_eq!(ids, vec!["parent"]);
+    }
+
+    #[test]
+    fn focus_on_hidden_worktree_still_shows_it() {
+        let data = parent_with_two_worktrees(&["wt2"]);
+        let focused = "wt2".to_string();
+        let visible = compute_visible_projects(&data, Some(&focused), false, false, false, &data.main_window, DEFAULT_SPACE_ID);
+        let ids: Vec<&str> = visible.iter().map(|p| p.id.as_str()).collect();
+        assert_eq!(ids, vec!["wt2"]);
     }
 
     #[test]
@@ -568,8 +773,15 @@ mod tests {
         let wt1 = make_wt("wt1", "parent");
         let data = make_data(vec![parent, wt1], vec!["parent"], &[]);
         let focused = "parent".to_string();
-        let visible =
-            compute_visible_projects(&data, Some(&focused), true, &WindowState::default(), DEFAULT_SPACE_ID);
+        let visible = compute_visible_projects(
+            &data,
+            Some(&focused),
+            true,
+            false,
+            false,
+            &WindowState::default(),
+            DEFAULT_SPACE_ID,
+        );
         assert_eq!(visible.len(), 1);
         assert_eq!(visible[0].id, "parent");
     }
@@ -581,7 +793,7 @@ mod tests {
         let parent = make_project("p1");
         let w1 = make_wt("w1", "p1");
         let data = make_data(vec![parent, w1], vec!["p1", "w1"], &["p1"]);
-        let visible = compute_visible_projects(&data, None, false, &data.main_window, DEFAULT_SPACE_ID);
+        let visible = compute_visible_projects(&data, None, false, false, false, &data.main_window, DEFAULT_SPACE_ID);
         assert_eq!(visible.len(), 1);
         assert_eq!(visible[0].id, "w1");
     }
@@ -598,7 +810,7 @@ mod tests {
         );
         let mut window = WindowState::default();
         window.hidden_project_ids.insert("p2".to_string());
-        let visible = compute_visible_projects(&data, None, false, &window, DEFAULT_SPACE_ID);
+        let visible = compute_visible_projects(&data, None, false, false, false, &window, DEFAULT_SPACE_ID);
         let ids: Vec<&str> = visible.iter().map(|p| p.id.as_str()).collect();
         assert_eq!(ids, vec!["p1", "p3"]);
     }
@@ -614,7 +826,7 @@ mod tests {
         let data = make_data(vec![parent, wt1], vec!["parent"], &[]);
         let mut window = WindowState::default();
         window.hidden_project_ids.insert("wt1".to_string());
-        let visible = compute_visible_projects(&data, None, false, &window, DEFAULT_SPACE_ID);
+        let visible = compute_visible_projects(&data, None, false, false, false, &window, DEFAULT_SPACE_ID);
         let ids: Vec<&str> = visible.iter().map(|p| p.id.as_str()).collect();
         assert_eq!(ids, vec!["parent"]);
     }
@@ -640,7 +852,7 @@ mod tests {
             folder_filter: Some("f1".to_string()),
             ..Default::default()
         };
-        let visible = compute_visible_projects(&data, None, false, &window, DEFAULT_SPACE_ID);
+        let visible = compute_visible_projects(&data, None, false, false, false, &window, DEFAULT_SPACE_ID);
         let ids: Vec<&str> = visible.iter().map(|p| p.id.as_str()).collect();
         assert_eq!(ids, vec!["p1", "p2"]);
     }
@@ -669,7 +881,7 @@ mod tests {
             ..WindowState::default()
         };
         let focused = "p3".to_string();
-        let visible = compute_visible_projects(&data, Some(&focused), false, &window, DEFAULT_SPACE_ID);
+        let visible = compute_visible_projects(&data, Some(&focused), false, false, false, &window, DEFAULT_SPACE_ID);
         let ids: Vec<&str> = visible.iter().map(|p| p.id.as_str()).collect();
         assert_eq!(ids, vec!["p3"]);
     }
@@ -704,7 +916,7 @@ mod tests {
             ..WindowState::default()
         };
         let focused = "b1".to_string();
-        let visible = compute_visible_projects(&data, Some(&focused), false, &window, DEFAULT_SPACE_ID);
+        let visible = compute_visible_projects(&data, Some(&focused), false, false, false, &window, DEFAULT_SPACE_ID);
         let ids: Vec<&str> = visible.iter().map(|p| p.id.as_str()).collect();
         assert_eq!(ids, vec!["b1"]);
     }
@@ -724,10 +936,10 @@ mod tests {
         data.projects.push(in_space("p2", "client-a"));
         data.project_order = vec!["p1".into(), "p2".into()];
 
-        let here = compute_visible_projects(&data, None, false, &WindowState::default(), DEFAULT_SPACE_ID);
+        let here = compute_visible_projects(&data, None, false, false, false, &WindowState::default(), DEFAULT_SPACE_ID);
         assert_eq!(here.iter().map(|p| p.id.as_str()).collect::<Vec<_>>(), ["p1"]);
 
-        let there = compute_visible_projects(&data, None, false, &WindowState::default(), "client-a");
+        let there = compute_visible_projects(&data, None, false, false, false, &WindowState::default(), "client-a");
         assert_eq!(there.iter().map(|p| p.id.as_str()).collect::<Vec<_>>(), ["p2"]);
     }
 
@@ -737,7 +949,7 @@ mod tests {
         data.projects.push(in_space("p1", DEFAULT_SPACE_ID));
         data.project_order = vec!["p1".into()];
         let visible =
-            compute_visible_projects(&data, None, false, &WindowState::default(), "client-a");
+            compute_visible_projects(&data, None, false, false, false, &WindowState::default(), "client-a");
         assert!(visible.is_empty());
     }
 
@@ -767,7 +979,7 @@ mod tests {
             agents_overview: true,
             ..Default::default()
         };
-        let visible = compute_visible_projects(&data, None, false, &window, "client-a");
+        let visible = compute_visible_projects(&data, None, false, false, false, &window, "client-a");
         assert_eq!(visible.iter().map(|p| p.id.as_str()).collect::<Vec<_>>(), ["a1"]);
     }
 
@@ -783,13 +995,7 @@ mod tests {
             space_id: "client-a".into(),
         });
         data.project_order = vec!["f1".into()];
-        let visible = compute_visible_projects(
-            &data,
-            None,
-            false,
-            &WindowState::default(),
-            DEFAULT_SPACE_ID,
-        );
+        let visible = compute_visible_projects(&data, None, false, false, false, &WindowState::default(), DEFAULT_SPACE_ID);
         assert!(visible.is_empty());
     }
 
@@ -801,13 +1007,7 @@ mod tests {
         data.projects.push(in_space("p1", "client-a"));
         data.project_order = vec!["p1".into()];
         let focused = "p1".to_string();
-        let visible = compute_visible_projects(
-            &data,
-            Some(&focused),
-            false,
-            &WindowState::default(),
-            DEFAULT_SPACE_ID,
-        );
+        let visible = compute_visible_projects(&data, Some(&focused), false, false, false, &WindowState::default(), DEFAULT_SPACE_ID);
         assert!(visible.is_empty());
     }
 
@@ -818,6 +1018,7 @@ mod tests {
         parent.worktree_ids = vec!["w1".into()];
         let mut wt = in_space("w1", "client-a");
         wt.worktree_info = Some(WorktreeMetadata {
+            custom_name: false,
             parent_project_id: "p1".into(),
             color_override: None,
             main_repo_path: String::new(),
@@ -831,13 +1032,13 @@ mod tests {
         data.project_order = vec!["p1".into()];
 
         let visible =
-            compute_visible_projects(&data, None, false, &WindowState::default(), "client-a");
+            compute_visible_projects(&data, None, false, false, false, &WindowState::default(), "client-a");
         assert_eq!(
             visible.iter().map(|p| p.id.as_str()).collect::<Vec<_>>(),
             ["p1", "w1"]
         );
         assert!(
-            compute_visible_projects(&data, None, false, &WindowState::default(), DEFAULT_SPACE_ID)
+            compute_visible_projects(&data, None, false, false, false, &WindowState::default(), DEFAULT_SPACE_ID)
                 .is_empty()
         );
     }

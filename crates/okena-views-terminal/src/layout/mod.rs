@@ -6,10 +6,13 @@
 //! - Individual terminal panes
 //! - Focus navigation between panes
 
+pub(crate) mod header_actions;
 pub mod layout_container;
 pub mod navigation;
 mod new_terminal_menu;
 pub mod pane_drag;
 pub mod split_pane;
+pub mod start_page;
 mod tabs;
 pub mod terminal_pane;
+mod zoom_header;

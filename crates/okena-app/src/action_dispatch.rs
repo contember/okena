@@ -9,7 +9,7 @@ use crate::workspace::focus::FocusManager;
 use crate::workspace::state::{ProjectLayoutMode, WindowId, Workspace};
 
 use okena_core::api::ActionRequest;
-use okena_transport::client::strip_prefix;
+use okena_transport::client::{make_prefixed_id, strip_prefix};
 
 use gpui::{AppContext, Entity};
 
@@ -20,11 +20,13 @@ fn canonicalize_layout_action(action: ActionRequest, mode: ProjectLayoutMode) ->
 
     match action {
         ActionRequest::SplitTerminal {
+            start_page,
             project_id,
             path,
             direction,
             shell_type,
         } => ActionRequest::SplitTerminal {
+            start_page,
             project_id,
             path,
             direction: direction.flipped(),
@@ -51,6 +53,14 @@ fn canonicalize_layout_action(action: ActionRequest, mode: ProjectLayoutMode) ->
         },
         other => other,
     }
+}
+
+fn confirmed_terminal_id(response: &serde_json::Value) -> Option<&str> {
+    response
+        .get("terminal_ids")?
+        .get(0)?
+        .as_str()
+        .filter(|id| !id.is_empty())
 }
 
 fn discovered_worktree_project_name(worktree_path: &str, branch: &str) -> String {
@@ -146,6 +156,78 @@ impl ActionDispatcher {
         connection_id == okena_transport::client::LOCAL_DAEMON_CONNECTION_ID
     }
 
+    pub fn supports_start_page(&self, cx: &gpui::App) -> bool {
+        let Self::Remote {
+            connection_id,
+            manager,
+            ..
+        } = self;
+        manager.read(cx).supports_start_page(connection_id)
+    }
+
+    fn dispatch_command_tab(
+        &self,
+        action: ActionRequest,
+        project_id: String,
+        cx: &mut impl AppContext,
+    ) {
+        let Self::Remote {
+            connection_id,
+            manager,
+            workspace,
+            focus_manager,
+            window_id,
+        } = self;
+        let action = strip_remote_ids(action, connection_id);
+        let connection_id = connection_id.clone();
+        let focus_manager = focus_manager.downgrade();
+        let workspace = workspace.downgrade();
+        let window_id = *window_id;
+        manager.update(cx, |manager, cx| {
+            if !manager.supports_command_tabs(&connection_id) {
+                crate::workspace::toast::ToastManager::error(
+                    "Command tabs are unavailable on this daemon",
+                    cx,
+                );
+                return;
+            }
+            let reveal_terminals = crate::settings::settings_entity(cx)
+                .read(cx)
+                .settings
+                .expand_terminal_list_on_open;
+            let result = manager.send_action_with_result(&connection_id, action, cx);
+            cx.spawn(async move |_, cx| {
+                // Request failures already reach the user as a connection warning.
+                let value = match result.await {
+                    Ok(value) => value,
+                    Err(error) => {
+                        log::warn!("Command tab launch failed: {error}");
+                        return;
+                    }
+                };
+                let Some(terminal_id) = confirmed_terminal_id(&value) else {
+                    log::error!("Command tab action returned no terminal ID");
+                    return;
+                };
+                let terminal_id = make_prefixed_id(&connection_id, terminal_id);
+                let _ = focus_manager.update(cx, |fm, cx| {
+                    let _ = workspace.update(cx, |ws, cx| {
+                        ws.request_terminal_focus(
+                            fm,
+                            window_id,
+                            project_id,
+                            terminal_id,
+                            reveal_terminals,
+                            cx,
+                        );
+                    });
+                    cx.notify();
+                });
+            })
+            .detach();
+        });
+    }
+
     fn queue_focus_for_next_remote_terminal(
         workspace: &Entity<Workspace>,
         window_id: WindowId,
@@ -157,7 +239,7 @@ impl ActionDispatcher {
             let old_terminal_ids = ws
                 .project(&pid)
                 .and_then(|p| p.layout.as_ref())
-                .map(|layout| layout.collect_terminal_ids())
+                .map(|layout| layout.collect_pane_ids())
                 .unwrap_or_default();
             ws.queue_pending_remote_focus(window_id, &pid, old_terminal_ids);
         });
@@ -238,6 +320,7 @@ impl ActionDispatcher {
         } = self;
         let mode = workspace.read_with(cx, |ws, _cx| ws.grid_layout_mode(*window_id));
         let action = canonicalize_layout_action(action, mode);
+        let mut opening_project = None;
 
         // Visual/presentation actions are executed locally on the client
         // workspace. They never reach the server, so each client has
@@ -359,19 +442,18 @@ impl ActionDispatcher {
                 );
                 // Don't return — the daemon still performs the close
             }
-            ActionRequest::CreateTerminal { project_id } => {
-                // Record pending focus — the actual focus will happen when
-                // the next state sync brings the new terminal into the
-                // client's layout (see sync_remote_projects_into_workspace).
-                Self::queue_focus_for_next_remote_terminal(workspace, *window_id, project_id, cx);
-                // Don't return — action proceeds to be sent to server below
+            ActionRequest::AddCommandTab { project_id, .. } => {
+                self.dispatch_command_tab(action.clone(), project_id.clone(), cx);
+                return;
             }
-            ActionRequest::SplitTerminal { project_id, .. }
+            ActionRequest::CreateTerminal { project_id, .. }
+            | ActionRequest::LaunchStartPage { project_id, .. }
+            | ActionRequest::SplitTerminal { project_id, .. }
             | ActionRequest::AddTab { project_id, .. } => {
-                // Split/tab creation also happens on the daemon now. Defer
-                // terminal focus until the synced layout contains the new PTY.
+                // Focus waits for the mirrored pane. The reveal waits for the
+                // result of this particular action, independent of snapshots.
                 Self::queue_focus_for_next_remote_terminal(workspace, *window_id, project_id, cx);
-                // Don't return — action proceeds to be sent to server below
+                opening_project = Some(project_id.clone());
             }
             ActionRequest::CreateWorktree { branch, .. } => {
                 // Record pending project visibility — the server assigns
@@ -402,10 +484,46 @@ impl ActionDispatcher {
             _ => {}
         }
 
-        let action = strip_remote_ids(action, connection_id);
+        let mut action = strip_remote_ids(action, connection_id);
         let cid = connection_id.clone();
         manager.update(cx, |rm, cx| {
-            rm.send_action(&cid, action, cx);
+            if matches!(
+                action,
+                ActionRequest::CreateTerminal { .. }
+                    | ActionRequest::SplitTerminal { .. }
+                    | ActionRequest::AddTab { .. }
+                    | ActionRequest::CreateWorktree { .. }
+                    | ActionRequest::AddDiscoveredWorktree { .. }
+            ) {
+                action.set_show_start_page(
+                    crate::settings::settings_entity(cx)
+                        .read(cx)
+                        .settings
+                        .show_start_page,
+                );
+            }
+            if let Some(project_id) = opening_project
+                && crate::settings::settings_entity(cx)
+                    .read(cx)
+                    .settings
+                    .expand_terminal_list_on_open
+            {
+                let result = rm.send_user_action_with_result(&cid, action, cx);
+                let workspace = workspace.downgrade();
+                let window_id = *window_id;
+                cx.spawn(async move |_, cx| match result.await {
+                    Ok(value) if confirmed_terminal_id(&value).is_some() => {
+                        let _ = workspace.update(cx, |ws, cx| {
+                            ws.expand_terminal_list(window_id, &project_id, cx);
+                        });
+                    }
+                    Err(error) => log::warn!("Terminal launch failed: {error}"),
+                    Ok(_) => {}
+                })
+                .detach();
+            } else {
+                rm.send_action(&cid, action, cx);
+            }
         });
     }
 
@@ -453,6 +571,7 @@ impl ActionDispatcher {
     ) {
         self.dispatch(
             ActionRequest::SplitTerminal {
+                start_page: false,
                 project_id: project_id.to_string(),
                 path: layout_path.to_vec(),
                 direction,
@@ -485,6 +604,7 @@ impl ActionDispatcher {
     ) {
         self.dispatch(
             ActionRequest::AddTab {
+                start_page: false,
                 project_id: project_id.to_string(),
                 path: layout_path.to_vec(),
                 in_group,
@@ -548,6 +668,10 @@ impl ActionDispatcher {
 impl okena_views_terminal::ActionDispatch for ActionDispatcher {
     fn dispatch(&self, action: ActionRequest, cx: &mut gpui::App) {
         self.dispatch(action, cx);
+    }
+
+    fn start_page_shortcut_label(&self, shortcut: &str, cx: &gpui::App) -> Option<String> {
+        crate::keybindings::start_page_shortcut_label(shortcut, cx)
     }
 
     fn shares_local_filesystem(&self) -> bool {
@@ -683,11 +807,13 @@ fn strip_remote_ids(action: ActionRequest, connection_id: &str) -> ActionRequest
             key,
         },
         ActionRequest::SplitTerminal {
+            start_page,
             project_id,
             path,
             direction,
             shell_type,
         } => ActionRequest::SplitTerminal {
+            start_page,
             project_id: s(&project_id),
             path,
             direction,
@@ -721,8 +847,12 @@ fn strip_remote_ids(action: ActionRequest, connection_id: &str) -> ActionRequest
                 project_id: s(&project_id),
             }
         }
-        ActionRequest::ReadContent { terminal_id } => ActionRequest::ReadContent {
+        ActionRequest::ReadContent {
+            terminal_id,
+            scrollback,
+        } => ActionRequest::ReadContent {
             terminal_id: s(&terminal_id),
+            scrollback,
         },
         ActionRequest::UndoSoftClose { terminal_id } => ActionRequest::UndoSoftClose {
             terminal_id: s(&terminal_id),
@@ -742,7 +872,22 @@ fn strip_remote_ids(action: ActionRequest, connection_id: &str) -> ActionRequest
             cols,
             rows,
         },
-        ActionRequest::CreateTerminal { project_id } => ActionRequest::CreateTerminal {
+        ActionRequest::LaunchStartPage {
+            project_id,
+            page_id,
+            shell,
+            command,
+        } => ActionRequest::LaunchStartPage {
+            project_id: s(&project_id),
+            page_id: page_id.map(|id| s(&id)),
+            shell,
+            command,
+        },
+        ActionRequest::CreateTerminal {
+            start_page,
+            project_id,
+        } => ActionRequest::CreateTerminal {
+            start_page,
             project_id: s(&project_id),
         },
         ActionRequest::UpdateSplitSizes {
@@ -770,6 +915,12 @@ fn strip_remote_ids(action: ActionRequest, connection_id: &str) -> ActionRequest
             terminal_id: terminal_id.map(|id| s(&id)),
             window,
         },
+        ActionRequest::SetProjectLayout { mode, window } => {
+            ActionRequest::SetProjectLayout { mode, window }
+        }
+        ActionRequest::SetOverviewStatusLanes { on, window } => {
+            ActionRequest::SetOverviewStatusLanes { on, window }
+        }
         ActionRequest::RenameTerminal {
             project_id,
             terminal_id,
@@ -778,6 +929,19 @@ fn strip_remote_ids(action: ActionRequest, connection_id: &str) -> ActionRequest
             project_id: s(&project_id),
             terminal_id: s(&terminal_id),
             name,
+        },
+        ActionRequest::SetProjectStatus { project_id, status } => ActionRequest::SetProjectStatus {
+            project_id: s(&project_id),
+            status,
+        },
+        ActionRequest::SetStatusLanes {
+            project_id,
+            on,
+            window,
+        } => ActionRequest::SetStatusLanes {
+            project_id: s(&project_id),
+            on,
+            window,
         },
         ActionRequest::SwitchTerminalShell {
             project_id,
@@ -788,26 +952,30 @@ fn strip_remote_ids(action: ActionRequest, connection_id: &str) -> ActionRequest
             terminal_id: s(&terminal_id),
             shell,
         },
-        ActionRequest::SetTerminalNameOverlay {
-            project_id,
-            terminal_id,
-            enabled,
-        } => ActionRequest::SetTerminalNameOverlay {
-            project_id: s(&project_id),
-            terminal_id: s(&terminal_id),
-            enabled,
-        },
         ActionRequest::AddTab {
+            start_page,
             project_id,
             path,
             in_group,
             shell_type,
         } => ActionRequest::AddTab {
+            start_page,
             project_id: s(&project_id),
             path,
             in_group,
             // A shell is a program name, not an okena id.
             shell_type,
+        },
+        ActionRequest::AddCommandTab {
+            project_id,
+            terminal_id,
+            shell,
+            command,
+        } => ActionRequest::AddCommandTab {
+            project_id: s(&project_id),
+            terminal_id: s(&terminal_id),
+            shell,
+            command,
         },
         ActionRequest::SetActiveTab {
             project_id,
@@ -870,6 +1038,28 @@ fn strip_remote_ids(action: ActionRequest, connection_id: &str) -> ActionRequest
             mode,
             ignore_whitespace,
         },
+        ActionRequest::GitDiffFiles {
+            project_id,
+            mode,
+            ignore_whitespace,
+        } => ActionRequest::GitDiffFiles {
+            project_id: s(&project_id),
+            mode,
+            ignore_whitespace,
+        },
+        ActionRequest::GitFileDiff {
+            project_id,
+            mode,
+            ignore_whitespace,
+            old_path,
+            new_path,
+        } => ActionRequest::GitFileDiff {
+            project_id: s(&project_id),
+            mode,
+            ignore_whitespace,
+            old_path,
+            new_path,
+        },
         ActionRequest::ReviewComposition {
             project_id,
             mode,
@@ -911,13 +1101,25 @@ fn strip_remote_ids(action: ActionRequest, connection_id: &str) -> ActionRequest
             new_path,
             mode,
         },
-        ActionRequest::AddProject { name, path } => ActionRequest::AddProject { name, path },
+        ActionRequest::AddProject {
+            start_page,
+            name,
+            path,
+            nest_worktree,
+        } => ActionRequest::AddProject {
+            start_page,
+            name,
+            path,
+            nest_worktree,
+        },
         ActionRequest::CloneProject {
+            start_page,
             url,
             parent_dir,
             directory,
             name,
         } => ActionRequest::CloneProject {
+            start_page,
             url,
             parent_dir,
             directory,
@@ -974,10 +1176,20 @@ fn strip_remote_ids(action: ActionRequest, connection_id: &str) -> ActionRequest
             project_id,
             branch,
             create_branch,
+            window,
+            layout,
+            terminal_name,
+            wait,
+            start_page,
         } => ActionRequest::CreateWorktree {
             project_id: s(&project_id),
             branch,
             create_branch,
+            window,
+            layout,
+            terminal_name,
+            wait,
+            start_page,
         },
         // Harness task actions. Only `TaskStartWork` carries an okena-side id;
         // the rest are provider-scoped and have nothing to translate. Task ids
@@ -1330,10 +1542,19 @@ fn strip_remote_ids(action: ActionRequest, connection_id: &str) -> ActionRequest
             parent_project_id,
             worktree_path,
             branch,
+            start_page,
         } => ActionRequest::AddDiscoveredWorktree {
             parent_project_id: s(&parent_project_id),
             worktree_path,
             branch,
+            start_page,
+        },
+        ActionRequest::SetProjectParent {
+            project_id,
+            parent_project_id,
+        } => ActionRequest::SetProjectParent {
+            project_id: s(&project_id),
+            parent_project_id: parent_project_id.as_deref().map(s),
         },
         ActionRequest::RerunHook {
             project_id,
@@ -1788,7 +2009,8 @@ fn strip_remote_ids(action: ActionRequest, connection_id: &str) -> ActionRequest
         | ActionRequest::TaskConnections
         | ActionRequest::TaskConnectionAdd { .. }
         | ActionRequest::TaskConnectionRename { .. }
-        | ActionRequest::TaskConnectionRemove { .. }) => a,
+        | ActionRequest::TaskConnectionRemove { .. }
+        | ActionRequest::AiProxy { .. }) => a,
     }
 }
 
@@ -1796,6 +2018,24 @@ fn strip_remote_ids(action: ActionRequest, connection_id: &str) -> ActionRequest
 mod tests {
     use super::*;
     use crate::workspace::state::SplitDirection;
+
+    #[test]
+    fn reveal_requires_a_terminal_id_from_the_action_response() {
+        use serde_json::json;
+
+        assert_eq!(
+            confirmed_terminal_id(&json!({"terminal_ids": ["new-id"]})),
+            Some("new-id")
+        );
+        for response in [
+            json!({"ok": true}),
+            json!({"terminal_ids": []}),
+            json!({"terminal_ids": [""]}),
+            json!({"terminal_ids": [null]}),
+        ] {
+            assert_eq!(confirmed_terminal_id(&response), None);
+        }
+    }
 
     #[test]
     fn export_stems_are_distinct_per_terminal_and_connection() {
@@ -1823,6 +2063,7 @@ mod tests {
     fn rows_map_visual_split_axis_back_to_canonical_axis() {
         let action = canonicalize_layout_action(
             ActionRequest::SplitTerminal {
+                start_page: false,
                 project_id: "project".to_string(),
                 path: vec![0],
                 direction: SplitDirection::Horizontal,

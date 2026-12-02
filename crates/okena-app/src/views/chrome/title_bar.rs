@@ -1,5 +1,5 @@
 use crate::app_menu::{AppMenuAction, AppMenuEntry, TITLE_BAR_MENU};
-use crate::keybindings::{CloseWindow, ToggleSidebar, shortcut_for_action};
+use crate::keybindings::{CloseWindow, ToggleSidebar};
 use crate::theme::theme;
 use crate::ui::tokens::{ui_text, ui_text_sm, ui_text_xl};
 use gpui::prelude::*;
@@ -9,6 +9,13 @@ use okena_ui::menu::{context_menu_panel, menu_separator};
 use std::rc::Rc;
 
 type AppMenuHandler = Rc<dyn Fn(AppMenuAction, &mut Window, &mut App)>;
+
+/// Height of the title bar; on macOS it only leaves room for the traffic lights.
+pub const TITLE_BAR_HEIGHT: Pixels = if cfg!(target_os = "macos") {
+    px(28.0)
+} else {
+    px(32.0)
+};
 
 /// Window control button types
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -34,7 +41,15 @@ impl TitleBar {
     pub fn new(
         title: impl Into<SharedString>,
         app_menu_handler: impl Fn(AppMenuAction, &mut Window, &mut App) + 'static,
+        window: &mut Window,
+        cx: &mut Context<Self>,
     ) -> Self {
+        super::repaint::repaint_on_theme_change(cx);
+        super::repaint::repaint_on_ui_font_size_change(cx);
+        // Window decorations change through the appearance callback, which
+        // does not refresh the window.
+        cx.observe_window_appearance(window, |_, _, cx| cx.notify())
+            .detach();
         Self {
             title: title.into(),
             app_menu_handler: Rc::new(app_menu_handler),
@@ -66,9 +81,15 @@ impl TitleBar {
         cx.notify();
     }
 
-    fn render_menu_action(&self, action: AppMenuAction, cx: &mut Context<Self>) -> Stateful<Div> {
+    fn render_menu_action(
+        &self,
+        action: AppMenuAction,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
         let t = theme(cx);
-        let shortcut = shortcut_for_action(action.action_name());
+        let shortcut =
+            okena_ui::shortcuts::shortcut_for_action(action.boxed_action().as_ref(), window, cx);
         let app_menu_handler = self.app_menu_handler.clone();
 
         div()
@@ -103,7 +124,7 @@ impl TitleBar {
     }
 
     /// Render the app dropdown menu overlay (must be called from a parent with full window coverage).
-    pub fn render_menu(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+    pub fn render_menu(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let t = theme(cx);
 
         let traffic_light_padding = if cfg!(target_os = "macos") {
@@ -132,12 +153,14 @@ impl TitleBar {
                     .top(px(32.0))
                     .left(traffic_light_padding + px(40.0))
                     .min_w(px(260.0))
-                    .children(TITLE_BAR_MENU.iter().map(|entry| match entry {
-                        AppMenuEntry::Action(action) => {
-                            self.render_menu_action(*action, cx).into_any_element()
+                    .children(TITLE_BAR_MENU.iter().map(|entry| {
+                        match entry {
+                            AppMenuEntry::Action(action) => self
+                                .render_menu_action(*action, window, cx)
+                                .into_any_element(),
+                            AppMenuEntry::Separator => menu_separator(&t).into_any_element(),
+                            AppMenuEntry::SystemServices => div().into_any_element(),
                         }
-                        AppMenuEntry::Separator => menu_separator(&t).into_any_element(),
-                        AppMenuEntry::SystemServices => div().into_any_element(),
                     })),
             )
     }
@@ -216,6 +239,7 @@ impl TitleBar {
 
 impl Render for TitleBar {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        okena_core::render_probe::chrome_render(okena_core::render_probe::ChromeView::TitleBar);
         let t = theme(cx);
         let is_maximized = window.is_maximized();
         // On Windows, always show custom window controls since we use a custom titlebar
@@ -237,16 +261,9 @@ impl Render for TitleBar {
             px(8.0)
         };
 
-        // On macOS, the title bar only provides space for traffic lights (no content)
-        let title_bar_height = if cfg!(target_os = "macos") {
-            px(28.0)
-        } else {
-            px(32.0)
-        };
-
         div()
             .id("title-bar")
-            .h(title_bar_height)
+            .h(TITLE_BAR_HEIGHT)
             .w_full()
             .flex_shrink_0()
             .flex()
@@ -320,6 +337,8 @@ impl Render for TitleBar {
                         #[cfg(target_os = "linux")]
                         window.zoom_window();
                     }
+                    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+                    let _ = window;
                 })
             })
             .child(
@@ -432,5 +451,37 @@ impl Render for TitleBar {
                     )
                 }),
             )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::TitleBar;
+    use crate::theme::ThemeMode;
+    use crate::views::chrome::repaint::test_support::{
+        NotifyCount, init_appearance_globals, notify_theme_unchanged, set_theme_mode,
+        update_settings,
+    };
+    use gpui::TestAppContext;
+
+    #[gpui::test]
+    fn repaints_on_what_it_renders_from_and_nothing_else(cx: &mut TestAppContext) {
+        init_appearance_globals(cx);
+        let (title_bar, _window) =
+            cx.add_window_view(|window, cx| TitleBar::new("Okena", |_, _, _| {}, window, cx));
+        let notifies = NotifyCount::new(cx, &title_bar);
+
+        notify_theme_unchanged(cx);
+        update_settings(cx, |s, cx| s.set_sidebar_show_agents(false, cx));
+        assert_eq!(notifies.get(), 0, "unrelated changes leave it cached");
+
+        set_theme_mode(cx, ThemeMode::Light);
+        assert_eq!(notifies.get(), 1, "theme colors");
+
+        update_settings(cx, |s, cx| s.set_ui_font_size(16.0, cx));
+        assert_eq!(notifies.get(), 2, "ui font size");
+
+        title_bar.update(cx, |tb, cx| tb.set_sidebar_open(false, cx));
+        assert_eq!(notifies.get(), 3, "sidebar toggle state");
     }
 }

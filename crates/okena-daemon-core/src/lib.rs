@@ -19,6 +19,7 @@
 //! - the observer tasks (see [`observers`]),
 //! - the PTY event loop ([`pty_loop::run_pty_loop`]),
 //! - the git-status poller ([`git_poll::run_git_poll`]),
+//! - the agent usage poller ([`usage_poll::run_usage_poll`]),
 //! - the remote command loop ([`command_loop::daemon_command_loop`]), and
 //! - the gpui-free settings/theme handlers ([`daemon_config`]).
 //!
@@ -31,6 +32,8 @@
 
 pub mod agent_activity;
 pub mod agent_usage;
+mod ai_proxy;
+pub mod claude_remote;
 pub mod command_loop;
 mod context;
 pub mod daemon;
@@ -38,6 +41,7 @@ pub mod daemon_config;
 pub mod extensions;
 pub mod git_poll;
 pub mod memory_poll;
+mod git_poll_schedule;
 pub mod observers;
 pub mod pty_loop;
 pub mod reactor;
@@ -45,8 +49,10 @@ pub mod service_cx;
 pub mod session_pushes;
 pub mod soft_close;
 pub mod toast_poll;
+pub mod usage_poll;
 pub mod workspace_cx;
 pub mod worktree_close_watchdog;
+pub mod worktree_discovery;
 pub mod worktree_stale_sweep;
 
 #[cfg(test)]

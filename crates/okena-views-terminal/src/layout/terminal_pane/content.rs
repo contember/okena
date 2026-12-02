@@ -29,6 +29,7 @@ pub enum TerminalContentEvent {
 /// Terminal content view handling display and mouse interactions.
 pub struct TerminalContent {
     terminal: Option<Arc<Terminal>>,
+    last_activity_repaint_generation: Option<u64>,
     resize_viewer_id: u64,
     render_cache: Arc<parking_lot::Mutex<TerminalRenderCache>>,
     focus_handle: FocusHandle,
@@ -54,7 +55,7 @@ pub struct TerminalContent {
     /// plain `TouchPhase::Moved` — so we reconstruct the gesture boundary here:
     /// set on `Ended`, cleared on the next `Started`. Used to reject Control-zoom
     /// during momentum so a fast scroll that coasts into an accidental Control
-    /// press can't resize the font (see the `on_scroll_wheel` handler).
+    /// press can't resize the font (see the `on_scroll` handler).
     in_scroll_inertia: bool,
     mouse_down_cell: Option<(usize, i32)>,
     forwarded_button: Option<(u8, u8)>,
@@ -79,9 +80,11 @@ impl TerminalContent {
         cx: &mut Context<Self>,
     ) -> Self {
         let scrollbar = cx.new(Scrollbar::new);
+        cx.observe(&scrollbar, |_, _, cx| cx.notify()).detach();
 
         Self {
             terminal: None,
+            last_activity_repaint_generation: None,
             resize_viewer_id: next_resize_viewer_id(),
             render_cache: Arc::new(parking_lot::Mutex::new(TerminalRenderCache::default())),
             focus_handle,
@@ -109,17 +112,37 @@ impl TerminalContent {
         }
     }
 
+    /// The Okena window this pane renders in; `None` outside a window's layout.
+    pub fn window_id(&self) -> Option<WindowId> {
+        self.window_id
+    }
+
+    /// Check before pacer admission so unchanged panes do not consume a frame
+    /// slot. The generation is recorded only after admission, keeping deferred
+    /// content eligible even when title-only output arrives in the meantime.
+    pub fn needs_activity_repaint(&self) -> bool {
+        self.terminal.as_ref().is_none_or(|terminal| {
+            self.last_activity_repaint_generation != Some(terminal.content_repaint_generation())
+        })
+    }
+
     /// Present the latest parsed terminal state. Calls are already coalesced by
     /// the app-wide activity frame, so visible non-key windows stay live without
     /// each terminal stream driving an independent repaint clock.
-    pub fn request_activity_repaint(&mut self, cx: &mut Context<Self>) {
+    pub fn request_activity_repaint(&mut self, cx: &mut Context<Self>) -> bool {
         if let Some(terminal) = &self.terminal {
+            let generation = terminal.content_repaint_generation();
+            if self.last_activity_repaint_generation == Some(generation) {
+                return false;
+            }
+            self.last_activity_repaint_generation = Some(generation);
             okena_core::latency_probe::client_notify_requested(
                 &terminal.terminal_id,
                 self.resize_viewer_id,
             );
         }
         cx.notify();
+        true
     }
 
     fn bind_window_activation(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -235,6 +258,9 @@ impl TerminalContent {
     }
 
     pub fn set_terminal(&mut self, terminal: Option<Arc<Terminal>>, cx: &mut Context<Self>) {
+        if !matches!((&self.terminal, &terminal), (Some(old), Some(new)) if Arc::ptr_eq(old, new)) {
+            self.last_activity_repaint_generation = None;
+        }
         if let Some(old_terminal) = self.terminal.as_ref() {
             let next_id = terminal
                 .as_ref()
@@ -271,14 +297,16 @@ impl TerminalContent {
         &mut self,
         matches: Arc<Vec<SearchMatch>>,
         current_index: Option<usize>,
+        cx: &mut Context<Self>,
     ) {
         self.search_matches = matches;
         self.search_current_index = current_index;
+        cx.notify();
     }
 
     pub fn mark_scroll_activity(&mut self, cx: &mut Context<Self>) {
-        self.scrollbar.update(cx, |scrollbar, _| {
-            scrollbar.mark_activity();
+        self.scrollbar.update(cx, |scrollbar, cx| {
+            scrollbar.mark_activity(cx);
         });
     }
 
@@ -753,7 +781,8 @@ impl Render for TerminalContent {
         let bg_tint = if settings.color_tinted_background {
             let ws = self.workspace.read(cx);
             ws.project(&self.project_id).and_then(|p| {
-                let color = ws.effective_folder_color(p);
+                let color = okena_ui::board::status_color(p.status.as_deref(), cx)
+                    .unwrap_or_else(|| ws.effective_folder_color(p));
                 if color != okena_core::theme::FolderColor::Default {
                     Some(t.get_folder_color(color))
                 } else {
@@ -868,7 +897,7 @@ impl Render for TerminalContent {
                     this.handle_mouse_up(event, cx);
                 }),
             )
-            .on_scroll_wheel(cx.listener(|this, event: &ScrollWheelEvent, _window, cx| {
+            .on_scroll(cx.listener(|this, event: &ScrollEvent, _window, cx| {
                 // Track the trackpad gesture boundary so we can tell an active,
                 // finger-on-the-pad scroll from its inertial momentum tail. GPUI
                 // collapses the macOS momentum phase into `TouchPhase::Moved`, so
@@ -998,7 +1027,10 @@ impl Render for TerminalContent {
                         .with_cursor_style(render_settings.cursor_style),
                 ),
             )
-            .child(self.scrollbar.clone())
+            .child(
+                self.scrollbar
+                    .update(cx, |scrollbar, cx| scrollbar.element(cx)),
+            )
             .into_any_element()
     }
 }
@@ -1044,7 +1076,47 @@ fn autoscroll_lines(y: f32, top: f32, bottom: f32, cell_height: f32) -> i32 {
 
 #[cfg(test)]
 mod tests {
-    use super::{autoscroll_lines, terminal_file_request_path};
+    use super::{TerminalContent, autoscroll_lines, terminal_file_request_path};
+    use gpui::{AppContext as _, TestAppContext};
+    use okena_workspace::request_broker::RequestBroker;
+    use okena_workspace::state::{Workspace, WorkspaceData};
+    use std::cell::Cell;
+    use std::rc::Rc;
+    use std::sync::Arc;
+
+    /// The content is drawn behind `.cached()`, so a pane notify alone does not
+    /// redraw it: new highlights must notify the content itself.
+    #[gpui::test]
+    fn new_search_highlights_redraw_the_content(cx: &mut TestAppContext) {
+        let content = cx.update(|cx| {
+            let workspace = cx.new(|_| Workspace::new(WorkspaceData::empty()));
+            let broker = cx.new(|_| RequestBroker::new());
+            cx.new(|cx| {
+                TerminalContent::new(
+                    cx.focus_handle(),
+                    None,
+                    "project".to_string(),
+                    Vec::new(),
+                    workspace,
+                    broker,
+                    cx,
+                )
+            })
+        });
+        let notifies = Rc::new(Cell::new(0));
+        cx.update(|cx| {
+            let notifies = notifies.clone();
+            cx.observe(&content, move |_, _| notifies.set(notifies.get() + 1))
+                .detach();
+        });
+
+        content.update(cx, |content, cx| {
+            content.set_search_highlights(Arc::new(Vec::new()), Some(0), cx);
+        });
+        cx.run_until_parked();
+
+        assert_eq!(notifies.get(), 1);
+    }
 
     const CELL: f32 = 16.0;
     const TOP: f32 = 100.0;

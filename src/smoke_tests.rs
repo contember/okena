@@ -51,6 +51,9 @@ mod tests {
                                 auto_hide_single_terminal_header: s
                                     .settings
                                     .auto_hide_single_terminal_header,
+                                show_name_when_inactive: s
+                                    .settings
+                                    .show_terminal_name_when_inactive,
                                 idle_timeout_secs: s.settings.idle_timeout_secs,
                                 color_tinted_background: s.settings.color_tinted_background,
                                 file_opener: s.settings.file_opener.clone(),
@@ -74,6 +77,7 @@ mod tests {
                             serde_json::to_value(&okena_views_git::settings::GitViewSettings {
                                 diff_view_mode: s.settings.diff_view_mode,
                                 diff_ignore_whitespace: s.settings.diff_ignore_whitespace,
+                                diff_wrap_lines: s.settings.diff_wrap_lines,
                                 file_font_size: s.settings.file_font_size,
                                 file_font_family: s.settings.file_font_family.clone(),
                                 is_dark: true,
@@ -126,6 +130,7 @@ mod tests {
         let _workspace = cx.new(|_cx| {
             okena_workspace::state::Workspace::new(okena_workspace::state::WorkspaceData {
                 agent_session_history: Default::default(),
+                dismissed_worktree_paths: Vec::new(),
                 version: 1,
                 projects: vec![],
                 project_order: vec![],

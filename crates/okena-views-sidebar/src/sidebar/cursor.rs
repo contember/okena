@@ -1,7 +1,7 @@
 //! Keyboard cursor navigation: flat item list, cursor movement, action
 //! handlers for `SidebarUp`/`Down`/`Confirm`/`ToggleExpand`/`Escape`.
 
-use super::{GroupKind, Sidebar, SidebarCursorItem};
+use super::{GroupKind, Sidebar, SidebarCursorItem, SidebarProjectInfo};
 use crate::{SidebarConfirm, SidebarDown, SidebarEscape, SidebarToggleExpand, SidebarUp};
 use gpui::*;
 use okena_workspace::state::ProjectData;
@@ -102,7 +102,10 @@ impl Sidebar {
 
         let mut cursor_items = Vec::new();
 
-        for id in &workspace.data().project_order {
+        // Same host-section order as the render path (see `sections.rs`), so
+        // cursor index `i` always lands on the `i`-th rendered row.
+        let ordered_ids = self.ordered_project_ids(workspace, cx);
+        for id in &ordered_ids {
             // Check if this is a folder
             if let Some(folder) = super::visible_folder(workspace, id) {
                 cursor_items.push(SidebarCursorItem::Folder {
@@ -128,6 +131,7 @@ impl Sidebar {
                                 &service_names,
                                 &hook_terminal_ids,
                                 &mut cursor_items,
+                                cx,
                             );
                         }
                     }
@@ -155,6 +159,7 @@ impl Sidebar {
                     &service_names,
                     &hook_terminal_ids,
                     &mut cursor_items,
+                    cx,
                 );
             }
         }
@@ -171,6 +176,7 @@ impl Sidebar {
         service_names: &HashMap<String, Vec<String>>,
         hook_terminal_ids: &HashMap<String, Vec<String>>,
         cursor_items: &mut Vec<SidebarCursorItem>,
+        cx: &App,
     ) {
         let has_worktrees = worktree_children_map
             .get(&project.id)
@@ -183,39 +189,41 @@ impl Sidebar {
                 project_id: project.id.clone(),
             });
 
-            let is_expanded = self.is_project_expanded(&project.id, true);
+            let is_expanded = self.are_worktrees_expanded(&project.id, cx);
             if is_expanded {
-                // Main project as first child
-                cursor_items.push(SidebarCursorItem::WorktreeProject {
-                    project_id: project.id.clone(),
-                });
-
-                if self.expanded_projects.contains(&project.id) {
-                    self.push_group_cursor_items(
-                        &project.id,
-                        &project.layout,
-                        service_names,
-                        hook_terminal_ids,
-                        cursor_items,
-                    );
-                }
-
-                // Worktree children as siblings
-                if let Some(children) = worktree_children_map.get(&project.id) {
-                    for child in children {
-                        cursor_items.push(SidebarCursorItem::WorktreeProject {
-                            project_id: child.id.clone(),
-                        });
-                        if self.expanded_projects.contains(&child.id) {
-                            self.push_group_cursor_items(
-                                &child.id,
-                                &child.layout,
-                                service_names,
-                                hook_terminal_ids,
-                                cursor_items,
-                            );
-                        }
-                        Self::push_agent_cursor_items(agents.for_worktree(&child.id), cursor_items);
+                // The main checkout and its worktrees, in the grouped order
+                // the rows are drawn in.
+                let children: &[_] = worktree_children_map
+                    .get(&project.id)
+                    .map_or(&[], |c| c.as_slice());
+                let statuses: Vec<Option<&str>> =
+                    children.iter().map(|c| c.status.as_deref()).collect();
+                for row in
+                    super::status_groups::family_rows(project.status.as_deref(), &statuses, cx)
+                {
+                    let member = match row.member {
+                        super::status_groups::FamilyMember::Main => project,
+                        super::status_groups::FamilyMember::Worktree(i) => children[i],
+                    };
+                    cursor_items.push(SidebarCursorItem::WorktreeProject {
+                        project_id: member.id.clone(),
+                    });
+                    if self.is_project_expanded(&member.id, cx) {
+                        self.push_group_cursor_items(
+                            member,
+                            service_names,
+                            hook_terminal_ids,
+                            cursor_items,
+                            cx,
+                        );
+                    }
+                    // A worktree's agent sessions sit under its row; the main
+                    // checkout's are pushed for the whole repo below.
+                    if let super::status_groups::FamilyMember::Worktree(_) = row.member {
+                        Self::push_agent_cursor_items(
+                            agents.for_worktree(&member.id),
+                            cursor_items,
+                        );
                     }
                 }
                 Self::push_agent_cursor_items(agents.for_repo(&project.id), cursor_items);
@@ -226,13 +234,13 @@ impl Sidebar {
                 project_id: project.id.clone(),
             });
 
-            if self.expanded_projects.contains(&project.id) {
+            if self.is_project_expanded(&project.id, cx) {
                 self.push_group_cursor_items(
-                    &project.id,
-                    &project.layout,
+                    project,
                     service_names,
                     hook_terminal_ids,
                     cursor_items,
+                    cx,
                 );
             }
             Self::push_agent_cursor_items(
@@ -249,29 +257,28 @@ impl Sidebar {
     /// Push group headers and their child cursor items for an expanded project.
     fn push_group_cursor_items(
         &self,
-        project_id: &str,
-        layout: &Option<okena_workspace::state::LayoutNode>,
+        project: &ProjectData,
         service_names: &HashMap<String, Vec<String>>,
         hook_terminal_ids: &HashMap<String, Vec<String>>,
         cursor_items: &mut Vec<SidebarCursorItem>,
+        cx: &App,
     ) {
-        // Terminals group
-        if let Some(layout) = layout {
-            let terminal_ids = layout.collect_terminal_ids();
-            if !terminal_ids.is_empty() {
-                cursor_items.push(SidebarCursorItem::GroupHeader {
-                    project_id: project_id.to_string(),
-                    group: GroupKind::Terminals,
-                });
+        let project_id = project.id.as_str();
+        // Terminals group: keyboard navigation follows the rendered tree.
+        let pane_ids = SidebarProjectInfo::listed_pane_ids(project);
+        if !pane_ids.is_empty() {
+            cursor_items.push(SidebarCursorItem::GroupHeader {
+                project_id: project_id.to_string(),
+                group: GroupKind::Terminals,
+            });
 
-                if !self.is_group_collapsed(project_id, &GroupKind::Terminals) {
-                    for tid in terminal_ids {
-                        cursor_items.push(SidebarCursorItem::Terminal {
-                            project_id: project_id.to_string(),
-                            terminal_id: tid,
-                        });
+            if !self.is_group_collapsed(project_id, &GroupKind::Terminals, cx) {
+                cursor_items.extend(pane_ids.into_iter().map(|terminal_id| {
+                    SidebarCursorItem::Terminal {
+                        project_id: project_id.to_string(),
+                        terminal_id,
                     }
-                }
+                }));
             }
         }
 
@@ -284,7 +291,7 @@ impl Sidebar {
                 group: GroupKind::Services,
             });
 
-            if !self.is_group_collapsed(project_id, &GroupKind::Services) {
+            if !self.is_group_collapsed(project_id, &GroupKind::Services, cx) {
                 for name in names {
                     cursor_items.push(SidebarCursorItem::Service {
                         project_id: project_id.to_string(),
@@ -303,7 +310,7 @@ impl Sidebar {
                 group: GroupKind::Hooks,
             });
 
-            if !self.is_group_collapsed(project_id, &GroupKind::Hooks) {
+            if !self.is_group_collapsed(project_id, &GroupKind::Hooks, cx) {
                 for tid in tids {
                     cursor_items.push(SidebarCursorItem::Hook {
                         project_id: project_id.to_string(),
@@ -351,7 +358,7 @@ impl Sidebar {
     /// dispatch `build_cursor_items` to the activity cursor list (built by the
     /// render path to match the tiered rows 1:1) instead of the manual
     /// `project_order`+folder walk.
-    fn is_activity_sort_mode(&self, cx: &App) -> bool {
+    pub(super) fn is_activity_sort_mode(&self, cx: &App) -> bool {
         self.workspace
             .read(cx)
             .data()
@@ -482,7 +489,7 @@ impl Sidebar {
                 });
             }
             SidebarCursorItem::GroupHeader { project_id, group } => {
-                self.toggle_group(&project_id, group);
+                self.toggle_group(&project_id, group, cx);
             }
             SidebarCursorItem::Service {
                 project_id,
@@ -588,16 +595,16 @@ impl Sidebar {
                     .worktree_child_ids(&project_id)
                     .is_empty();
                 if has_worktrees {
-                    self.toggle_worktrees_collapsed(&project_id);
+                    self.toggle_worktrees_collapsed(&project_id, cx);
                 } else {
-                    self.toggle_expanded(&project_id);
+                    self.toggle_expanded(&project_id, cx);
                 }
             }
             SidebarCursorItem::WorktreeProject { project_id } => {
-                self.toggle_expanded(&project_id);
+                self.toggle_expanded(&project_id, cx);
             }
             SidebarCursorItem::GroupHeader { project_id, group } => {
-                self.toggle_group(&project_id, group);
+                self.toggle_group(&project_id, group, cx);
             }
             SidebarCursorItem::Terminal { .. }
             | SidebarCursorItem::Agent { .. }

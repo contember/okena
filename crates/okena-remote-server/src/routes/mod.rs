@@ -1,5 +1,6 @@
 pub mod actions;
 pub mod auth_reload;
+mod claude;
 pub mod download;
 pub mod health;
 pub mod pair;
@@ -11,6 +12,7 @@ pub mod state;
 pub mod stream;
 pub mod tokens;
 pub mod update;
+pub mod usage;
 
 use crate::auth::AuthStore;
 use crate::bridge::BridgeSender;
@@ -21,8 +23,11 @@ use axum::extract::Request;
 use axum::http::StatusCode;
 use axum::middleware::{self, Next};
 use axum::response::Response;
-use okena_core::api::{ApiGitStatus, ApiProcessMemory, ApiTerminalFocusRequest, ApiToast};
+use okena_core::api::{
+    ApiGitStatus, ApiProcessMemory, ApiToast, ApiWindow,
+};
 use okena_core::git_poll::GitPollTrigger;
+use okena_core::ws::ClientPresentationRequest;
 use rust_embed::RustEmbed;
 use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, SocketAddr};
@@ -32,14 +37,18 @@ use std::time::Instant;
 
 // The web client is built into `<repo>/web/dist`. This crate's manifest dir is
 // `<repo>/crates/okena-remote-server`, so reach the repo root via `../../`.
+// `web/dist` is gitignored; `allow_missing` keeps fresh checkouts building and
+// `serve_web_asset` reports the missing client instead.
 #[derive(RustEmbed)]
 #[folder = "$CARGO_MANIFEST_DIR/../../web/dist"]
+#[allow_missing = true]
 struct WebAssets;
 
 /// Shared state available to all route handlers.
 #[derive(Clone)]
 pub struct AppState {
     pub bridge_tx: BridgeSender,
+    pub claude_hub: Arc<crate::claude_remote::ClaudeRemoteHub>,
     pub auth_store: Arc<AuthStore>,
     pub broadcaster: Arc<PtyBroadcaster>,
     pub state_version: Arc<tokio::sync::watch::Sender<u64>>,
@@ -52,9 +61,10 @@ pub struct AppState {
     /// receiver and forwards [`WsOutbound::Toast`] frames; events sent with no
     /// receivers are simply dropped (fire-and-forget, like git status).
     pub toast_tx: Arc<tokio::sync::broadcast::Sender<ApiToast>>,
-    /// One-shot exact-terminal focus requests produced by successful external
-    /// actions and consumed by connected desktop clients.
-    pub terminal_focus_tx: Arc<tokio::sync::broadcast::Sender<ApiTerminalFocusRequest>>,
+    /// One-shot presentation requests (terminal focus, project visibility,
+    /// fullscreen) produced by successful external actions and consumed by
+    /// connected desktop clients. Never stored in state snapshots.
+    pub presentation_tx: Arc<tokio::sync::broadcast::Sender<ClientPresentationRequest>>,
     /// Per-connection set of subscribed terminal IDs (connection_id → terminal_ids).
     /// Puts the owning projects on the git poller's responsive tier, but only for
     /// connections with no entry in `remote_visible_projects`.
@@ -65,6 +75,15 @@ pub struct AppState {
     /// the git poller trusts it over that connection's subscriptions — see
     /// [`WsInbound::SetVisibleProjects`] for why it can't be derived here.
     pub remote_visible_projects: Arc<RwLock<HashMap<u64, HashSet<String>>>>,
+    /// Per-connection window list each desktop declared via
+    /// [`WsInbound::SetWindows`]; `GET /v1/state` lists these windows.
+    pub remote_windows: Arc<RwLock<HashMap<u64, Vec<ApiWindow>>>>,
+    /// Live connections from this host (Unix socket or loopback). Their
+    /// `remote_windows` entries are the desktops `POST /v1/update/restart`
+    /// relaunches.
+    pub local_connections: Arc<RwLock<HashSet<u64>>>,
+    /// Relaunch requests for the connections each push names.
+    pub app_restart_tx: Arc<tokio::sync::broadcast::Sender<update::AppRestartPush>>,
     /// Optional wake-up path for the host git poller when a WS client starts
     /// viewing terminals.
     pub git_poll_trigger_tx: Option<tokio::sync::mpsc::UnboundedSender<GitPollTrigger>>,
@@ -93,6 +112,9 @@ pub struct AppState {
     /// [`management_middleware`].
     pub local_bootstrap: bool,
     pub update_info: okena_ext_updater::UpdateInfo,
+    /// Agent usage snapshot + refresh requests, shared with the daemon's
+    /// usage poller.
+    pub usage: crate::usage::UsageHub,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -127,6 +149,7 @@ fn request_is_unix_socket(req: &Request) -> bool {
 #[allow(clippy::too_many_arguments)]
 pub fn build_router(
     bridge_tx: BridgeSender,
+    claude_hub: Arc<crate::claude_remote::ClaudeRemoteHub>,
     auth_store: Arc<AuthStore>,
     broadcaster: Arc<PtyBroadcaster>,
     state_version: Arc<tokio::sync::watch::Sender<u64>>,
@@ -134,7 +157,7 @@ pub fn build_router(
     git_status: Arc<tokio::sync::watch::Sender<HashMap<String, ApiGitStatus>>>,
     process_memory: Arc<tokio::sync::watch::Sender<Option<ApiProcessMemory>>>,
     toast_tx: Arc<tokio::sync::broadcast::Sender<ApiToast>>,
-    terminal_focus_tx: Arc<tokio::sync::broadcast::Sender<ApiTerminalFocusRequest>>,
+    presentation_tx: Arc<tokio::sync::broadcast::Sender<ClientPresentationRequest>>,
     remote_subscribed_terminals: Arc<RwLock<HashMap<u64, HashSet<String>>>>,
     remote_visible_projects: Arc<RwLock<HashMap<u64, HashSet<String>>>>,
     git_poll_trigger_tx: Option<tokio::sync::mpsc::UnboundedSender<GitPollTrigger>>,
@@ -145,9 +168,11 @@ pub fn build_router(
     had_client: Arc<AtomicBool>,
     local_bootstrap: bool,
     update_info: okena_ext_updater::UpdateInfo,
+    usage: crate::usage::UsageHub,
 ) -> Router {
     let state = AppState {
         bridge_tx,
+        claude_hub,
         auth_store,
         broadcaster,
         state_version,
@@ -155,9 +180,12 @@ pub fn build_router(
         git_status,
         process_memory,
         toast_tx,
-        terminal_focus_tx,
+        presentation_tx,
         remote_subscribed_terminals,
         remote_visible_projects,
+        remote_windows: Arc::new(RwLock::new(HashMap::new())),
+        local_connections: Arc::new(RwLock::new(HashSet::new())),
+        app_restart_tx: Arc::new(tokio::sync::broadcast::channel(4).0),
         git_poll_trigger_tx,
         next_connection_id,
         active_connections,
@@ -167,15 +195,51 @@ pub fn build_router(
         had_client,
         local_bootstrap,
         update_info,
+        usage,
     };
 
     // Routes that require auth
     let protected = Router::new()
-        .route("/v1/state", axum::routing::get(state::get_state))
-        .route("/v1/actions", axum::routing::post(actions::post_actions))
+        .route(
+            "/v1/state",
+            axum::routing::get(state::get_state).layer(gzip()),
+        )
+        .route(
+            "/v1/claude/terminals/{terminal_id}",
+            axum::routing::get(claude::get_session).layer(gzip()),
+        )
+        .route(
+            "/v1/claude/sessions/{session_id}",
+            axum::routing::get(claude::get_session_by_id),
+        )
+        .route(
+            "/v1/claude/terminals/{terminal_id}/transcript",
+            axum::routing::get(claude::get_transcript).layer(gzip()),
+        )
+        .route(
+            "/v1/claude/terminals/{terminal_id}/subagents",
+            axum::routing::get(claude::get_subagents),
+        )
+        .route(
+            "/v1/claude/terminals/{terminal_id}/prompt",
+            axum::routing::post(claude::post_prompt),
+        )
+        .route(
+            "/v1/claude/terminals/{terminal_id}/dialogs/{dialog_id}",
+            axum::routing::post(claude::post_dialog_decision),
+        )
+        .route(
+            "/v1/actions",
+            axum::routing::post(actions::post_actions).layer(gzip()),
+        )
         .route(
             "/v1/files/download",
             axum::routing::post(download::post_download),
+        )
+        .route(
+            "/v1/files/upload",
+            axum::routing::post(paste_image::post_upload_file)
+                .layer(DefaultBodyLimit::max(paste_image::FILE_UPLOAD_LIMIT)),
         )
         .route(
             "/v1/terminals/{terminal_id}/paste-image",
@@ -188,6 +252,18 @@ pub fn build_router(
                 .layer(DefaultBodyLimit::max(paste_image::FILE_UPLOAD_LIMIT)),
         )
         .route("/v1/refresh", axum::routing::post(refresh::post_refresh))
+        .route(
+            "/v1/usage",
+            axum::routing::get(usage::get_usage).layer(gzip()),
+        )
+        .route(
+            "/v1/usage/refresh",
+            axum::routing::post(usage::post_refresh),
+        )
+        .route(
+            "/v1/usage/pool/{account_id}",
+            axum::routing::get(usage::get_pool_account_history).layer(gzip()),
+        )
         .route("/v1/tokens", axum::routing::get(tokens::list_tokens))
         .route(
             "/v1/tokens/{id}",
@@ -220,12 +296,33 @@ pub fn build_router(
         )
         .route("/v1/restart", axum::routing::post(restart::post_restart))
         .route("/v1/shutdown", axum::routing::post(shutdown::post_shutdown))
+        .route(
+            "/v1/claude/hook/permission",
+            axum::routing::post(claude::post_hook_permission)
+                .layer(DefaultBodyLimit::max(claude::HOOK_PERMISSION_BODY_LIMIT)),
+        )
+        .route(
+            "/v1/claude/hook/event",
+            axum::routing::post(claude::post_hook_event),
+        )
+        .route(
+            "/v1/claude/channel/poll",
+            axum::routing::get(claude::get_channel_poll),
+        )
         .route("/v1/update/status", axum::routing::get(update::get_status))
         .route(
             "/v1/update/releases",
             axum::routing::get(update::get_releases),
         )
+        .route(
+            "/v1/update/release-notes",
+            axum::routing::get(update::get_release_notes),
+        )
         .route("/v1/update/check", axum::routing::post(update::post_check))
+        .route(
+            "/v1/update/channel",
+            axum::routing::post(update::post_channel),
+        )
         .route(
             "/v1/update/revert",
             axum::routing::post(update::post_revert),
@@ -237,6 +334,10 @@ pub fn build_router(
         .route(
             "/v1/update/dismiss",
             axum::routing::post(update::post_dismiss),
+        )
+        .route(
+            "/v1/update/restart",
+            axum::routing::post(update::post_restart),
         )
         .layer(middleware::from_fn_with_state(
             state.clone(),
@@ -258,6 +359,15 @@ pub fn build_router(
         .with_state(state)
 }
 
+/// gzip for the JSON routes, applied per route rather than router-wide so file
+/// downloads and the WebSocket upgrade keep their raw bodies (and a download
+/// keeps its `Content-Length`). A full `/v1/state` runs to hundreds of KB and a
+/// remote client refetches it on every `state_changed`; JSON compresses ~7x.
+/// Only responses to requests that send `Accept-Encoding: gzip` are compressed.
+fn gzip() -> tower_http::compression::CompressionLayer {
+    tower_http::compression::CompressionLayer::new()
+}
+
 /// Serve embedded web client assets (SPA with index.html fallback for client-side routing).
 async fn serve_web_asset(uri: axum::http::Uri) -> axum::response::Response {
     use axum::response::IntoResponse;
@@ -271,7 +381,11 @@ async fn serve_web_asset(uri: axum::http::Uri) -> axum::response::Response {
             // SPA fallback: serve index.html for unmatched routes
             match WebAssets::get("index.html") {
                 Some(content) => serve_embedded_file("index.html", content),
-                None => (StatusCode::NOT_FOUND, "web client not available").into_response(),
+                None => (
+                    StatusCode::NOT_FOUND,
+                    "web client not built (run: cd web && bun install && bun run build)",
+                )
+                    .into_response(),
             }
         }
     }
@@ -390,11 +504,28 @@ mod tests {
     }
 
     fn router_with_bootstrap(auth_store: Arc<AuthStore>, local_bootstrap: bool) -> Router {
+        router_with_usage(
+            auth_store,
+            local_bootstrap,
+            crate::usage::UsageHub::detached(),
+        )
+    }
+
+    fn router_with_usage(
+        auth_store: Arc<AuthStore>,
+        local_bootstrap: bool,
+        usage: crate::usage::UsageHub,
+    ) -> Router {
         // Dropping the bridge receiver makes authorized calls fail at the
         // bridge instead of hanging on a reply that never comes.
         let (bridge_tx, _) = crate::bridge::bridge_channel();
+        let claude_hub = crate::claude_remote::ClaudeRemoteHub::new(
+            bridge_tx.clone(),
+            Arc::new(tokio::sync::watch::channel(0).0),
+        );
         build_router(
             bridge_tx,
+            claude_hub,
             auth_store,
             Arc::new(PtyBroadcaster::new()),
             Arc::new(tokio::sync::watch::channel(0).0),
@@ -413,6 +544,7 @@ mod tests {
             Arc::new(AtomicBool::new(false)),
             local_bootstrap,
             okena_ext_updater::UpdateInfo::new("0.0.0-test".to_string()),
+            usage,
         )
     }
 
@@ -491,6 +623,160 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn usage_routes_require_auth_and_answer_with_a_snapshot() {
+        let store = Arc::new(AuthStore::with_secret(vec![7u8; 32]));
+        let token = paired_token(&store);
+        let mut router = test_router(store);
+
+        // Off-host callers without a token are refused like every REST route.
+        for call in [Call::get("/v1/usage"), Call::post("/v1/usage/refresh")] {
+            assert_eq!(
+                call.via_peer(OFF_HOST).status(&mut router).await,
+                StatusCode::UNAUTHORIZED
+            );
+        }
+        assert_eq!(
+            Call::get("/v1/usage")
+                .via_peer(OFF_HOST)
+                .with_token(&token)
+                .status(&mut router)
+                .await,
+            StatusCode::OK
+        );
+        // `Call` sends `{}` — refresh everything.
+        assert_eq!(
+            Call::post("/v1/usage/refresh")
+                .via_peer(OFF_HOST)
+                .with_token(&token)
+                .status(&mut router)
+                .await,
+            StatusCode::OK
+        );
+    }
+
+    #[tokio::test]
+    async fn json_routes_are_gzipped_only_when_the_client_accepts_it() {
+        let store = Arc::new(AuthStore::with_secret(vec![7u8; 32]));
+        let token = paired_token(&store);
+        let mut router = test_router(store);
+        let encoding = |accept: Option<&'static str>| {
+            let mut builder = axum::http::Request::builder()
+                .uri("/v1/usage")
+                .header("authorization", format!("Bearer {token}"));
+            if let Some(accept) = accept {
+                builder = builder.header("accept-encoding", accept);
+            }
+            let mut req = builder.body(Body::empty()).expect("build request");
+            req.extensions_mut().insert(OFF_HOST);
+            req
+        };
+
+        let response = router
+            .call(encoding(Some("gzip")))
+            .await
+            .expect("the router is infallible");
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response
+                .headers()
+                .get("content-encoding")
+                .map(|v| v.to_str().unwrap()),
+            Some("gzip")
+        );
+
+        let response = router
+            .call(encoding(None))
+            .await
+            .expect("the router is infallible");
+        assert_eq!(response.status(), StatusCode::OK);
+        assert!(response.headers().get("content-encoding").is_none());
+    }
+
+    #[tokio::test]
+    async fn pool_account_history_is_served_while_the_pool_lists_it() {
+        let store = Arc::new(AuthStore::with_secret(vec![7u8; 32]));
+        let token = paired_token(&store);
+        let hub = crate::usage::UsageHub::detached();
+        let mut router = router_with_usage(store, true, hub.clone());
+        let call = || {
+            Call::get("/v1/usage/pool/acct-1")
+                .via_peer(OFF_HOST)
+                .with_token(&token)
+        };
+        assert_eq!(call().status(&mut router).await, StatusCode::NOT_FOUND);
+        assert_eq!(
+            Call::get("/v1/usage/pool/acct-1")
+                .via_peer(OFF_HOST)
+                .status(&mut router)
+                .await,
+            StatusCode::UNAUTHORIZED
+        );
+
+        let pool: okena_core::api::ApiPool = serde_json::from_value(serde_json::json!({
+            "today": {
+                "left": {"work_seconds": 0.0, "account_week_percent": 0.0},
+                "used": {"work_seconds": 0.0, "account_week_percent": 0.0},
+                "safe_per_day": {"work_seconds": 0.0, "account_week_percent": 0.0},
+                "off_day": {"work_seconds": 0.0, "account_week_percent": 0.0}
+            },
+            "nonstop": {"type": "blocked"},
+            "pace": {"session_fill_seconds": 1.0, "session_week_percent": 1.0, "from_history": false}
+        }))
+        .unwrap();
+        hub.set_pool(Some(pool));
+        hub.set_pool_histories(std::collections::HashMap::from([(
+            "acct-1".to_string(),
+            okena_core::api::ApiPoolAccountHistory {
+                account_id: "acct-1".into(),
+                windows: Vec::new(),
+            },
+        )]));
+        assert_eq!(call().status(&mut router).await, StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn usage_refresh_validates_the_body_and_forwards_the_provider() {
+        use okena_core::api::ApiUsageProvider;
+        let store = Arc::new(AuthStore::with_secret(vec![7u8; 32]));
+        let token = paired_token(&store);
+        let (hub, mut refresh_rx) = crate::usage::UsageHub::new(Default::default());
+        // Stand-in poller: ack each request and forward its provider.
+        let (seen_tx, mut seen_rx) = tokio::sync::mpsc::unbounded_channel();
+        tokio::spawn(async move {
+            while let Some(request) = refresh_rx.recv().await {
+                let _ = seen_tx.send(request.provider);
+                if let Some(applied) = request.applied {
+                    let _ = applied.send(Default::default());
+                }
+            }
+        });
+        let mut router = router_with_usage(store, true, hub);
+        let mut post = async |body: &'static str| {
+            let mut req = axum::http::Request::builder()
+                .method("POST")
+                .uri("/v1/usage/refresh")
+                .header("authorization", format!("Bearer {token}"))
+                .body(Body::from(body))
+                .expect("build request");
+            req.extensions_mut().insert(LOOPBACK);
+            router.call(req).await.expect("infallible").status()
+        };
+        assert_eq!(post(r#"{"provider":"codex"}"#).await, StatusCode::OK);
+        assert_eq!(seen_rx.try_recv().unwrap(), Some(ApiUsageProvider::Codex));
+        assert_eq!(post("").await, StatusCode::OK);
+        assert_eq!(seen_rx.try_recv().unwrap(), None);
+        assert_eq!(
+            post(r#"{"providr":"codex"}"#).await,
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            post(r#"{"provider":"gemini"}"#).await,
+            StatusCode::BAD_REQUEST
+        );
+        assert!(seen_rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
     async fn an_upgrade_header_does_not_bypass_rest_authentication() {
         let store = Arc::new(AuthStore::with_secret(vec![7u8; 32]));
         let mut router = test_router(store);
@@ -566,9 +852,12 @@ mod tests {
         for call in [
             Call::post("/v1/auth/reload"),
             Call::get("/v1/update/status"),
+            Call::get("/v1/update/release-notes"),
             Call::post("/v1/update/check"),
+            Call::post("/v1/update/channel"),
             Call::post("/v1/update/install"),
             Call::post("/v1/update/dismiss"),
+            Call::post("/v1/update/restart"),
         ] {
             let uri = call.uri;
             assert_eq!(
@@ -601,6 +890,48 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn revert_from_a_different_channel_is_rejected_before_downloading() {
+        let mut router = test_router(Arc::new(AuthStore::with_secret(vec![7u8; 32])));
+        let mut request = axum::http::Request::post("/v1/update/revert")
+            .header("content-type", "application/json")
+            .body(Body::from(
+                r#"{"version":"nightly-20261121-292fa56","keep_config":true}"#,
+            ))
+            .unwrap();
+        request.extensions_mut().insert(PeerInfo::Local);
+        let response = router.call(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+    }
+
+    #[tokio::test]
+    async fn legacy_install_without_a_body_reaches_the_install_guard() {
+        let mut router = test_router(Arc::new(AuthStore::with_secret(vec![7u8; 32])));
+        let mut request = axum::http::Request::post("/v1/update/install")
+            .body(Body::empty())
+            .unwrap();
+        request.extensions_mut().insert(PeerInfo::Local);
+        let response = router.call(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+    }
+
+    /// Restarting into an update needs one installed and waiting; otherwise
+    /// the daemon must neither restart nor push anything to the desktops.
+    #[tokio::test]
+    async fn update_restart_refuses_without_an_installed_update() {
+        let store = Arc::new(AuthStore::with_secret(vec![7u8; 32]));
+        let token = paired_token(&store);
+        let mut router = test_router(store);
+
+        assert_eq!(
+            Call::post("/v1/update/restart")
+                .with_token(&token)
+                .status(&mut router)
+                .await,
+            StatusCode::CONFLICT
+        );
+    }
+
     /// A daemon with no same-user local endpoint (Windows, or a runtime dir it
     /// could not make private) has no bootstrap transport, so management stays
     /// on the pre-existing loopback-only gate rather than locking the desktop
@@ -621,6 +952,26 @@ mod tests {
                 .await,
             StatusCode::FORBIDDEN
         );
+    }
+
+    #[tokio::test]
+    async fn release_notes_reject_a_missing_or_unparsable_version() {
+        let store = Arc::new(AuthStore::with_secret(vec![7u8; 32]));
+        let mut router = test_router(store);
+
+        for uri in [
+            "/v1/update/release-notes",
+            "/v1/update/release-notes?version=garbage",
+        ] {
+            assert_eq!(
+                Call::get(uri)
+                    .via_peer(PeerInfo::Local)
+                    .status(&mut router)
+                    .await,
+                StatusCode::BAD_REQUEST,
+                "{uri}"
+            );
+        }
     }
 
     #[tokio::test]
@@ -679,6 +1030,24 @@ mod tests {
                 }
                 Ok(Some(Ok(_))) => continue,
                 _ => return None,
+            }
+        }
+    }
+
+    /// Like `next_frame_type`, but skips the periodic pushes
+    /// (`system_stats_changed`, `usage_changed`): the stream sends them on its
+    /// own timers, starting right after `auth_ok`.
+    async fn next_frame_type_skipping_periodic<S>(socket: &mut S) -> Option<String>
+    where
+        S: futures::Stream<Item = Result<TestFrame, TestFrameError>> + Unpin,
+    {
+        loop {
+            let frame_type = next_frame_type(socket).await;
+            if !matches!(
+                frame_type.as_deref(),
+                Some("system_stats_changed" | "usage_changed")
+            ) {
+                return frame_type;
             }
         }
     }
@@ -761,6 +1130,61 @@ mod tests {
             next_frame_type(&mut socket).await.as_deref(),
             Some("auth_ok")
         );
+        // The current usage snapshot follows right after auth.
+        assert_eq!(
+            next_frame_type(&mut socket).await.as_deref(),
+            Some("usage_changed")
+        );
+    }
+
+    /// A client that opts out of host metrics gets no more `system_stats_changed`
+    /// pushes (they come every 2 s otherwise).
+    #[tokio::test]
+    async fn a_client_can_opt_out_of_system_stats() {
+        use futures::StreamExt as _;
+
+        let store = Arc::new(AuthStore::with_secret(vec![7u8; 32]));
+        let token = paired_token(&store);
+        let addr = spawn_stream_server(store).await;
+        let mut socket = connect_stream(addr).await;
+        send_frame(
+            &mut socket,
+            serde_json::json!({ "type": "auth", "token": token }),
+        )
+        .await;
+        assert_eq!(
+            next_frame_type(&mut socket).await.as_deref(),
+            Some("auth_ok")
+        );
+
+        send_frame(
+            &mut socket,
+            serde_json::json!({ "type": "set_system_stats", "enabled": false }),
+        )
+        .await;
+        // Messages are handled in order: once the ping is answered, the
+        // opt-out has been applied.
+        send_frame(&mut socket, serde_json::json!({ "type": "ping" })).await;
+        loop {
+            match next_frame_type(&mut socket).await.as_deref() {
+                Some("pong") => break,
+                Some(_) => continue,
+                None => panic!("stream ended before the pong"),
+            }
+        }
+
+        let quiet = tokio::time::timeout(std::time::Duration::from_millis(2500), async {
+            while let Some(Ok(frame)) = socket.next().await {
+                if let TestFrame::Text(text) = frame {
+                    assert!(
+                        !text.contains("system_stats_changed"),
+                        "stats pushed after the opt-out: {text}"
+                    );
+                }
+            }
+        })
+        .await;
+        assert!(quiet.is_err(), "the stream must stay open");
     }
 
     /// Revocation must end the established stream, not merely refuse the next
@@ -786,15 +1210,23 @@ mod tests {
             next_frame_type(&mut socket).await.as_deref(),
             Some("auth_ok")
         );
+        assert_eq!(
+            next_frame_type(&mut socket).await.as_deref(),
+            Some("usage_changed")
+        );
 
         assert!(store.revoke_token(&token_id));
 
         assert_eq!(
-            next_frame_type(&mut socket).await.as_deref(),
+            next_frame_type_skipping_periodic(&mut socket)
+                .await
+                .as_deref(),
             Some("auth_failed")
         );
         assert!(
-            next_frame_type(&mut socket).await.is_none(),
+            next_frame_type_skipping_periodic(&mut socket)
+                .await
+                .is_none(),
             "the daemon must close the revoked stream"
         );
     }

@@ -17,6 +17,65 @@ impl SplitDirection {
     }
 }
 
+/// How a window arranges its projects.
+///
+/// `Columns` (default) lays projects out side by side, each with a width;
+/// `Rows` stacks them vertically, each with a height; `Grid` flows them into
+/// equal tiles, as many per row as fit the window's width. Stored per window,
+/// so each window picks its own mode. The persisted `project_widths` weights
+/// are axis-agnostic, so they survive every switch (grid ignores them).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProjectLayoutMode {
+    /// Projects laid out side by side (horizontal, width-resized). Default.
+    #[default]
+    Columns,
+    /// Projects stacked vertically (height-resized).
+    Rows,
+    /// Projects flowed into a scrolling grid of equal tiles.
+    Grid,
+    /// Projects as map cards on an open canvas, linked where their maps say
+    /// they connect. Projects overview only; the agents overview has no maps.
+    Canvas,
+}
+
+impl ProjectLayoutMode {
+    /// The next mode in the toggle cycle: columns → rows → grid → columns.
+    /// The canvas is not in the cycle (it is chosen explicitly); toggling it
+    /// goes back to columns.
+    pub fn toggled(self) -> Self {
+        match self {
+            ProjectLayoutMode::Columns => ProjectLayoutMode::Rows,
+            ProjectLayoutMode::Rows => ProjectLayoutMode::Grid,
+            ProjectLayoutMode::Grid | ProjectLayoutMode::Canvas => ProjectLayoutMode::Columns,
+        }
+    }
+
+    /// True when projects are shown on the canvas.
+    pub fn is_canvas(self) -> bool {
+        matches!(self, ProjectLayoutMode::Canvas)
+    }
+
+    /// True when projects are stacked vertically.
+    pub fn is_rows(self) -> bool {
+        matches!(self, ProjectLayoutMode::Rows)
+    }
+
+    /// True when projects are flowed into tiles.
+    pub fn is_grid(self) -> bool {
+        matches!(self, ProjectLayoutMode::Grid)
+    }
+
+    /// Transform the daemon's canonical split direction for this window.
+    pub fn presented_split_direction(self, direction: SplitDirection) -> SplitDirection {
+        if self.is_rows() {
+            direction.flipped()
+        } else {
+            direction
+        }
+    }
+}
+
 /// Display mode for the diff viewer.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum DiffViewMode {
@@ -67,6 +126,68 @@ impl StatusBarStyle {
     }
 }
 
+/// What the small ring before a worktree row in the sidebar shows.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum WorktreeMarker {
+    /// The project's colour (inherited from the parent unless overridden).
+    #[default]
+    Project,
+    /// The colour of the worktree's status column; the project colour when
+    /// it has none.
+    Status,
+}
+
+impl WorktreeMarker {
+    pub fn display_name(self) -> &'static str {
+        match self {
+            WorktreeMarker::Project => "Project colour",
+            WorktreeMarker::Status => "Status colour",
+        }
+    }
+
+    pub fn all_variants() -> &'static [WorktreeMarker] {
+        &[WorktreeMarker::Project, WorktreeMarker::Status]
+    }
+}
+
+/// One column of the status board. `id` is the stable key that
+/// `ProjectData::status` stores; `name` is what the user sees and
+/// may rename without touching any project's status.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BoardColumn {
+    pub id: String,
+    pub name: String,
+    /// Accent for the column's caption and header; `Default` means none.
+    #[serde(default)]
+    pub color: crate::theme::FolderColor,
+}
+
+impl BoardColumn {
+    pub fn new(id: impl Into<String>, name: impl Into<String>) -> Self {
+        Self {
+            id: id.into(),
+            name: name.into(),
+            color: crate::theme::FolderColor::Default,
+        }
+    }
+
+    pub fn with_color(mut self, color: crate::theme::FolderColor) -> Self {
+        self.color = color;
+        self
+    }
+}
+
+/// The columns a fresh install starts with.
+pub fn default_board_columns() -> Vec<BoardColumn> {
+    vec![
+        BoardColumn::new("todo", "To do"),
+        BoardColumn::new("in-progress", "In progress"),
+        BoardColumn::new("review", "Review"),
+        BoardColumn::new("done", "Done"),
+    ]
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DiffMode {
@@ -111,6 +232,24 @@ impl DiffMode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_rows_present_canonical_splits_on_the_opposite_axis() {
+        use ProjectLayoutMode::*;
+        use SplitDirection::*;
+        assert_eq!(Columns.presented_split_direction(Horizontal), Horizontal);
+        assert_eq!(Rows.presented_split_direction(Horizontal), Vertical);
+        assert_eq!(Rows.presented_split_direction(Vertical), Horizontal);
+        assert_eq!(Grid.presented_split_direction(Horizontal), Horizontal);
+    }
+
+    #[test]
+    fn layout_toggle_cycles_through_every_mode() {
+        let start = ProjectLayoutMode::Columns;
+        assert_eq!(start.toggled(), ProjectLayoutMode::Rows);
+        assert_eq!(start.toggled().toggled(), ProjectLayoutMode::Grid);
+        assert_eq!(start.toggled().toggled().toggled(), start);
+    }
 
     #[test]
     fn diff_mode_serde_round_trip() {

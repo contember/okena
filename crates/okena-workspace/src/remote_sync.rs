@@ -2,7 +2,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use okena_core::api::{ApiGitStatus, ApiServiceInfo};
+use okena_core::api::{ApiFullscreen, ApiGitStatus, ApiServiceInfo};
 use okena_layout::LayoutNode;
 use okena_state::WindowId;
 
@@ -37,6 +37,8 @@ pub struct RemoteSyncState {
     /// originating window and project ID are recorded here. On that window's
     /// next sync, we detect the new terminal and focus it in the same window.
     pending_focus: HashMap<WindowId, HashMap<String, Vec<String>>>,
+    /// Confirmed launches awaiting their exact terminal in a window's snapshot.
+    requested_terminal_focus: HashMap<WindowId, PendingTerminalFocus>,
     /// Where each window's focus should land once the daemon confirms a close.
     ///
     /// Closing is a daemon round-trip: the client sends the action, the daemon
@@ -53,6 +55,19 @@ pub struct RemoteSyncState {
     /// state sync. The server assigns the project ID, so the client matches
     /// the first newly materialized project by connection/name/path.
     pending_project_visibility: Vec<PendingRemoteProjectVisibility>,
+    /// External show/hide requests (e.g. `okena project add --hidden`) for
+    /// projects whose daemon snapshot has not reached this client yet: the push
+    /// can outrun the state sync. Keyed by prefixed project id, then window;
+    /// the latest request per window wins. Applied once when the project
+    /// materializes, never persisted.
+    requested_project_visibility: HashMap<String, HashMap<WindowId, bool>>,
+    /// External placements (`okena worktree add --window`) for projects whose
+    /// daemon snapshot has not reached this client yet, keyed by prefixed
+    /// project id. Applied once on materialization, never persisted.
+    requested_project_placement: HashMap<String, WindowId>,
+    /// Fullscreen pushes can arrive before their terminal's snapshot. The latest
+    /// request per window waits here until that terminal materializes.
+    requested_fullscreen: HashMap<WindowId, ApiFullscreen>,
     /// Client-owned layouts waiting for their daemon projects to materialize,
     /// or retained across a temporary disconnect.
     preserved_project_layouts: HashMap<String, LayoutNode>,
@@ -62,6 +77,14 @@ pub struct RemoteSyncState {
 pub struct PendingRemoteFocus {
     pub project_id: String,
     pub old_terminal_ids: Vec<String>,
+}
+
+#[derive(Debug)]
+pub(crate) struct PendingTerminalFocus {
+    pub project_id: String,
+    pub terminal_id: String,
+    pub expand_terminal_list: bool,
+    attempts: u8,
 }
 
 /// A window's focus intent for an in-flight close.
@@ -80,10 +103,9 @@ pub struct PendingCloseFocus {
     attempts: u8,
 }
 
-/// Give up on an unresolved close intent after this many syncs. Generous: a
-/// sync fires on every remote-manager notification, not just the one carrying
-/// the close.
-const MAX_CLOSE_FOCUS_ATTEMPTS: u8 = 50;
+/// Give up on unresolved focus intents after this many attempts. A sync can
+/// fire on any remote-manager notification before the target layout arrives.
+const MAX_REMOTE_FOCUS_ATTEMPTS: u8 = 50;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct PendingRemoteProjectVisibility {
@@ -129,6 +151,42 @@ impl RemoteSyncState {
             .unwrap_or_default()
     }
 
+    pub(crate) fn queue_requested_terminal_focus(
+        &mut self,
+        window_id: WindowId,
+        project_id: String,
+        terminal_id: String,
+        expand_terminal_list: bool,
+    ) {
+        self.requested_terminal_focus.insert(
+            window_id,
+            PendingTerminalFocus {
+                project_id,
+                terminal_id,
+                expand_terminal_list,
+                attempts: 0,
+            },
+        );
+    }
+
+    pub(crate) fn retry_requested_terminal_focus(
+        &mut self,
+        window_id: WindowId,
+        mut request: PendingTerminalFocus,
+    ) {
+        request.attempts += 1;
+        if request.attempts < MAX_REMOTE_FOCUS_ATTEMPTS {
+            self.requested_terminal_focus.insert(window_id, request);
+        }
+    }
+
+    pub(crate) fn take_requested_terminal_focus(
+        &mut self,
+        window_id: WindowId,
+    ) -> Option<PendingTerminalFocus> {
+        self.requested_terminal_focus.remove(&window_id)
+    }
+
     // === pending close focus ===
 
     pub fn queue_close_focus(
@@ -158,7 +216,7 @@ impl RemoteSyncState {
     /// close yet. Dropped once it has waited too long.
     pub fn retry_close_focus(&mut self, window_id: WindowId, mut pending: PendingCloseFocus) {
         pending.attempts += 1;
-        if pending.attempts < MAX_CLOSE_FOCUS_ATTEMPTS {
+        if pending.attempts < MAX_REMOTE_FOCUS_ATTEMPTS {
             self.pending_close_focus.insert(window_id, pending);
         }
     }
@@ -229,6 +287,55 @@ impl RemoteSyncState {
         }
     }
 
+    /// Remember an external show/hide request until `project_id` materializes.
+    pub fn queue_requested_project_visibility(
+        &mut self,
+        project_id: &str,
+        window_id: WindowId,
+        show: bool,
+    ) {
+        self.requested_project_visibility
+            .entry(project_id.to_string())
+            .or_default()
+            .insert(window_id, show);
+    }
+
+    /// Take the show/hide requests waiting for `project_id`, per window.
+    pub fn take_requested_project_visibility(
+        &mut self,
+        project_id: &str,
+    ) -> HashMap<WindowId, bool> {
+        self.requested_project_visibility
+            .remove(project_id)
+            .unwrap_or_default()
+    }
+
+    /// Remember an external placement until `project_id` materializes.
+    pub fn queue_requested_project_placement(&mut self, project_id: &str, window_id: WindowId) {
+        self.requested_project_placement
+            .insert(project_id.to_string(), window_id);
+    }
+
+    /// Take the placement waiting for `project_id`, if any.
+    pub fn take_requested_project_placement(&mut self, project_id: &str) -> Option<WindowId> {
+        self.requested_project_placement.remove(project_id)
+    }
+
+    pub(crate) fn queue_requested_fullscreen(
+        &mut self,
+        window_id: WindowId,
+        request: ApiFullscreen,
+    ) {
+        self.requested_fullscreen.insert(window_id, request);
+    }
+
+    pub(crate) fn take_requested_fullscreen(
+        &mut self,
+        window_id: WindowId,
+    ) -> Option<ApiFullscreen> {
+        self.requested_fullscreen.remove(&window_id)
+    }
+
     // === snapshots ===
 
     pub fn snapshot(&self, project_id: &str) -> Option<&RemoteProjectSnapshot> {
@@ -268,6 +375,8 @@ impl RemoteSyncState {
     pub fn remove_project(&mut self, project_id: &str) {
         self.snapshots.remove(project_id);
         self.preserved_project_layouts.remove(project_id);
+        self.requested_terminal_focus
+            .retain(|_, request| request.project_id != project_id);
         for projects in self.pending_focus.values_mut() {
             projects.remove(project_id);
         }
@@ -275,6 +384,8 @@ impl RemoteSyncState {
             .retain(|_, projects| !projects.is_empty());
         self.pending_close_focus
             .retain(|_, pending| pending.project_id != project_id);
+        self.requested_fullscreen
+            .retain(|_, request| request.project_id != project_id);
     }
 
     /// Drop cached project presentation after a connection disappears or a
@@ -307,12 +418,26 @@ impl RemoteSyncState {
         }
         self.pending_project_visibility
             .retain(|pending| active_connection_ids.contains(&pending.connection_id));
+        // Both wait for projects that may never have materialized, so no
+        // removed project ID above covers them.
+        self.requested_terminal_focus.retain(|_, request| {
+            remote_connection_id(&request.project_id)
+                .is_none_or(|id| active_connection_ids.contains(id))
+        });
+        self.requested_fullscreen.retain(|_, request| {
+            remote_connection_id(&request.project_id)
+                .is_none_or(|id| active_connection_ids.contains(id))
+        });
         removed.sort();
         removed
     }
 
     /// Remove all cached remote state whose project ID starts with the prefix.
     pub fn retain_not_starting_with(&mut self, prefix: &str) -> Vec<String> {
+        self.requested_terminal_focus
+            .retain(|_, request| !request.project_id.starts_with(prefix));
+        self.requested_fullscreen
+            .retain(|_, request| !request.project_id.starts_with(prefix));
         let mut removed: HashSet<String> = self
             .snapshots
             .keys()
@@ -341,7 +466,7 @@ impl RemoteSyncState {
     }
 }
 
-fn remote_connection_id(project_id: &str) -> Option<&str> {
+pub(crate) fn remote_connection_id(project_id: &str) -> Option<&str> {
     project_id.strip_prefix("remote:")?.split(':').next()
 }
 
@@ -385,6 +510,51 @@ mod tests {
                 old_terminal_ids: vec!["t2".to_string()],
             }]
         );
+    }
+
+    #[test]
+    fn requested_terminal_focus_expires_after_repeated_misses() {
+        let window = WindowId::Extra(Uuid::new_v4());
+        let mut sync = RemoteSyncState::new();
+
+        sync.queue_requested_terminal_focus(
+            window,
+            "remote:a:p1".into(),
+            "remote:a:t1".into(),
+            false,
+        );
+        for _ in 0..MAX_REMOTE_FOCUS_ATTEMPTS {
+            let request = sync.take_requested_terminal_focus(window).unwrap();
+            assert_eq!(request.terminal_id, "remote:a:t1");
+            sync.retry_requested_terminal_focus(window, request);
+        }
+        assert!(sync.take_requested_terminal_focus(window).is_none());
+    }
+
+    #[test]
+    fn requested_terminal_focus_for_an_unsynced_project_drops_with_its_connection() {
+        let window = WindowId::Main;
+        let mut sync = RemoteSyncState::new();
+        sync.queue_requested_terminal_focus(
+            window,
+            "remote:a:p1".into(),
+            "remote:a:t1".into(),
+            true,
+        );
+        let none = HashSet::new();
+
+        let active = HashSet::from(["a".to_string()]);
+        sync.prune_project_state(&active, &none, &none);
+        assert!(sync.take_requested_terminal_focus(window).is_some());
+
+        sync.queue_requested_terminal_focus(
+            window,
+            "remote:a:p1".into(),
+            "remote:a:t1".into(),
+            true,
+        );
+        sync.prune_project_state(&none, &none, &none);
+        assert!(sync.take_requested_terminal_focus(window).is_none());
     }
 
     #[test]

@@ -21,6 +21,9 @@ use std::time::Duration;
 use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};
 use time::OffsetDateTime;
 
+/// Height of the status bar.
+pub const STATUS_BAR_HEIGHT: Pixels = px(22.0);
+
 /// Refresh interval for system stats
 const REFRESH_INTERVAL: Duration = Duration::from_secs(2);
 
@@ -426,9 +429,24 @@ impl StatusBar {
                 // Refresh system info
                 cache_for_task.lock().refresh();
 
-                // Notify to re-render
-                let result = this.update(cx, |_this, cx| {
+                // Notify to re-render, extension widgets included: GPUI Fast
+                // does not redraw them with the bar, and several show times
+                // relative to now.
+                let result = this.update(cx, |this, cx| {
                     cx.notify();
+                    let widgets: Vec<EntityId> = this
+                        .active_extensions
+                        .values()
+                        .flat_map(|inst| {
+                            inst.status_bar_widgets
+                                .iter()
+                                .chain(&inst.status_bar_right_widgets)
+                        })
+                        .map(AnyView::entity_id)
+                        .collect();
+                    for widget in widgets {
+                        App::notify(cx, widget);
+                    }
                 });
 
                 if result.is_err() {
@@ -465,6 +483,9 @@ impl StatusBar {
             this.sync_extensions(&enabled, cx);
         })
         .detach();
+
+        // Every settings change already notifies through `sync_extensions`.
+        crate::views::chrome::repaint::repaint_on_theme_change(cx);
 
         // Re-render when workspace changes (for focused project updates)
         cx.observe(&workspace, |_, _, cx| cx.notify()).detach();
@@ -655,23 +676,11 @@ impl StatusBar {
     }
 
     fn cpu_metric_color(cpu_usage: f32, t: &okena_core::theme::ThemeColors) -> u32 {
-        if cpu_usage > 80.0 {
-            t.metric_critical
-        } else if cpu_usage > 50.0 {
-            t.metric_warning
-        } else {
-            t.metric_normal
-        }
+        crate::ui::metrics::cpu_metric_color(cpu_usage, t)
     }
 
     fn memory_metric_color(memory_percent: u64, t: &okena_core::theme::ThemeColors) -> u32 {
-        if memory_percent > 80 {
-            t.metric_critical
-        } else if memory_percent > 60 {
-            t.metric_warning
-        } else {
-            t.metric_normal
-        }
+        crate::ui::metrics::memory_metric_color(memory_percent, t)
     }
 
     fn memory_percent_from_bytes(stats: &ApiSystemStats) -> u64 {
@@ -1009,6 +1018,19 @@ impl StatusBar {
                             let ws = this.workspace.clone();
                             ws.update(cx, |ws, cx| {
                                 ws.set_grid_layout_mode(window_id, ProjectLayoutMode::Rows, cx)
+                            });
+                        },
+                        cx,
+                    ))
+                    .child(self.grid_menu_toggle(
+                        "grid-menu-grid",
+                        "Grid",
+                        layout == ProjectLayoutMode::Grid,
+                        "icons/layout-grid.svg",
+                        move |this, cx| {
+                            let ws = this.workspace.clone();
+                            ws.update(cx, |ws, cx| {
+                                ws.set_grid_layout_mode(window_id, ProjectLayoutMode::Grid, cx)
                             });
                         },
                         cx,
@@ -1464,6 +1486,8 @@ fn shown_layout(ws: &Workspace, window_id: WindowId) -> ProjectLayoutMode {
         ProjectLayoutMode::Canvas
     } else if ws.grid_layout_mode(window_id).is_rows() {
         ProjectLayoutMode::Rows
+    } else if ws.grid_layout_mode(window_id).is_grid() {
+        ProjectLayoutMode::Grid
     } else {
         ProjectLayoutMode::Columns
     }
@@ -1474,6 +1498,7 @@ fn layout_label(layout: ProjectLayoutMode) -> &'static str {
     match layout {
         ProjectLayoutMode::Columns => "Columns",
         ProjectLayoutMode::Rows => "Stacked",
+        ProjectLayoutMode::Grid => "Grid",
         ProjectLayoutMode::Canvas => "Canvas",
     }
 }
@@ -1494,6 +1519,7 @@ fn shows_grid_controls(harness_view: bool, fullscreen: bool, focused: bool) -> b
 
 impl Render for StatusBar {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        okena_core::render_probe::chrome_render(okena_core::render_probe::ChromeView::StatusBar);
         let t = theme(cx);
         let stats = self.cache.lock().stats();
         let remote_snapshots = self.remote_snapshots(cx);
@@ -1518,6 +1544,7 @@ impl Render for StatusBar {
         let status_bar = settings_entity(cx).read(cx).settings.status_bar.clone();
         let bar_style = status_bar.style;
         let graphs = status_bar.metrics_graph;
+        let show_metrics = status_bar.show_metrics;
 
         let cpu_metric = SystemMetric {
             id: "cpu-status-metric",
@@ -1572,7 +1599,8 @@ impl Render for StatusBar {
 
         div()
             .id("status-bar")
-            .h(px(22.0))
+            .h(STATUS_BAR_HEIGHT)
+            .w_full()
             .px(px(12.0))
             .flex()
             .items_center()
@@ -1609,17 +1637,23 @@ impl Render for StatusBar {
                                     window.dispatch_action(Box::new(ToggleSidebar), cx);
                                 }),
                         )
-                    })
-                    .child(Self::render_system_metric(
-                        cpu_metric, bar_style, graphs, &t, cx,
-                    ))
-                    .child(self.render_memory_metric(
-                        memory_metric,
-                        bar_style,
-                        graphs,
-                        &t,
-                        cx,
-                    ));
+                    });
+
+                // The CPU / MEM readout is optional; the remote popover still
+                // reports per-host load when it is hidden.
+                if show_metrics {
+                    left = left
+                        .child(Self::render_system_metric(
+                            cpu_metric, bar_style, graphs, &t, cx,
+                        ))
+                        .child(self.render_memory_metric(
+                            memory_metric,
+                            bar_style,
+                            graphs,
+                            &t,
+                            cx,
+                        ));
+                }
 
                 // Left-side extension widgets
                 for widgets in &left_widgets {
@@ -1730,11 +1764,16 @@ impl Render for StatusBar {
                             )
                             .child(
                                 canvas(
-                                    move |bounds, _window, app| {
+                                    move |bounds, window, app| {
                                         entity_for_bounds.update(
                                             app,
                                             |this: &mut StatusBar, _cx| {
-                                                this.remote_status_bounds = bounds;
+                                                okena_ui::popover::record_trigger_bounds(
+                                                    &mut this.remote_status_bounds,
+                                                    bounds,
+                                                    this.remote_popover_visible,
+                                                    window,
+                                                );
                                             },
                                         );
                                     },
@@ -1764,6 +1803,7 @@ impl Render for StatusBar {
                 };
 
                 if let Some(name) = focused_project {
+                    let window_id = self.window_id;
                     let workspace = self.workspace.clone();
                     let focus_manager = self.focus_manager.clone();
                     right = right.child(
@@ -1796,7 +1836,7 @@ impl Render for StatusBar {
                                     .on_click(move |_, _window, cx| {
                                         focus_manager.update(cx, |fm, cx| {
                                             workspace.update(cx, |ws, cx| {
-                                                ws.set_focused_project(fm, None, cx);
+                                                ws.set_focused_project(fm, window_id, None, cx);
                                             });
                                             cx.notify();
                                         });
@@ -1805,14 +1845,30 @@ impl Render for StatusBar {
                     );
                 }
 
+                let build = &*okena_core::build_info::BUILD_INFO;
+                let nightly_channel = cx
+                    .try_global::<okena_ext_updater::GlobalUpdateInfo>()
+                    .is_some_and(|info| {
+                        info.0.snapshot().channel == okena_ext_updater::UpdateChannel::Nightly
+                    });
+                let version = div()
+                    .id("running-version")
+                    .text_color(rgb(t.text_muted))
+                    .child(format!("v{}", build.status_label(nightly_channel)))
+                    .when_some(build.nightly.as_ref(), |el, nightly| {
+                        el.tooltip(move |window, cx| {
+                            Tooltip::new(format!("{} · {} UTC", nightly.tag, nightly.date))
+                                .build(window, cx)
+                        })
+                    });
+                // macOS keeps the default stable version in About Okena.
                 right
-                    .when(cfg!(not(target_os = "macos")), |el| {
-                        el.child(
-                            div()
-                                .text_color(rgb(t.text_muted))
-                                .child(format!("v{}", env!("CARGO_PKG_VERSION"))),
-                        )
-                    })
+                    .when(
+                        cfg!(not(target_os = "macos"))
+                            || build.nightly.is_some()
+                            || nightly_channel,
+                        |el| el.child(version),
+                    )
                     .child(div().text_color(rgb(t.text_secondary)).child(time_str))
                     .child(self.render_remote_status_popover(&remote_snapshots, &t, cx))
             })
@@ -1832,6 +1888,7 @@ mod tests {
         // spellings of "Stacked" would read as two different settings.
         assert_eq!(layout_label(ProjectLayoutMode::Columns), "Columns");
         assert_eq!(layout_label(ProjectLayoutMode::Rows), "Stacked");
+        assert_eq!(layout_label(ProjectLayoutMode::Grid), "Grid");
         assert_eq!(layout_label(ProjectLayoutMode::Canvas), "Canvas");
         assert_eq!(content_label(true), "Info");
         assert_eq!(content_label(false), "Terminals");
@@ -1855,5 +1912,55 @@ mod tests {
             "one project is not a grid"
         );
         assert!(!shows_grid_controls(false, true, false), "zoom is for room");
+    }
+}
+
+#[cfg(test)]
+mod repaint_tests {
+    use super::StatusBar;
+    use crate::theme::ThemeMode;
+    use crate::views::chrome::repaint::test_support::{
+        NotifyCount, init_appearance_globals, notify_theme_unchanged, set_theme_mode,
+        update_settings,
+    };
+    use crate::views::project_hover::ProjectHoverState;
+    use crate::workspace::focus::FocusManager;
+    use crate::workspace::request_broker::RequestBroker;
+    use crate::workspace::state::{WindowId, Workspace, WorkspaceData};
+    use gpui::{AppContext as _, TestAppContext};
+
+    #[gpui::test]
+    fn repaints_on_theme_settings_and_focus_but_not_on_hover(cx: &mut TestAppContext) {
+        init_appearance_globals(cx);
+        let (status_bar, focus_manager, hover) = cx.update(|cx| {
+            let workspace = cx.new(|_| Workspace::new(WorkspaceData::empty()));
+            let focus_manager = cx.new(|_| FocusManager::new());
+            let status_bar = cx.new(|cx| {
+                let request_broker = cx.new(|_| RequestBroker::new());
+                StatusBar::new(
+                    WindowId::Main,
+                    workspace.clone(),
+                    focus_manager.clone(),
+                    request_broker,
+                    cx,
+                )
+            });
+            let hover = cx.new(|_| ProjectHoverState::new());
+            (status_bar, focus_manager, hover)
+        });
+        let notifies = NotifyCount::new(cx, &status_bar);
+
+        notify_theme_unchanged(cx);
+        cx.update(|cx| hover.update(cx, |_, cx| cx.notify()));
+        assert_eq!(notifies.get(), 0, "unrelated notifies leave it cached");
+
+        set_theme_mode(cx, ThemeMode::Light);
+        assert_eq!(notifies.get(), 1, "theme colors");
+
+        update_settings(cx, |s, cx| s.set_status_bar_show_metrics(false, cx));
+        assert_eq!(notifies.get(), 2, "status bar settings");
+
+        cx.update(|cx| focus_manager.update(cx, |_, cx| cx.notify()));
+        assert_eq!(notifies.get(), 3, "focused project");
     }
 }

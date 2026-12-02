@@ -38,6 +38,16 @@ pub enum RemoteCommand {
     GetTerminalSizes { terminal_ids: Vec<String> },
     /// Bracketed-paste server-local text into the target terminal.
     PastePath { terminal_id: String, text: String },
+    /// Agent session + lifecycle of a pane, answered with a serialized
+    /// [`okena_core::claude_remote::ClaudeTerminalInfo`]. `probe_foreground`
+    /// also fills `foreground_command` and `shell_idle`, which fork tmux or
+    /// scan /proc: too costly for every polled read. `read_screen` fills
+    /// `startup_dialog` from the pane's visible text.
+    ClaudeTerminalInfo {
+        terminal_id: String,
+        probe_foreground: bool,
+        read_screen: bool,
+    },
 }
 
 /// Channel types for the bridge.

@@ -3,7 +3,7 @@ use okena_terminal::TerminalsRegistry;
 use okena_terminal::backend::TerminalBackend;
 use okena_terminal::terminal::{Terminal, TerminalSize};
 
-use okena_core::api::{ApiSystemStats, StateResponse};
+use okena_core::api::{ApiSystemStats, ApiUsage, StateResponse};
 use okena_transport::client::{
     ConnectionEvent, ConnectionHandler, ConnectionStatus, RemoteClient, RemoteConnectionConfig,
     WsClientMessage, is_remote_terminal,
@@ -206,6 +206,10 @@ impl RemoteConnection {
         self.client.set_visible_projects(project_ids);
     }
 
+    pub fn set_windows(&self, windows: Vec<okena_core::api::ApiWindow>) {
+        self.client.set_windows(windows);
+    }
+
     pub fn remote_state(&self) -> Option<&StateResponse> {
         self.client.remote_state()
     }
@@ -224,6 +228,14 @@ impl RemoteConnection {
 
     pub fn set_system_stats(&mut self, stats: Option<ApiSystemStats>) {
         self.client.set_system_stats(stats);
+    }
+
+    pub fn usage(&self) -> Option<&ApiUsage> {
+        self.client.usage()
+    }
+
+    pub fn set_usage(&mut self, usage: Option<ApiUsage>) {
+        self.client.set_usage(usage);
     }
 
     pub fn update_stream_mappings(&mut self, mappings: HashMap<String, u32>) {

@@ -86,6 +86,43 @@ impl FileDiff {
     }
 }
 
+/// A changed file without its hunks: one row of a diff listing.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiffFileEntry {
+    /// Old file path (None for new files).
+    pub old_path: Option<String>,
+    /// New file path (None for deleted files).
+    pub new_path: Option<String>,
+    /// Whether this is a binary file.
+    pub is_binary: bool,
+    /// Number of lines added.
+    pub lines_added: usize,
+    /// Number of lines removed.
+    pub lines_removed: usize,
+}
+
+impl DiffFileEntry {
+    /// Get the display name for this file.
+    pub fn display_name(&self) -> &str {
+        self.new_path
+            .as_deref()
+            .or(self.old_path.as_deref())
+            .unwrap_or("unknown")
+    }
+}
+
+impl From<&FileDiff> for DiffFileEntry {
+    fn from(file: &FileDiff) -> Self {
+        Self {
+            old_path: file.old_path.clone(),
+            new_path: file.new_path.clone(),
+            is_binary: file.is_binary,
+            lines_added: file.lines_added,
+            lines_removed: file.lines_removed,
+        }
+    }
+}
+
 pub use okena_core::types::DiffMode;
 
 /// Result of a diff operation.
@@ -559,9 +596,83 @@ pub fn get_diff_with_options(
     mode: DiffMode,
     ignore_whitespace: bool,
 ) -> crate::GitResult<DiffResult> {
+    let t_total = std::time::Instant::now();
+    let mut result = run_diff(path, &mode, ignore_whitespace, &[])?;
+
+    // For unstaged mode, also include untracked files
+    if matches!(mode, DiffMode::WorkingTree) {
+        let t2 = std::time::Instant::now();
+        let untracked = get_untracked_files(path);
+        log::debug!(
+            "[get_diff_with_options] get_untracked_files: {:?}, count: {}",
+            t2.elapsed(),
+            untracked.len()
+        );
+        for file_path in untracked {
+            if let Some(file_diff) = create_untracked_file_diff(path, &file_path) {
+                result.files.push(file_diff);
+            }
+        }
+    }
+
+    log::debug!("[get_diff_with_options] total: {:?}", t_total.elapsed());
+    Ok(result)
+}
+
+/// The changed files of a comparison, without their hunks.
+pub fn get_diff_files(
+    path: &Path,
+    mode: DiffMode,
+    ignore_whitespace: bool,
+) -> crate::GitResult<Vec<DiffFileEntry>> {
+    let diff = get_diff_with_options(path, mode, ignore_whitespace)?;
+    Ok(diff.files.iter().map(DiffFileEntry::from).collect())
+}
+
+/// The diff of one file listed by [`get_diff_files`]; `None` when the file no
+/// longer differs. Pass both paths of a rename so git still pairs them.
+pub fn get_file_diff(
+    path: &Path,
+    mode: DiffMode,
+    ignore_whitespace: bool,
+    old_path: Option<&str>,
+    new_path: Option<&str>,
+) -> crate::GitResult<Option<FileDiff>> {
+    let paths: Vec<&str> = old_path.into_iter().chain(new_path).collect();
+    if paths.is_empty() {
+        return Err(crate::error::GitError::ParseError(
+            "file diff needs a path".to_string(),
+        ));
+    }
+    let diff = run_diff(path, &mode, ignore_whitespace, &paths)?;
+    let matches = |file: &FileDiff| {
+        file.old_path.as_deref() == old_path && file.new_path.as_deref() == new_path
+    };
+    if let Some(file) = diff.files.into_iter().find(matches) {
+        return Ok(Some(file));
+    }
+    if matches!(mode, DiffMode::WorkingTree)
+        && old_path.is_none()
+        && let Some(new_path) = new_path
+        && get_untracked_files(path)
+            .iter()
+            .any(|file| file == new_path)
+    {
+        return Ok(create_untracked_file_diff(path, new_path));
+    }
+    Ok(None)
+}
+
+/// Run `git diff` for `mode`, limited to `paths` (worktree-root relative)
+/// when any are given. Untracked files are not included.
+fn run_diff(
+    path: &Path,
+    mode: &DiffMode,
+    ignore_whitespace: bool,
+    paths: &[&str],
+) -> crate::GitResult<DiffResult> {
     use crate::error::GitError;
 
-    let t_total = std::time::Instant::now();
     let path_str = path
         .to_str()
         .ok_or_else(|| GitError::InvalidPath(path.to_path_buf()))?;
@@ -572,7 +683,7 @@ pub fn get_diff_with_options(
     // --no-color: prevent ANSI codes when user has color.ui=always
     // --no-ext-diff: prevent external diff tools from intercepting output
     let range_str;
-    let mut args = match mode {
+    let mut args = match *mode {
         DiffMode::WorkingTree => vec!["-C", path_str, "diff", "--no-color", "--no-ext-diff"],
         DiffMode::Staged => vec![
             "-C",
@@ -627,10 +738,21 @@ pub fn get_diff_with_options(
         args.push("-w");
     }
 
+    // `top` resolves against the worktree root even when `path` is a project
+    // subdirectory; `literal` keeps glob characters in names from matching.
+    let pathspecs: Vec<String> = paths
+        .iter()
+        .map(|file| format!(":(top,literal){file}"))
+        .collect();
+    if !pathspecs.is_empty() {
+        args.push("--");
+        args.extend(pathspecs.iter().map(String::as_str));
+    }
+
     let t0 = std::time::Instant::now();
     let output = safe_output(command("git").args(&args))?;
     log::debug!(
-        "[get_diff_with_options] git diff command: {:?}, stdout: {} bytes",
+        "[run_diff] git diff command: {:?}, stdout: {} bytes",
         t0.elapsed(),
         output.stdout.len()
     );
@@ -645,30 +767,12 @@ pub fn get_diff_with_options(
 
     let t1 = std::time::Instant::now();
     let stdout = String::from_utf8_lossy(&output.stdout);
-    let mut result = parse_unified_diff(&stdout);
+    let result = parse_unified_diff(&stdout);
     log::debug!(
-        "[get_diff_with_options] parse_unified_diff: {:?}, files: {}",
+        "[run_diff] parse_unified_diff: {:?}, files: {}",
         t1.elapsed(),
         result.files.len()
     );
-
-    // For unstaged mode, also include untracked files
-    if matches!(mode, DiffMode::WorkingTree) {
-        let t2 = std::time::Instant::now();
-        let untracked = get_untracked_files(path);
-        log::debug!(
-            "[get_diff_with_options] get_untracked_files: {:?}, count: {}",
-            t2.elapsed(),
-            untracked.len()
-        );
-        for file_path in untracked {
-            if let Some(file_diff) = create_untracked_file_diff(path, &file_path) {
-                result.files.push(file_diff);
-            }
-        }
-    }
-
-    log::debug!("[get_diff_with_options] total: {:?}", t_total.elapsed());
     Ok(result)
 }
 
@@ -680,10 +784,8 @@ fn get_untracked_files(path: &Path) -> Vec<String> {
 
 /// Create a FileDiff for an untracked file (shows entire file as added).
 fn create_untracked_file_diff(repo_path: &Path, file_path: &str) -> Option<FileDiff> {
-    let full_path = safe_repo_path(repo_path, file_path)?;
-
     // Check if it's a binary file (simple heuristic)
-    let content = match std::fs::read(&full_path) {
+    let content = match read_repo_file(repo_path, file_path) {
         Ok(bytes) => {
             // Check for binary content (null bytes in first 8KB)
             if bytes.iter().take(8192).any(|&b| b == 0) {
@@ -821,25 +923,19 @@ pub fn get_file_bytes_from_git(
     }
 }
 
-/// Safely join a worktree-root-relative file path to its repository, rejecting
-/// path traversal attempts.
+/// Read a worktree-root-relative file of the repository containing `repo_path`.
 ///
 /// `repo_path` may be any directory inside the repository: diff paths are
 /// relative to the worktree root, so resolving them against a monorepo subdir
 /// project would read the wrong file (or none). Falls back to `repo_path` when
-/// it is not a repository at all.
-///
-/// Returns `None` if the resolved path escapes the root (e.g. via `../`).
-fn safe_repo_path(repo_path: &Path, file_path: &str) -> Option<PathBuf> {
+/// it is not a repository at all. A path that would leave the root (`..`, an
+/// absolute path, a symlinked directory) is refused by
+/// [`crate::repository::read_worktree_blob`], which also reads a symlink as git
+/// does: as its target path.
+fn read_repo_file(repo_path: &Path, file_path: &str) -> std::io::Result<Vec<u8>> {
     let root =
         crate::repository::get_repo_root(repo_path).unwrap_or_else(|| repo_path.to_path_buf());
-    let canonical = root.join(file_path).canonicalize().ok()?;
-    let root_canonical = root.canonicalize().ok()?;
-    if canonical.starts_with(&root_canonical) {
-        Some(canonical)
-    } else {
-        None
-    }
+    crate::repository::read_worktree_blob(&root, Path::new(file_path))
 }
 
 /// Get the full content of a file from the working tree (filesystem).
@@ -849,8 +945,7 @@ pub fn get_file_from_working_tree(repo_path: &Path, file_path: &str) -> Option<S
 
 /// Get raw file bytes from the working tree.
 pub fn get_file_bytes_from_working_tree(repo_path: &Path, file_path: &str) -> Option<Vec<u8>> {
-    let full_path = safe_repo_path(repo_path, file_path)?;
-    std::fs::read(full_path).ok()
+    read_repo_file(repo_path, file_path).ok()
 }
 
 /// Get both raw sides of a diff, using each side's own path for renames.
@@ -947,6 +1042,43 @@ pub fn get_file_contents_for_diff(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn working_tree_reads_take_a_symlink_as_its_target_and_refuse_a_fifo() {
+        use crate::repository::test_support::{git_in, init_temp_repo, make_fifo, within_seconds};
+
+        let (_tmp, repo) = init_temp_repo();
+        std::os::unix::fs::symlink("target-a", repo.join("link")).unwrap();
+        git_in(&repo, &["add", "link"]);
+        git_in(&repo, &["commit", "-m", "add link"]);
+        std::fs::remove_file(repo.join("link")).unwrap();
+        std::os::unix::fs::symlink("/dev/zero", repo.join("link")).unwrap();
+        // A link to a file inside the repo still reads as the link, as git does.
+        std::os::unix::fs::symlink("file.txt", repo.join("inner-link")).unwrap();
+        std::os::unix::fs::symlink("/dev/zero", repo.join("untracked-link")).unwrap();
+        make_fifo(&repo.join("fifo"));
+
+        let path = repo.clone();
+        let (link, inner, fifo, diff) = within_seconds(10, move || {
+            (
+                get_file_bytes_from_working_tree(&path, "link"),
+                get_file_bytes_from_working_tree(&path, "inner-link"),
+                get_file_bytes_from_working_tree(&path, "fifo"),
+                get_diff(&path, DiffMode::WorkingTree).expect("working tree diff"),
+            )
+        });
+
+        assert_eq!(link.as_deref(), Some(b"/dev/zero".as_slice()));
+        assert_eq!(inner.as_deref(), Some(b"file.txt".as_slice()));
+        assert_eq!(fifo, None);
+        let untracked = diff
+            .files
+            .iter()
+            .find(|file| file.new_path.as_deref() == Some("untracked-link"))
+            .expect("untracked link listed");
+        assert_eq!((untracked.lines_added, untracked.lines_removed), (1, 0));
+    }
 
     #[test]
     fn get_file_from_git_reads_head_and_staged_versions() {
@@ -1301,23 +1433,7 @@ diff --git a/b.rs b/b.rs
     }
 
     #[test]
-    fn test_safe_repo_path_normal_file() {
-        let dir = tempfile::tempdir().unwrap();
-        let file = dir.path().join("src/main.rs");
-        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
-        std::fs::write(&file, "fn main() {}").unwrap();
-
-        let result = safe_repo_path(dir.path(), "src/main.rs");
-        assert!(result.is_some());
-        assert!(
-            result
-                .unwrap()
-                .starts_with(dir.path().canonicalize().unwrap())
-        );
-    }
-
-    #[test]
-    fn test_safe_repo_path_traversal_rejected() {
+    fn read_repo_file_resolves_against_the_worktree_root_and_refuses_escapes() {
         use crate::repository::test_support::init_temp_repo;
 
         // A real repository, so the guard is measured against the worktree
@@ -1325,31 +1441,43 @@ diff --git a/b.rs b/b.rs
         let (_tmp, repo) = init_temp_repo();
         let project = repo.join("packages").join("app");
         std::fs::create_dir_all(&project).unwrap();
+        std::fs::write(repo.join("packages/app/main.rs"), "fn main() {}").unwrap();
 
-        assert!(safe_repo_path(&repo, "../../../etc/passwd").is_none());
-        // Escaping the root from inside a subdirectory project is rejected
-        // even though the path stays above the project.
-        assert!(safe_repo_path(&project, "../../../etc/passwd").is_none());
+        assert_eq!(
+            read_repo_file(&repo, "packages/app/main.rs")
+                .ok()
+                .as_deref(),
+            Some(b"fn main() {}".as_slice())
+        );
         // Climbing out of the project but staying in the repo is allowed:
         // repo-root-relative paths are the contract.
         assert_eq!(
-            safe_repo_path(&project, "file.txt"),
-            Some(repo.canonicalize().unwrap().join("file.txt"))
+            read_repo_file(&project, "file.txt").ok().as_deref(),
+            Some(b"x".as_slice())
         );
+        assert!(read_repo_file(&repo, "../../../etc/passwd").is_err());
+        // Escaping the root from inside a subdirectory project is rejected
+        // even though the path stays above the project.
+        assert!(read_repo_file(&project, "../../../etc/passwd").is_err());
+        assert!(read_repo_file(&repo, "/etc/passwd").is_err());
     }
 
+    #[cfg(unix)]
     #[test]
-    fn test_safe_repo_path_absolute_outside_rejected() {
-        let dir = tempfile::tempdir().unwrap();
-        // Absolute path outside repo
-        let result = safe_repo_path(dir.path(), "/etc/passwd");
-        // On Unix, join with an absolute path replaces the base entirely,
-        // so this should be rejected since /etc/passwd is outside the repo.
-        // On systems where /etc/passwd doesn't exist, canonicalize returns None → safe.
-        if let Some(path) = result {
-            // If it somehow resolved, it must still be inside the repo
-            assert!(path.starts_with(dir.path().canonicalize().unwrap()));
-        }
+    fn read_repo_file_does_not_follow_a_symlinked_directory_out_of_the_repo() {
+        use crate::repository::test_support::init_temp_repo;
+
+        let (_tmp, repo) = init_temp_repo();
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(outside.path().join("secret.txt"), "secret").unwrap();
+        std::os::unix::fs::symlink(outside.path(), repo.join("out")).unwrap();
+
+        let read = read_repo_file(&repo, "out/secret.txt");
+
+        assert_eq!(
+            read.map_err(|e| e.kind()),
+            Err(std::io::ErrorKind::NotFound)
+        );
     }
 
     #[test]
@@ -1839,5 +1967,90 @@ diff --git a/b.rs b/b.rs
         assert_eq!(result.files.len(), 1);
         assert_eq!(result.files[0].lines_added, 1);
         assert_eq!(result.files[0].lines_removed, 1);
+    }
+
+    #[test]
+    fn a_file_diff_matches_its_entry_in_the_full_diff() {
+        use crate::repository::test_support::{git_in, init_temp_repo};
+
+        // A subdirectory project, a rename, a glob-like name, a staged-only
+        // file and an untracked file: each per-file diff must equal the
+        // file's slice of the full diff.
+        let (_tmp, repo) = init_temp_repo();
+        let project = repo.join("packages").join("app");
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::write(repo.join("root.txt"), "root\n").unwrap();
+        std::fs::write(project.join("[ab].txt"), "glob\n").unwrap();
+        std::fs::write(project.join("a.txt"), "glob sibling\n").unwrap();
+        std::fs::write(project.join("old.txt"), "one\ntwo\nthree\nfour\n").unwrap();
+        std::fs::write(project.join("staged.txt"), "before\n").unwrap();
+        git_in(&repo, &["add", "."]);
+        git_in(
+            &repo,
+            &["-c", "commit.gpgsign=false", "commit", "-m", "base"],
+        );
+        std::fs::write(repo.join("root.txt"), "root edited\n").unwrap();
+        std::fs::write(project.join("[ab].txt"), "glob edited\n").unwrap();
+        std::fs::write(project.join("a.txt"), "sibling edited\n").unwrap();
+        git_in(
+            &repo,
+            &["mv", "packages/app/old.txt", "packages/app/new.txt"],
+        );
+        std::fs::write(project.join("new.txt"), "one\ntwo\nthree\nfive\n").unwrap();
+        git_in(&repo, &["add", "packages/app/new.txt"]);
+        std::fs::write(project.join("staged.txt"), "after\n").unwrap();
+        git_in(&repo, &["add", "packages/app/staged.txt"]);
+        std::fs::write(project.join("fresh.txt"), "untracked\n").unwrap();
+
+        for mode in [DiffMode::WorkingTree, DiffMode::Staged] {
+            let full = get_diff_with_options(&project, mode.clone(), false).expect("full diff");
+            let entries = get_diff_files(&project, mode.clone(), false).expect("diff files");
+            assert_eq!(entries.len(), full.files.len());
+            assert!(!entries.is_empty(), "{mode:?} has changes");
+            for (entry, expected) in entries.iter().zip(&full.files) {
+                assert_eq!(*entry, DiffFileEntry::from(expected));
+                let file = get_file_diff(
+                    &project,
+                    mode.clone(),
+                    false,
+                    entry.old_path.as_deref(),
+                    entry.new_path.as_deref(),
+                )
+                .expect("file diff")
+                .unwrap_or_else(|| panic!("{} differs in {mode:?}", entry.display_name()));
+                assert_eq!(
+                    serde_json::to_value(&file).unwrap(),
+                    serde_json::to_value(expected).unwrap(),
+                    "{} in {mode:?}",
+                    entry.display_name()
+                );
+            }
+        }
+
+        let staged = get_diff_files(&project, DiffMode::Staged, false).unwrap();
+        assert!(
+            staged.iter().any(
+                |entry| entry.old_path.as_deref() == Some("packages/app/old.txt")
+                    && entry.new_path.as_deref() == Some("packages/app/new.txt")
+            ),
+            "the rename stays paired: {staged:?}"
+        );
+    }
+
+    #[test]
+    fn a_file_without_changes_has_no_file_diff() {
+        use crate::repository::test_support::{git_in, init_temp_repo};
+
+        let (_tmp, repo) = init_temp_repo();
+        std::fs::write(repo.join("clean.txt"), "clean\n").unwrap();
+        git_in(&repo, &["add", "."]);
+        git_in(
+            &repo,
+            &["-c", "commit.gpgsign=false", "commit", "-m", "base"],
+        );
+
+        let file = get_file_diff(&repo, DiffMode::WorkingTree, false, None, Some("clean.txt"))
+            .expect("file diff");
+        assert!(file.is_none(), "a tracked, unchanged file is not untracked");
     }
 }

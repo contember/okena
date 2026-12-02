@@ -1,26 +1,32 @@
+use super::grid_layout::{GridLayout, GridSpan, LANE_SEPARATOR, LANE_SPINE_WIDTH};
+use super::tile_grid::TileGrid;
 use crate::app_menu::AppMenuAction;
 use crate::keybindings::{
     About, AddTab, CheckForUpdates, ClearFocus, CloseWindow, CreateWorktree, EqualizeLayout,
     FocusActiveProject, FocusSidebar, InstallUpdate, NewProject, NewWindow, OpenSettingsFile,
-    RestartDaemon, ReviewChanges, ShowBranchSwitcher, ShowCommandPalette, ShowContentSearch,
-    NextSpace, PreviousSpace, ShowDiffViewer, ShowFileSearch, ShowHarness, ShowHookLog,
-    ShowKeybindings, ShowLogConsole, SwitchToSpace1, SwitchToSpace2, SwitchToSpace3,
-    SwitchToSpace4, SwitchToSpace5, SwitchToSpace6, SwitchToSpace7, SwitchToSpace8,
-    SwitchToSpace9,
-    ShowPairingDialog, ShowProfileManager, ShowProjectSwitcher, ShowSessionManager, ShowSettings,
-    ShowThemeSelector, StartAllServices, StopAllServices, ToggleOverviewSearch, TogglePaneSwitcher, FocusIslandSearch,
-    ToggleProjectLayout, ToggleProjectVisibility, ToggleSidebar, ToggleSidebarAutoHide,
+    FocusIslandSearch, NextSpace, PreviousSpace, RestartDaemon, ReviewChanges, ShowAiProxyActivity,
+    ShowBranchSwitcher, ShowCommandPalette, ShowContentSearch, ShowDiffViewer, ShowFileSearch,
+    ShowHarness, ShowHookLog, ShowKeybindings, ShowLogConsole, ShowPairingDialog,
+    ShowProfileManager, ShowProjectSwitcher, ShowSessionManager, ShowSettings, ShowThemeSelector,
+    ShowWhatsNew, StartAllServices, StopAllServices, SwitchToSpace1, SwitchToSpace2,
+    SwitchToSpace3, SwitchToSpace4, SwitchToSpace5, SwitchToSpace6, SwitchToSpace7, SwitchToSpace8,
+    SwitchToSpace9, ToggleOverviewSearch, TogglePaneSwitcher, ToggleProjectLayout,
+    ToggleProjectVisibility, ToggleSidebar, ToggleSidebarAutoHide, ToggleStatusLanes,
 };
 use crate::settings::{open_settings_file, settings_entity};
 use crate::theme::theme;
-use crate::ui::tokens::{ui_text_md, ui_text_xl};
+use crate::ui::tokens::{ui_text_md, ui_text_xl, ui_text_xs};
+use crate::views::chrome::title_bar::TITLE_BAR_HEIGHT;
 use crate::views::layout::navigation::{get_pane_map, prune_pane_map};
 use crate::views::layout::split_pane::{
     DragState, compute_resize, project_pixel_widths, render_project_divider, render_sidebar_divider,
 };
+use crate::views::panels::status_bar::STATUS_BAR_HEIGHT;
 use crate::workspace::requests::{OverlayRequest, ProjectOverlay, ProjectOverlayKind};
+use crate::workspace::state::ProjectLayoutMode;
 use gpui::prelude::*;
 use gpui::*;
+use unicode_segmentation::UnicodeSegmentation;
 
 use super::{WINDOW_CONTEXT, WindowView};
 
@@ -58,6 +64,10 @@ impl WindowView {
                 self.overlay_manager
                     .update(cx, |manager, cx| manager.toggle_keybindings_help(cx));
             }
+            AppMenuAction::WhatsNew => {
+                self.overlay_manager
+                    .update(cx, |manager, cx| manager.toggle_whats_new(cx));
+            }
             AppMenuAction::NewWindow => {
                 let bounds = window.window_bounds().get_bounds();
                 let spawning_bounds = crate::workspace::state::WindowBounds {
@@ -76,15 +86,45 @@ impl WindowView {
 }
 
 impl WindowView {
+    /// `chrome` is the grid's non-column size along the axis, see
+    /// [`GridLayout::chrome`].
     fn to_pixel_widths(
         widths: &[f32],
         container_width: f32,
+        chrome: f32,
         min_col_width: f32,
         persisted_scale: Option<f32>,
     ) -> Vec<f32> {
-        let num_dividers = widths.len().saturating_sub(1) as f32;
-        let available_width = (container_width - num_dividers * 1.0).max(0.0);
+        let available_width = (container_width - chrome).max(0.0);
         project_pixel_widths(widths, available_width, min_col_width, persisted_scale)
+    }
+
+    /// The grid's column order and spans: lanes by status while the current
+    /// view has them on (the focused family's flag, or the overview's when
+    /// nothing is focused), the flat grid otherwise. A single column needs no
+    /// lane either way, and the tile grid keeps the window's order.
+    fn grid_layout(&self, visible: Vec<String>, cx: &App) -> GridLayout {
+        if visible.len() <= 1 || !okena_ui::board::status_board_enabled(cx) {
+            return GridLayout::flat(visible);
+        }
+        let workspace = self.workspace.read(cx);
+        if workspace.grid_layout_mode(self.window_id).is_grid() {
+            return GridLayout::flat(visible);
+        }
+        let focused = self.focus_manager.read(cx).focused_project_id().cloned();
+        let lanes_on = workspace.status_lanes_for_view(self.window_id, focused.as_deref());
+        if !lanes_on {
+            return GridLayout::flat(visible);
+        }
+        let statuses: Vec<Option<&str>> = visible
+            .iter()
+            .map(|id| workspace.project(id).and_then(|p| p.status.as_deref()))
+            .collect();
+        let board = okena_ui::board::status_board(cx);
+        match okena_workspace::status_board::lanes(&statuses, board.columns, board.no_status_at) {
+            Some(lanes) => GridLayout::with_lanes(&visible, lanes),
+            None => GridLayout::flat(visible),
+        }
     }
 
     /// Scroll the projects grid horizontally to ensure the focused project column is visible.
@@ -127,6 +167,8 @@ impl WindowView {
         if let Some(agents) = self.shown_overview(cx) {
             visible_projects = self.narrow_overview(agents, &visible_projects, cx).shown;
         }
+        let layout = self.grid_layout(visible_projects, cx);
+        let visible_projects = &layout.order;
         let num_projects = visible_projects.len();
         if num_projects <= 1 {
             return;
@@ -138,30 +180,45 @@ impl WindowView {
             None => return,
         };
 
-        let is_rows = workspace.grid_layout_mode(self.window_id).is_rows();
+        let mode = workspace.grid_layout_mode(self.window_id);
+        // The tile grid scrolls vertically like rows.
+        let is_rows = matches!(mode, ProjectLayoutMode::Rows | ProjectLayoutMode::Grid);
         let settings = settings_entity(cx).read(cx).settings.clone();
-        let container_size = {
-            let b = self.projects_grid_bounds.borrow();
-            f32::from(if is_rows { b.size.height } else { b.size.width })
+        let bounds_size = self.projects_grid_bounds.borrow().size;
+        let container_size = f32::from(if is_rows {
+            bounds_size.height
+        } else {
+            bounds_size.width
+        });
+
+        let (col_lead, col_size) = if mode.is_grid() {
+            let grid = TileGrid::compute(
+                f32::from(bounds_size.width),
+                f32::from(bounds_size.height),
+                num_projects,
+                settings.min_tile_width,
+                settings.min_tile_height,
+            );
+            let tile = grid.tiles[focused_idx];
+            (tile.y, tile.height)
+        } else {
+            let raw_widths: Vec<f32> = visible_projects
+                .iter()
+                .map(|id| workspace.get_project_width(self.window_id, id, num_projects))
+                .collect();
+            let persisted_scale = workspace.get_project_width_scale(self.window_id);
+            let pixel_widths = Self::to_pixel_widths(
+                &raw_widths,
+                container_size,
+                layout.chrome(is_rows),
+                settings.min_column_width,
+                persisted_scale,
+            );
+            (
+                layout.leading_edges(&pixel_widths, is_rows)[focused_idx],
+                pixel_widths[focused_idx],
+            )
         };
-
-        let raw_widths: Vec<f32> = visible_projects
-            .iter()
-            .map(|id| workspace.get_project_width(self.window_id, id, num_projects))
-            .collect();
-        let persisted_scale = workspace.get_project_width_scale(self.window_id);
-        let pixel_widths = Self::to_pixel_widths(
-            &raw_widths,
-            container_size,
-            settings.min_column_width,
-            persisted_scale,
-        );
-
-        // Compute the leading edge (along the grid axis) of the focused project
-        let mut col_lead: f32 = 0.0;
-        for width in &pixel_widths[..focused_idx] {
-            col_lead += width + 1.0; // +1 for divider
-        }
 
         let current_offset_axis = {
             let o = self.projects_scroll_handle.offset();
@@ -170,10 +227,10 @@ impl WindowView {
 
         let new_offset = if center {
             // Center the focused project in the viewport.
-            let col_center = col_lead + pixel_widths[focused_idx] / 2.0;
+            let col_center = col_lead + col_size / 2.0;
             -(col_center - container_size / 2.0)
         } else {
-            let col_trail = col_lead + pixel_widths[focused_idx];
+            let col_trail = col_lead + col_size;
             let viewport_lead = -current_offset_axis;
             let viewport_trail = viewport_lead + container_size;
 
@@ -196,6 +253,60 @@ impl WindowView {
             self.projects_scroll_handle
                 .set_offset(point(px(clamped), px(0.0)));
         }
+    }
+
+    /// The grid layout's content: every project as an equal tile, positioned
+    /// by [`TileGrid`] inside a box as tall as all rows, so the surrounding
+    /// scroll container scrolls once the rows outgrow the viewport.
+    fn render_tile_grid(
+        &self,
+        visible_projects: &[String],
+        viewport: Size<Pixels>,
+        hovered_project: Option<&str>,
+        ring_color: u32,
+        cx: &App,
+    ) -> AnyElement {
+        let settings = &settings_entity(cx).read(cx).settings;
+        let grid = TileGrid::compute(
+            f32::from(viewport.width),
+            f32::from(viewport.height),
+            visible_projects.len(),
+            settings.min_tile_width,
+            settings.min_tile_height,
+        );
+        let tiles = visible_projects
+            .iter()
+            .zip(&grid.tiles)
+            .filter_map(|(project_id, tile)| {
+                let col = self.project_columns.get(project_id).cloned()?;
+                let is_hovered = hovered_project == Some(project_id.as_str());
+                Some(
+                    div()
+                        .absolute()
+                        .left(px(tile.x))
+                        .top(px(tile.y))
+                        .w(px(tile.width))
+                        .h(px(tile.height))
+                        .child(AnyView::from(col).cached(StyleRefinement::default().size_full()))
+                        .when(is_hovered, |d| {
+                            d.child(
+                                div()
+                                    .absolute()
+                                    .inset_0()
+                                    .border_2()
+                                    .border_color(rgb(ring_color))
+                                    .rounded(px(4.0)),
+                            )
+                        }),
+                )
+            });
+        div()
+            .relative()
+            .w_full()
+            .flex_shrink_0()
+            .h(px(grid.content_height))
+            .children(tiles)
+            .into_any_element()
     }
 
     /// This window's canvas, created on first use. `None` until the local
@@ -244,7 +355,10 @@ impl WindowView {
                 .len();
             let is_zoomed = fm.focused_project_id().is_some();
 
-            let is_rows = workspace.grid_layout_mode(self.window_id).is_rows();
+            let is_rows = matches!(
+                workspace.grid_layout_mode(self.window_id),
+                ProjectLayoutMode::Rows | ProjectLayoutMode::Grid
+            );
             let max_offset = self.projects_scroll_handle.max_offset();
             let axis_overflow = if is_rows { max_offset.y } else { max_offset.x };
             if is_zoomed || num_visible <= 1 {
@@ -330,6 +444,19 @@ impl WindowView {
 
     /// The grid itself — columns, rows or canvas — over `visible_projects`.
     fn render_grid(&mut self, visible_projects: Vec<String>, cx: &mut Context<Self>) -> AnyElement {
+        // Per-window mode: columns (side by side), rows (stacked), grid
+        // (tiles) or canvas. The grid scrolls vertically, so it shares the
+        // rows axis; the canvas returns early below and has no axis.
+        let mode = self.workspace.read(cx).grid_layout_mode(self.window_id);
+        let is_rows = matches!(mode, ProjectLayoutMode::Rows | ProjectLayoutMode::Grid);
+
+        let layout = self.grid_layout(visible_projects, cx);
+        let chrome = layout.chrome(is_rows);
+        let GridLayout {
+            order: visible_projects,
+            spans,
+        } = layout;
+
         let num_projects = visible_projects.len();
 
         // Evict stale pane map entries for projects no longer rendered
@@ -436,48 +563,8 @@ impl WindowView {
                 .into_any_element();
         }
 
-        // Get widths for each project
-        let settings = settings_entity(cx).read(cx).settings.clone();
-
-        // Per-window orientation: columns (side by side) vs rows (stacked).
-        let is_rows = self
-            .workspace
-            .read(cx)
-            .grid_layout_mode(self.window_id)
-            .is_rows();
-
-        let widths: Vec<f32> = if num_projects <= 1 {
-            vec![100.0; num_projects]
-        } else {
-            let workspace = self.workspace.read(cx);
-            visible_projects
-                .iter()
-                .map(|id| workspace.get_project_width(self.window_id, id, num_projects))
-                .collect()
-        };
-
         // Persistent bounds reference for resize calculation (survives across renders)
         let container_bounds = self.projects_grid_bounds.clone();
-
-        // Compute pixel sizes from weights, accounting for divider thickness.
-        // The relevant axis is width for columns, height for rows.
-        let container_size = {
-            let b = container_bounds.borrow();
-            f32::from(if is_rows { b.size.height } else { b.size.width })
-        };
-        let persisted_scale = (num_projects > 1)
-            .then(|| {
-                self.workspace
-                    .read(cx)
-                    .get_project_width_scale(self.window_id)
-            })
-            .flatten();
-        let pixel_widths = Self::to_pixel_widths(
-            &widths,
-            container_size,
-            settings.min_column_width,
-            persisted_scale,
-        );
 
         // Project currently hovered in the Switch Project overlay (any window).
         // Its panel gets an accent ring here so a hover also reveals where the
@@ -487,52 +574,222 @@ impl WindowView {
 
         okena_core::render_probe::grid_render(num_projects);
 
-        // Build interleaved columns and dividers
         let mut elements: Vec<AnyElement> = Vec::new();
+        if mode.is_grid() {
+            elements.push(self.render_tile_grid(
+                &visible_projects,
+                container_bounds.borrow().size,
+                hovered_project.as_deref(),
+                ring_color,
+                cx,
+            ));
+        } else {
+            // Get widths for each project
+            let settings = settings_entity(cx).read(cx).settings.clone();
 
-        for (i, project_id) in visible_projects.iter().enumerate() {
-            let pixel_size = pixel_widths.get(i).copied().unwrap_or(200.0);
+            let widths: Vec<f32> = if num_projects <= 1 {
+                vec![100.0; num_projects]
+            } else {
+                let workspace = self.workspace.read(cx);
+                visible_projects
+                    .iter()
+                    .map(|id| workspace.get_project_width(self.window_id, id, num_projects))
+                    .collect()
+            };
 
-            if let Some(col) = self.project_columns.get(project_id).cloned() {
-                let is_hovered = hovered_project.as_deref() == Some(project_id.as_str());
-                let col_element = div()
-                    // Fixed size along the grid axis, stretch on the cross axis.
-                    .when(is_rows, |d| d.h(px(pixel_size)).w_full())
-                    .when(!is_rows, |d| d.w(px(pixel_size)).h_full())
-                    .flex_shrink_0()
-                    .relative()
-                    .child(AnyView::from(col).cached(StyleRefinement::default().size_full()))
-                    // Accent ring drawn as a non-occluding overlay so it adds no
-                    // layout shift and does not intercept clicks on the panel.
-                    .when(is_hovered, |d| {
-                        d.child(
+            // Compute pixel sizes from weights, accounting for dividers and lanes.
+            // The relevant axis is width for columns, height for rows.
+            let container_size = {
+                let b = container_bounds.borrow();
+                f32::from(if is_rows { b.size.height } else { b.size.width })
+            };
+            let persisted_scale = (num_projects > 1)
+                .then(|| {
+                    self.workspace
+                        .read(cx)
+                        .get_project_width_scale(self.window_id)
+                })
+                .flatten();
+            let pixel_widths = Self::to_pixel_widths(
+                &widths,
+                container_size,
+                chrome,
+                settings.min_column_width,
+                persisted_scale,
+            );
+
+            // Build interleaved columns and dividers
+
+            for (span_index, GridSpan { caption, range }) in spans.into_iter().enumerate() {
+                let mut inner: Vec<AnyElement> = Vec::new();
+                let span_end = range.end;
+                let span_len = range.len();
+                for i in range {
+                    let project_id = &visible_projects[i];
+                    let pixel_size = pixel_widths.get(i).copied().unwrap_or(200.0);
+
+                    if let Some(col) = self.project_columns.get(project_id).cloned() {
+                        let is_hovered = hovered_project.as_deref() == Some(project_id.as_str());
+                        let col_element = div()
+                            // Fixed size along the grid axis, stretch on the cross axis.
+                            .when(is_rows, |d| d.h(px(pixel_size)).w_full())
+                            .when(!is_rows, |d| d.w(px(pixel_size)).h_full())
+                            .flex_shrink_0()
+                            .relative()
+                            .child(
+                                AnyView::from(col).cached(StyleRefinement::default().size_full()),
+                            )
+                            // Accent ring drawn as a non-occluding overlay so it adds no
+                            // layout shift and does not intercept clicks on the panel.
+                            .when(is_hovered, |d| {
+                                d.child(
+                                    div()
+                                        .absolute()
+                                        .inset_0()
+                                        .border_2()
+                                        .border_color(rgb(ring_color))
+                                        .rounded(px(4.0)),
+                                )
+                            })
+                            .into_any_element();
+
+                        inner.push(col_element);
+
+                        // Add divider after each project except the last
+                        if i + 1 < span_end {
+                            let min_col_width =
+                                settings_entity(cx).read(cx).settings.min_column_width;
+                            let divider = render_project_divider(
+                                self.window_id,
+                                self.workspace.clone(),
+                                i,
+                                visible_projects.clone(),
+                                container_bounds.clone(),
+                                chrome,
+                                &self.active_drag,
+                                min_col_width,
+                                is_rows,
+                                cx,
+                            );
+                            inner.push(divider.into_any_element());
+                        }
+                    }
+                }
+                match caption {
+                    None => elements.extend(inner),
+                    Some(column) => {
+                        let lane_t = theme(cx);
+                        let accent =
+                            match okena_ui::board::status_board(cx).group_color(column.as_ref()) {
+                                okena_core::theme::FolderColor::Default => None,
+                                color => Some(lane_t.get_folder_color(color)),
+                            };
+                        let edge = accent.unwrap_or(lane_t.text_muted);
+                        let label =
+                            okena_workspace::status_board::caption_label(&column).to_uppercase();
+                        // GPUI cannot rotate text, so the name stands letter
+                        // by letter down the spine; a space is a short gap.
+                        // Grapheme clusters keep accents and emoji whole.
+                        let letters = label.graphemes(true).map(|g| {
+                            if g.chars().all(char::is_whitespace) {
+                                div().h(px(4.0)).into_any_element()
+                            } else {
+                                // Full-width cell, centred text: every glyph
+                                // shares one axis instead of each box
+                                // centring on its own width.
+                                div()
+                                    .w_full()
+                                    .text_center()
+                                    .child(g.to_string())
+                                    .into_any_element()
+                            }
+                        });
+                        // The label sits out of flow: in a rows grid the
+                        // lane's height must come from its rows alone (as
+                        // `GridLayout` counts it), never from a long name.
+                        let spine = div()
+                            .relative()
+                            .w(px(LANE_SPINE_WIDTH))
+                            .flex_shrink_0()
+                            .flex()
+                            .justify_between()
+                            .overflow_hidden()
+                            .bg(rgb(crate::ui::tint_color(lane_t.bg_primary, edge, 0.12)))
+                            .child(div().w(px(2.0)).h_full().flex_shrink_0().bg(rgb(edge)))
+                            .child(
+                                div()
+                                    .absolute()
+                                    .top_0()
+                                    .bottom_0()
+                                    .left(px(2.0))
+                                    .right(px(1.0))
+                                    .flex()
+                                    .flex_col()
+                                    .items_center()
+                                    .pt(px(8.0))
+                                    .gap(px(6.0))
+                                    .overflow_hidden()
+                                    .text_size(ui_text_xs(cx))
+                                    // Monospace: equal advances keep the
+                                    // stacked letters on one straight axis.
+                                    .font_family("JetBrains Mono")
+                                    .child(
+                                        div()
+                                            .w_full()
+                                            .text_center()
+                                            .text_color(rgb(lane_t.text_muted))
+                                            .child(span_len.to_string()),
+                                    )
+                                    .child(
+                                        div()
+                                            .w_full()
+                                            .flex()
+                                            .flex_col()
+                                            .items_center()
+                                            .line_height(relative(1.05))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(
+                                                rgb(accent.unwrap_or(lane_t.text_secondary)),
+                                            )
+                                            .children(letters),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .w(px(1.0))
+                                    .h_full()
+                                    .flex_shrink_0()
+                                    .bg(rgb(lane_t.border)),
+                            );
+                        if is_rows && span_index > 0 {
+                            elements.push(
+                                div()
+                                    .h(px(LANE_SEPARATOR))
+                                    .w_full()
+                                    .flex_shrink_0()
+                                    .bg(rgb(lane_t.border))
+                                    .into_any_element(),
+                            );
+                        }
+                        elements.push(
                             div()
-                                .absolute()
-                                .inset_0()
-                                .border_2()
-                                .border_color(rgb(ring_color))
-                                .rounded(px(4.0)),
-                        )
-                    })
-                    .into_any_element();
-
-                elements.push(col_element);
-
-                // Add divider after each project except the last
-                if i < num_projects - 1 {
-                    let min_col_width = settings_entity(cx).read(cx).settings.min_column_width;
-                    let divider = render_project_divider(
-                        self.window_id,
-                        self.workspace.clone(),
-                        i,
-                        visible_projects.clone(),
-                        container_bounds.clone(),
-                        &self.active_drag,
-                        min_col_width,
-                        is_rows,
-                        cx,
-                    );
-                    elements.push(divider.into_any_element());
+                                .flex()
+                                .flex_shrink_0()
+                                .when(is_rows, |d| d.w_full())
+                                .when(!is_rows, |d| d.h_full())
+                                .child(spine)
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_1()
+                                        .min_h_0()
+                                        .min_w_0()
+                                        .when(is_rows, |d| d.flex_col())
+                                        .children(inner),
+                                )
+                                .into_any_element(),
+                        );
+                    }
                 }
             }
         }
@@ -556,35 +813,33 @@ impl WindowView {
             // Scroll the project grid along its axis. Columns scroll
             // horizontally (shift+wheel or native horizontal wheel); rows
             // scroll vertically with the natural wheel.
-            .on_scroll_wheel(
-                cx.listener(move |_this, event: &ScrollWheelEvent, _window, cx| {
-                    let delta = event.delta.pixel_delta(px(17.0));
-                    let max_offset = scroll_handle_for_wheel.max_offset();
-                    let current = scroll_handle_for_wheel.offset();
-                    if is_rows {
-                        let amount = if !delta.y.is_zero() { delta.y } else { delta.x };
-                        if amount.is_zero() || max_offset.y <= px(2.0) {
-                            return;
-                        }
-                        let new_y = (current.y + amount).clamp(-max_offset.y, px(0.0));
-                        scroll_handle_for_wheel.set_offset(point(current.x, new_y));
-                    } else {
-                        let amount = if event.modifiers.shift {
-                            if !delta.x.is_zero() { delta.x } else { delta.y }
-                        } else if !delta.x.is_zero() {
-                            delta.x
-                        } else {
-                            return;
-                        };
-                        if max_offset.x <= px(2.0) {
-                            return;
-                        }
-                        let new_x = (current.x + amount).clamp(-max_offset.x, px(0.0));
-                        scroll_handle_for_wheel.set_offset(point(new_x, current.y));
+            .on_scroll(cx.listener(move |_this, event: &ScrollEvent, _window, cx| {
+                let delta = event.delta.pixel_delta(px(17.0));
+                let max_offset = scroll_handle_for_wheel.max_offset();
+                let current = scroll_handle_for_wheel.offset();
+                if is_rows {
+                    let amount = if !delta.y.is_zero() { delta.y } else { delta.x };
+                    if amount.is_zero() || max_offset.y <= px(2.0) {
+                        return;
                     }
-                    cx.notify();
-                }),
-            )
+                    let new_y = (current.y + amount).clamp(-max_offset.y, px(0.0));
+                    scroll_handle_for_wheel.set_offset(point(current.x, new_y));
+                } else {
+                    let amount = if event.modifiers.shift {
+                        if !delta.x.is_zero() { delta.x } else { delta.y }
+                    } else if !delta.x.is_zero() {
+                        delta.x
+                    } else {
+                        return;
+                    };
+                    if max_offset.x <= px(2.0) {
+                        return;
+                    }
+                    let new_x = (current.x + amount).clamp(-max_offset.x, px(0.0));
+                    scroll_handle_for_wheel.set_offset(point(new_x, current.y));
+                }
+                cx.notify();
+            }))
             .child(
                 div()
                     .id("projects-grid")
@@ -598,8 +853,18 @@ impl WindowView {
                         canvas(
                             {
                                 let container_bounds = container_bounds.clone();
-                                move |bounds, _window, _cx| {
+                                let view = cx.entity().downgrade();
+                                move |bounds, window, _cx| {
+                                    let resized = container_bounds.borrow().size != bounds.size;
                                     *container_bounds.borrow_mut() = bounds;
+                                    // Column widths and tile columns derive from
+                                    // this size: render once more so a resize
+                                    // reflows them.
+                                    if resized {
+                                        window.on_next_frame(move |_, cx| {
+                                            view.update(cx, |_, cx| cx.notify()).ok();
+                                        });
+                                    }
                                 }
                             },
                             |_bounds, _prepaint, _window, _cx| {},
@@ -757,8 +1022,48 @@ impl WindowView {
     }
 }
 
+fn format_native_title(enabled: bool, name: Option<String>) -> String {
+    match (enabled, name) {
+        (true, Some(name)) => format!("{name} – Okena"),
+        _ => "Okena".to_string(),
+    }
+}
+
+impl WindowView {
+    pub(super) fn sync_native_window_title(&mut self, window: &mut Window, cx: &Context<Self>) {
+        let title = self.native_window_title(cx);
+        if title != self.last_native_title {
+            window.set_window_title(&title);
+            self.last_native_title = title;
+        }
+    }
+
+    pub(super) fn native_window_title(&self, cx: &Context<Self>) -> String {
+        let enabled = settings_entity(cx)
+            .read(cx)
+            .settings
+            .show_active_terminal_title;
+        let name = enabled
+            .then(|| {
+                let (project_id, id) = self.focused_terminal_id(cx)?;
+                let ws = self.workspace.read(cx);
+                let project = ws.project(&project_id)?;
+                let title = self
+                    .terminals
+                    .lock()
+                    .get(&id)
+                    .and_then(|terminal| terminal.title());
+                Some(project.terminal_display_name(&id, title))
+            })
+            .flatten();
+        format_native_title(enabled, name)
+    }
+}
+
 impl Render for WindowView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.sync_native_window_title(window, cx);
+        okena_core::render_probe::chrome_render(okena_core::render_probe::ChromeView::Window);
         let t = theme(cx);
         let pane_move_source = self.pane_move.read(cx).source().cloned();
 
@@ -772,6 +1077,7 @@ impl Render for WindowView {
         let has_send_composer = om.has_send_composer();
         let has_worktree_list = om.has_worktree_list();
         let has_color_picker = om.has_color_picker();
+        let has_status_picker = om.has_status_picker();
 
         // Get active drag for global mouse handling
         let active_drag = self.active_drag.clone();
@@ -1018,7 +1324,7 @@ impl Render for WindowView {
                 let workspace = this.workspace.clone();
                 this.focus_manager.update(cx, |fm, cx| {
                     workspace.update(cx, |ws, cx| {
-                        ws.set_focused_project(fm, None, cx);
+                        ws.set_focused_project(fm, window_id, None, cx);
                         ws.set_folder_filter(window_id, None, cx);
                     });
                     cx.notify();
@@ -1032,7 +1338,7 @@ impl Render for WindowView {
                     let workspace = this.workspace.clone();
                     this.focus_manager.update(cx, |fm, cx| {
                         workspace.update(cx, |ws, cx| {
-                            ws.set_focused_project(fm, None, cx);
+                            ws.set_focused_project(fm, window_id, None, cx);
                             ws.set_folder_filter(window_id, None, cx);
                         });
                         cx.notify();
@@ -1044,10 +1350,11 @@ impl Render for WindowView {
                         .focused_terminal_state()
                         .map(|state| state.project_id);
                     if let Some(project_id) = project_id {
+                        let window_id = this.window_id;
                         let workspace = this.workspace.clone();
                         this.focus_manager.update(cx, |fm, cx| {
                             workspace.update(cx, |ws, cx| {
-                                ws.set_focused_project(fm, Some(project_id), cx);
+                                ws.set_focused_project(fm, window_id, Some(project_id), cx);
                             });
                             cx.notify();
                         });
@@ -1083,9 +1390,9 @@ impl Render for WindowView {
                     ws.equalize_focused_split(&fm, cx);
                 });
             }))
-            // Toggle this window's project grid between columns and rows.
+            // Cycle this window's project layout (columns → rows → grid).
             // Per-window setting persisted on WindowState; sizing percentages
-            // carry over unchanged across the flip.
+            // carry over unchanged across every switch.
             // Open or close the page's search island.
             .on_action(cx.listener(|this, _: &ToggleOverviewSearch, window, cx| {
                 this.toggle_overview_search(window, cx);
@@ -1100,6 +1407,11 @@ impl Render for WindowView {
                     ws.toggle_grid_layout_mode(window_id, cx);
                 });
             }))
+            .on_action(cx.listener(
+                |this, action: &crate::keybindings::RunStartPageCommand, _, cx| {
+                    this.run_start_page_command_shortcut(&action.shortcut, cx);
+                },
+            ))
             // Start the first terminal in a project that has none — the
             // keyboard equivalent of the empty state's "Start Terminal" button.
             //
@@ -1130,7 +1442,10 @@ impl Render for WindowView {
                 }
                 if let Some(dispatcher) = this.dispatcher_for_project(&project_id, cx) {
                     dispatcher.dispatch(
-                        okena_core::api::ActionRequest::CreateTerminal { project_id },
+                        okena_core::api::ActionRequest::CreateTerminal {
+                            start_page: false,
+                            project_id,
+                        },
                         cx,
                     );
                 }
@@ -1205,6 +1520,30 @@ impl Render for WindowView {
                     }
                 }),
             )
+            .on_action(cx.listener(
+                |this, _: &crate::keybindings::ExpandActiveProjects, _, cx| {
+                    this.request_broker.update(cx, |broker, cx| {
+                        broker.push_sidebar_request(
+                            okena_workspace::requests::SidebarRequest::SetActiveProjectsExpanded {
+                                expanded: true,
+                            },
+                            cx,
+                        );
+                    });
+                },
+            ))
+            .on_action(cx.listener(
+                |this, _: &crate::keybindings::CollapseActiveProjects, _, cx| {
+                    this.request_broker.update(cx, |broker, cx| {
+                        broker.push_sidebar_request(
+                            okena_workspace::requests::SidebarRequest::SetActiveProjectsExpanded {
+                                expanded: false,
+                            },
+                            cx,
+                        );
+                    });
+                },
+            ))
             // Handle focus sidebar action (keyboard navigation)
             .on_action(cx.listener(|this, _: &FocusSidebar, window, cx| {
                 // Ensure sidebar is visible
@@ -1224,6 +1563,12 @@ impl Render for WindowView {
                 let overlay_manager = overlay_manager.clone();
                 move |_this, _: &ShowKeybindings, _window, cx| {
                     overlay_manager.update(cx, |om, cx| om.toggle_keybindings_help(cx));
+                }
+            }))
+            .on_action(cx.listener({
+                let overlay_manager = overlay_manager.clone();
+                move |_this, _: &ShowWhatsNew, _window, cx| {
+                    overlay_manager.update(cx, |om, cx| om.toggle_whats_new(cx));
                 }
             }))
             .on_action(cx.listener({
@@ -1310,6 +1655,13 @@ impl Render for WindowView {
                     overlay_manager.update(cx, |om, cx| om.toggle_settings_panel(endpoint, cx));
                 }
             }))
+            .on_action(cx.listener(
+                |this, _: &okena_ext_updater::OpenUpdateSettings, _window, cx| {
+                    let endpoint = this.local_daemon_endpoint(cx);
+                    this.overlay_manager
+                        .update(cx, |om, cx| om.show_update_settings(endpoint, cx));
+                },
+            ))
             // Handle show hook log action
             .on_action(cx.listener({
                 let overlay_manager = overlay_manager.clone();
@@ -1317,11 +1669,34 @@ impl Render for WindowView {
                     overlay_manager.update(cx, |om, cx| om.toggle_hook_log(cx));
                 }
             }))
+            // Status lanes: regroup this window's columns by status — the
+            // focused family's, or every overview column when nothing is
+            // focused.
+            .on_action(cx.listener(|this, _: &ToggleStatusLanes, _window, cx| {
+                // The binding has no context: with the board off, hand the
+                // keystroke on to the focused terminal instead of swallowing it.
+                if !okena_ui::board::status_board_enabled(cx) {
+                    cx.propagate();
+                    return;
+                }
+                let window_id = this.window_id;
+                let focused = this.focus_manager.read(cx).focused_project_id().cloned();
+                this.workspace.update(cx, |ws, cx| {
+                    ws.toggle_status_lanes_for_view(window_id, focused.as_deref(), cx)
+                });
+            }))
             // Handle show log console action
             .on_action(cx.listener({
                 let overlay_manager = overlay_manager.clone();
                 move |_this, _: &ShowLogConsole, _window, cx| {
                     overlay_manager.update(cx, |om, cx| om.toggle_log_console(cx));
+                }
+            }))
+            .on_action(cx.listener({
+                let overlay_manager = overlay_manager.clone();
+                move |this, _: &ShowAiProxyActivity, _window, cx| {
+                    let endpoint = this.local_daemon_endpoint(cx);
+                    overlay_manager.update(cx, |om, cx| om.toggle_ai_proxy_activity(endpoint, cx));
                 }
             }))
             // Handle show profile manager action
@@ -1360,7 +1735,7 @@ impl Render for WindowView {
                 let overlay_manager = overlay_manager.clone();
                 move |this, _: &NewProject, _window, cx| {
                     let rm = this.remote_manager.clone();
-                    overlay_manager.update(cx, |om, cx| om.toggle_add_project_dialog(rm, cx));
+                    overlay_manager.update(cx, |om, cx| om.toggle_add_project_dialog(rm, None, cx));
                 }
             }))
             // Handle open settings file action
@@ -1386,9 +1761,15 @@ impl Render for WindowView {
                 }
             }))
             // Handle install update action (dispatched from status bar)
-            .on_action(cx.listener(|_this, _: &InstallUpdate, _window, cx| {
+            .on_action(cx.listener(|this, _: &InstallUpdate, _window, cx| {
                 if let Some(update_info) = cx.try_global::<okena_ext_updater::GlobalUpdateInfo>() {
                     let info = update_info.0.clone();
+                    if info.snapshot().stable_return {
+                        let endpoint = this.local_daemon_endpoint(cx);
+                        this.overlay_manager
+                            .update(cx, |om, cx| om.show_update_settings(endpoint, cx));
+                        return;
+                    }
                     cx.spawn(async move |this, cx| {
                         match smol::unblock(okena_ext_updater::daemon_client::request_install).await
                         {
@@ -1611,7 +1992,14 @@ impl Render for WindowView {
             // On macOS non-fullscreen: show minimal title bar for traffic lights
             // On other platforms: show full title bar
             .when(!cfg!(target_os = "macos") || !window.is_fullscreen(), |d| {
-                d.child(self.title_bar.clone())
+                d.child(
+                    AnyView::from(self.title_bar.clone()).cached(
+                        StyleRefinement::default()
+                            .h(TITLE_BAR_HEIGHT)
+                            .w_full()
+                            .flex_shrink_0(),
+                    ),
+                )
             })
             // Main content area
             .child(
@@ -1720,15 +2108,26 @@ impl Render for WindowView {
                     ),
             )
             // Status bar at the bottom
-            .child(self.status_bar.clone())
+            .child(
+                AnyView::from(self.status_bar.clone())
+                    .cached(StyleRefinement::default().h(STATUS_BAR_HEIGHT).w_full()),
+            )
             // App menu dropdown (renders on top of everything, not on macOS where native menu is used)
             .when(
                 !cfg!(target_os = "macos") && self.title_bar.read(cx).is_menu_open(),
-                |d| d.child(self.title_bar.update(cx, |tb, cx| tb.render_menu(cx))),
+                |d| {
+                    d.child(
+                        self.title_bar
+                            .update(cx, |tb, cx| tb.render_menu(window, cx)),
+                    )
+                },
             )
             // Color picker popover (positioned popup, rendered at root for full-window backdrop)
             .when(has_color_picker, |d| {
                 d.children(self.overlay_manager.read(cx).render_color_picker())
+            })
+            .when(has_status_picker, |d| {
+                d.children(self.overlay_manager.read(cx).render_status_picker())
             })
             // Worktree list popover (positioned popup, rendered at root for full-window backdrop)
             .when(has_worktree_list, |d| {
@@ -1801,10 +2200,32 @@ impl Render for WindowView {
                 )
             })
             // Toast notifications (bottom-right, on top of everything)
-            .child(self.toast_overlay.clone())
+            .child(
+                AnyView::from(self.toast_overlay.clone())
+                    .cached(StyleRefinement::default().absolute().inset_0()),
+            )
             // Pane switcher overlay (numbered pane badges)
             .when_some(self.pane_switcher_entity.clone(), |d, entity| {
                 d.child(entity)
             })
+    }
+}
+
+#[cfg(test)]
+mod native_title_tests {
+    use super::format_native_title;
+
+    #[test]
+    fn native_title_tracks_selection_and_resets_when_disabled_or_closed() {
+        assert_eq!(
+            format_native_title(true, Some("Projekt Žluťoučký".into())),
+            "Projekt Žluťoučký – Okena"
+        );
+        assert_eq!(
+            format_native_title(true, Some("renamed".into())),
+            "renamed – Okena"
+        );
+        assert_eq!(format_native_title(false, Some("renamed".into())), "Okena");
+        assert_eq!(format_native_title(true, None), "Okena");
     }
 }

@@ -17,13 +17,10 @@
 //! caller spawns without bounds, or a slice 07 restore loads an entry with no
 //! recorded bounds), the OS picks a default position.
 
-#[cfg(target_os = "linux")]
-use crate::simple_root::SimpleRoot as Root;
 use crate::views::window::{WindowView, WindowViewEvent};
+use crate::window_root::new_root;
 use crate::workspace::state::{WindowBounds as PersistedWindowBounds, WindowId, WorkspaceData};
 use gpui::*;
-#[cfg(not(target_os = "linux"))]
-use gpui_component::Root;
 use std::collections::HashSet;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
@@ -162,6 +159,8 @@ impl Okena {
                 });
             }
             self.extra_windows.remove(&window_id);
+            self.repaint_pacer.forget(window_id);
+            self.pending_title_repaints.forget(window_id);
         }
 
         let to_open = extras_to_open(&data, &opened);
@@ -171,6 +170,7 @@ impl Okena {
         for window_id in to_open {
             self.open_extra_window(window_id, cx);
         }
+        self.publish_windows(cx);
     }
 
     /// React to an OS-level close of an extra window: arm a deferred forget
@@ -221,7 +221,7 @@ impl Okena {
     /// Route a [`WindowViewEvent`] raised by any window to the right handler.
     pub(super) fn handle_window_view_event(
         &mut self,
-        _view: Entity<WindowView>,
+        view: Entity<WindowView>,
         event: &WindowViewEvent,
         cx: &mut Context<Self>,
     ) {
@@ -231,6 +231,12 @@ impl Okena {
             }
             WindowViewEvent::RebuildLocal => self.rebuild_local(cx),
             WindowViewEvent::RestartLocalBuild => self.restart_local_build(cx),
+            WindowViewEvent::ActivationChanged { active } => {
+                self.publish_windows(cx);
+                // A window that gained focus shows its deferred frame at once.
+                let activated = active.then(|| view.read(cx).window_id());
+                self.flush_deferred_repaints(activated, cx);
+            }
         }
     }
 
@@ -415,7 +421,7 @@ impl Okena {
                     height: px(300.0),
                 }),
                 app_id: Some("okena".to_string()),
-                ..Default::default()
+                ..crate::app::base_window_options()
             },
             |window, cx| {
                 let view = cx.new(|cx| {
@@ -448,7 +454,7 @@ impl Okena {
                     true
                 });
 
-                cx.new(|cx| Root::new(view, window, cx))
+                cx.new(|cx| new_root(view, window, cx))
             },
         );
 
@@ -467,8 +473,10 @@ impl Okena {
                     .detach();
 
                 let remote_manager = self.remote_manager.clone();
-                view.update(cx, |view, cx| {
-                    view.set_remote_manager(remote_manager, cx);
+                let _ = handle.update(cx, |_, window, cx| {
+                    view.update(cx, |view, cx| {
+                        view.set_remote_manager(remote_manager, window, cx);
+                    });
                 });
                 log::info!(
                     "Registered extra window {window_id:?} as GPUI window {}",
@@ -497,6 +505,7 @@ mod tests {
         WorkspaceData {
             version: 1,
             agent_session_history: Default::default(),
+            dismissed_worktree_paths: Vec::new(),
             projects: Vec::new(),
             project_order: Vec::new(),
             folders: Vec::new(),

@@ -35,6 +35,8 @@ pub enum TerminalMenuInvocation {
     },
     Header {
         include_primary_actions: bool,
+        /// Header split buttons may target the tab group instead of its active leaf.
+        split_layout_path: Option<Vec<usize>>,
     },
 }
 
@@ -50,6 +52,7 @@ impl TerminalMenuInvocation {
             Self::Content { .. } => true,
             Self::Header {
                 include_primary_actions,
+                ..
             } => *include_primary_actions,
         }
     }
@@ -120,6 +123,10 @@ pub enum ProjectOverlayKind {
     WorktreeList {
         position: gpui::Point<gpui::Pixels>,
     },
+    /// The status picker under a column header's status pill.
+    StatusPicker {
+        position: gpui::Point<gpui::Pixels>,
+    },
 }
 
 /// Folder-scoped overlay request. Carries a `folder_id` once;
@@ -181,7 +188,11 @@ pub struct NewAgentPrefill {
 pub enum OverlayRequest {
     Project(ProjectOverlay),
     Folder(FolderOverlay),
-    AddProjectDialog,
+    /// Open the "New project" dialog; `target_connection_id` preselects a
+    /// remote host (`None` keeps the local target).
+    AddProjectDialog {
+        target_connection_id: Option<String>,
+    },
     /// Configure and start a free-form agent session, starting from `prefill`.
     NewAgentDialog(Box<NewAgentPrefill>),
     /// Offer to remove a worktree, through the close-worktree dialog.
@@ -214,6 +225,9 @@ pub enum OverlayRequest {
 /// Requests consumed by Sidebar::render()
 #[derive(Clone, Debug)]
 pub enum SidebarRequest {
+    SetActiveProjectsExpanded {
+        expanded: bool,
+    },
     RenameProject {
         project_id: String,
         project_name: String,

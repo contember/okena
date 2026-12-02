@@ -18,11 +18,8 @@ mod smoke_tests;
 use okena_app::{settings, workspace};
 
 use gpui::*;
-#[cfg(not(target_os = "linux"))]
-use gpui_component::Root;
 use gpui_component::theme::{Theme as GpuiComponentTheme, ThemeMode as GpuiThemeMode};
-#[cfg(target_os = "linux")]
-use okena_app::simple_root::SimpleRoot as Root;
+use okena_app::window_root::new_root;
 
 use std::net::IpAddr;
 
@@ -208,7 +205,17 @@ fn main() {
 
     // Handle --version before initializing anything (used by updater validation)
     if std::env::args().any(|a| a == "--version") {
-        println!("okena {}", env!("CARGO_PKG_VERSION"));
+        println!("okena {}", okena_core::build_info::BUILD_INFO.version);
+        return;
+    }
+
+    // `--ai-proxy <profile-root>`: the per-profile AI proxy the daemon starts.
+    // Gated before profile resolution and logging; it has its own of both.
+    if let Some(profile_root) = okena_ai::proxy_args(&std::env::args().collect::<Vec<_>>()) {
+        if let Err(error) = okena_ai::run(profile_root) {
+            eprintln!("AI proxy failed: {error:#}");
+            std::process::exit(1);
+        }
         return;
     }
 
@@ -216,6 +223,12 @@ fn main() {
     // returns, at which point dhat writes `dhat-heap.json` into the cwd.
     #[cfg(feature = "dhat-heap")]
     let _dhat = dhat::Profiler::new_heap();
+
+    // An unknown or mistyped subcommand fails here, before profile resolution
+    // and the start-up bookkeeping below write anything to the profile.
+    if let Some(exit_code) = okena_cli::reject_unparsable_args() {
+        std::process::exit(exit_code);
+    }
 
     let args: Vec<String> = std::env::args().collect();
 
@@ -252,6 +265,23 @@ fn main() {
                 args.get(pos + 1).cloned()
             }
         });
+
+    // `claude-remote` runs as a Claude Code hook on every tool call, often
+    // several at once: resolve the profile read-only and skip the start-up
+    // bookkeeping below, which rewrites profile and version files.
+    if args
+        .get(1)
+        .is_some_and(|arg| arg == okena_cli::CLAUDE_REMOTE_SUBCOMMAND)
+    {
+        match profiles::resolve_existing_profile(profile_flag) {
+            Ok(paths) => profiles::init_profile(paths),
+            Err(e) => {
+                eprintln!("{e}");
+                std::process::exit(0);
+            }
+        }
+        std::process::exit(okena_cli::try_handle_cli().unwrap_or(0));
+    }
 
     // If --new-profile was given, create the profile first then launch with it
     let effective_flag = if let Some(name) = new_profile_name {
@@ -354,6 +384,34 @@ fn main() {
         std::process::exit(exit_code);
     }
 
+    // Started from inside an Okena pane (e.g. an agent running `okena`): a GUI
+    // that stayed a child of that pane would inherit its session, stdio and
+    // environment, and die with it. Start a detached instance instead, before
+    // this process rotates the log the new one is about to rotate again.
+    // `OKENA_ATTACH=1` keeps it attached (developing Okena inside Okena).
+    let has_display = std::env::var("DISPLAY").is_ok() || std::env::var("WAYLAND_DISPLAY").is_ok();
+    if !log_is_headless
+        && (has_display || !cfg!(target_os = "linux"))
+        && std::env::var_os("OKENA_TERMINAL_ID").is_some()
+        && std::env::var_os("OKENA_ATTACH").is_none_or(|value| value != "1")
+    {
+        let relaunched =
+            okena_remote_server::local::remember_current_executable().and_then(|exe| {
+                let args = okena_core::profiles::relaunch_args(
+                    std::env::args().skip(1),
+                    &profiles::current().id,
+                );
+                okena_core::process::spawn_detached(&mut okena_core::process::app_launch_command(
+                    &exe, &args,
+                ))
+            });
+        if let Err(error) = relaunched {
+            eprintln!("Failed to start Okena detached from this terminal: {error}");
+            std::process::exit(1);
+        }
+        return;
+    }
+
     // Set up file logging: rotate previous log, write to both stderr and file
     let log_target = (|| -> Option<env_logger::fmt::Target> {
         let root = &profiles::current().root;
@@ -443,7 +501,6 @@ fn main() {
     // 1. Explicit --headless flag
     // 2. Auto-detect on Linux: --listen provided but no DISPLAY/WAYLAND_DISPLAY
     let explicit_headless = args.iter().any(|a| a == "--headless");
-    let has_display = std::env::var("DISPLAY").is_ok() || std::env::var("WAYLAND_DISPLAY").is_ok();
     let headless =
         explicit_headless || (cfg!(target_os = "linux") && listen_addr.is_some() && !has_display);
 
@@ -517,6 +574,7 @@ fn main() {
         // Initialize extension registry
         let mut ext_registry = okena_extensions::ExtensionRegistry::new();
         ext_registry.register(okena_ext_usage::register());
+        ext_registry.register(okena_ext_grok::register());
         ext_registry.register(okena_ext_status::register());
         ext_registry.register(okena_ext_updater::register());
         cx.set_global(ext_registry);
@@ -530,12 +588,13 @@ fn main() {
         }));
 
         // Register extension settings store (bridge for extensions and view crates to read/write settings).
-        // Known namespaces ("terminal", "git") map to/from individual AppSettings fields.
+        // Known namespaces map to individual AppSettings fields.
         // Unknown namespaces fall back to the generic extension_settings map.
         cx.set_global(okena_extensions::ExtensionSettingsStore::new(
             |namespace, cx| {
                 let s = settings::settings_entity(cx).read(cx);
                 match namespace {
+                    "start_page_buttons" => serde_json::to_value(&s.settings.start_page_buttons).ok(),
                     "terminal" => {
                         serde_json::to_value(&okena_views_terminal::TerminalViewSettings {
                             font_size: s.settings.font_size,
@@ -548,6 +607,7 @@ fn main() {
                             auto_hide_single_terminal_header: s
                                 .settings
                                 .auto_hide_single_terminal_header,
+                            show_name_when_inactive: s.settings.show_terminal_name_when_inactive,
                             idle_timeout_secs: s.settings.idle_timeout_secs,
                             color_tinted_background: s.settings.color_tinted_background,
                             file_opener: s.settings.file_opener.clone(),
@@ -569,6 +629,7 @@ fn main() {
                         serde_json::to_value(&okena_views_git::settings::GitViewSettings {
                             diff_view_mode: s.settings.diff_view_mode,
                             diff_ignore_whitespace: s.settings.diff_ignore_whitespace,
+                            diff_wrap_lines: s.settings.diff_wrap_lines,
                             file_font_size: s.settings.file_font_size,
                             file_font_family: s.settings.file_font_family.clone(),
                             is_dark,
@@ -593,6 +654,8 @@ fn main() {
                                 state.settings.show_shell_selector = tvs.show_shell_selector;
                                 state.settings.auto_hide_single_terminal_header =
                                     tvs.auto_hide_single_terminal_header;
+                                state.settings.show_terminal_name_when_inactive =
+                                    tvs.show_name_when_inactive;
                                 state.settings.idle_timeout_secs = tvs.idle_timeout_secs;
                                 state.settings.color_tinted_background = tvs.color_tinted_background;
                                 state.settings.file_opener = tvs.file_opener;
@@ -612,6 +675,7 @@ fn main() {
                             settings::settings_entity(cx).update(cx, |state, cx| {
                                 state.settings.diff_view_mode = gs.diff_view_mode;
                                 state.settings.diff_ignore_whitespace = gs.diff_ignore_whitespace;
+                                state.settings.diff_wrap_lines = gs.diff_wrap_lines;
                                 state.settings.file_font_size = gs.file_font_size;
                                 state.settings.file_font_family = gs.file_font_family;
                                 state.save_and_notify(cx);
@@ -632,6 +696,7 @@ fn main() {
 
         // Initialize global settings entity (must be before workspace load)
         let settings_entity = settings::init_settings(cx);
+        keybindings::observe_start_page_shortcuts(cx);
         let app_settings = settings_entity.read(cx).get().clone();
 
 
@@ -762,6 +827,18 @@ fn main() {
             settings::settings_entity(cx).read(cx).settings.status_bar.style
         }));
 
+        // Status board, read by the sidebar, the column headers, the lanes and
+        // the pane tint.
+        cx.set_global(okena_ui::board::GlobalStatusBoard(|cx| {
+            let board = &settings::settings_entity(cx).read(cx).settings.status_board;
+            okena_ui::board::StatusBoard {
+                enabled: board.enabled,
+                columns: &board.columns,
+                no_status_color: board.no_status_color,
+                no_status_at: board.no_status_index(),
+            }
+        }));
+
         // NOTE: Terminal and git view settings are now served through
         // ExtensionSettingsStore (registered above) — no separate globals needed.
 
@@ -834,7 +911,7 @@ fn main() {
                     height: px(300.0),
                 }),
                 app_id: Some("okena".to_string()),
-                ..Default::default()
+                ..okena_app::app::base_window_options()
             },
             |window, cx| {
                 // Detect initial system appearance
@@ -908,7 +985,7 @@ fn main() {
                     true
                 });
 
-                cx.new(|cx| Root::new(okena, window, cx))
+                cx.new(|cx| new_root(okena, window, cx))
             },
         )
         .expect("Failed to create main window");

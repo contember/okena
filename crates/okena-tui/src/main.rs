@@ -481,8 +481,8 @@ fn handle_connection_event(
         ConnectionEvent::StateReceived {
             state: new_state, ..
         } => {
-            client.set_remote_state(Some(new_state.clone()));
-            state.state = Some(new_state);
+            client.set_remote_state(Some((*new_state).clone()));
+            state.state = Some(*new_state);
         }
         ConnectionEvent::SettingsChanged { .. } => {}
         ConnectionEvent::SubscriptionMappings { mappings, .. } => {
@@ -499,7 +499,9 @@ fn handle_connection_event(
             }
         }
         ConnectionEvent::SystemStatsChanged { .. }
-        | ConnectionEvent::TerminalFocusRequested { .. } => {}
+        | ConnectionEvent::UsageChanged { .. }
+        | ConnectionEvent::PresentationRequested { .. }
+        | ConnectionEvent::AppRestartRequested { .. } => {}
         ConnectionEvent::Toast { toast, .. } => {
             state.message = Some(format!("{}: {}", toast.level, toast.message));
         }
@@ -1011,6 +1013,7 @@ mod tests {
     fn two_spaces(active: &str) -> StateResponse {
         let project = |id: &str, space: &str| ApiProject {
             layout: Some(ApiLayoutNode::Terminal {
+                start_page: None,
                 terminal_id: Some(format!("t-{id}")),
                 minimized: false,
                 detached: false,
@@ -1018,7 +1021,6 @@ mod tests {
                 cols: None,
                 rows: None,
                 agent: false,
-                show_name_when_inactive: false,
             }),
             ..serde_json::from_value(serde_json::json!({
                 "id": id, "name": id, "path": format!("/tmp/{id}"),

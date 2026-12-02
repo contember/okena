@@ -1,7 +1,11 @@
 //! Tab bar rendering and management
 
-mod shell_selector;
+pub(super) mod shell_selector;
 
+#[cfg(test)]
+mod tests;
+
+use super::header_actions::{TabActionContext, render_action_buttons};
 use crate::ActionDispatch;
 use crate::actions::Cancel;
 use crate::layout::layout_container::{
@@ -17,21 +21,13 @@ use gpui_component::tooltip::Tooltip;
 use gpui_component::{h_flex, v_flex};
 use okena_files::theme::theme;
 use okena_terminal::terminal::TerminalProgressState;
-use okena_ui::header_buttons::{ButtonSize, HeaderAction, header_button_base, header_button_plain};
+use okena_ui::header_action_bar::HeaderActionBar;
+use okena_ui::header_buttons::{ButtonSize, HeaderAction, header_button_plain};
 use okena_ui::theme::with_alpha;
 use okena_ui::tokens::{ui_text_md, ui_text_sm};
+use okena_ui::truncated_text::{adaptive_label_container, truncated_text};
 use okena_workspace::state::{LayoutNode, SplitDirection};
 use std::collections::HashSet;
-
-/// Context for tab action button closures.
-#[derive(Clone)]
-pub(super) struct TabActionContext<D: ActionDispatch> {
-    pub project_id: String,
-    pub layout_path: Vec<usize>,
-    pub active_tab: usize,
-    pub standalone: bool,
-    pub action_dispatcher: Option<D>,
-}
 
 impl<D: ActionDispatch + Send + Sync> LayoutContainer<D> {
     pub(super) fn start_drop_animation(&mut self, tab_index: usize, cx: &mut Context<Self>) {
@@ -69,131 +65,54 @@ impl<D: ActionDispatch + Send + Sync> LayoutContainer<D> {
         .detach();
     }
 
-    pub(super) fn render_tab_action_buttons(
+    /// A split or new-tab button: a click opens the pane on the last kind of
+    /// session chosen, and hovering opens the strip to choose another. No
+    /// tooltip, which would sit on top of that strip.
+    ///
+    /// Replaces the plain split / add-tab buttons `render_action_buttons`
+    /// builds, so the tab header keeps the session strip while sharing the
+    /// rest of its actions with the zoom header.
+    fn render_new_pane_button(
         &self,
-        ctx: TabActionContext<D>,
-        terminal_id: Option<String>,
+        action: HeaderAction,
+        target: NewTerminalTarget,
         cx: &mut Context<Self>,
-    ) -> Div {
+    ) -> AnyElement {
         let t = theme(cx);
-        let id_suffix = format!("tabs-{:?}", ctx.layout_path);
-
-        let terminal_id_for_close = terminal_id.clone();
-
-        let ctx_close = ctx.clone();
-
-        let standalone = ctx.standalone;
-        let terminal_layout_path = if standalone {
-            ctx.layout_path.clone()
-        } else {
-            let mut path = ctx.layout_path.clone();
-            path.push(ctx.active_tab);
-            path
+        let id_suffix = format!("tabs-{:?}", self.layout_path);
+        let index = target.button_index();
+        let menu = NewTerminalMenu {
+            target: target.clone(),
+            layout_path: self.layout_path.clone(),
         };
-        let more_button = crate::layout::layout_container::terminal_actions_button(
-            HeaderAction::More,
-            &id_suffix,
-            ctx.project_id.clone(),
-            self.request_broker.clone(),
-            terminal_layout_path,
-            terminal_id.clone(),
-            self.backend.supports_buffer_capture(),
-            false,
-            cx,
-        );
-
-        // A split or new-tab button: a click opens the pane on the last kind of
-        // session chosen, and hovering opens the strip to choose another. No
-        // tooltip, which would sit on top of that strip.
-        let new_pane_button =
-            |action: HeaderAction, target: NewTerminalTarget, cx: &mut Context<Self>| {
-                let index = target.button_index();
-                let menu = NewTerminalMenu {
-                    target: target.clone(),
-                    layout_path: ctx.layout_path.clone(),
-                };
-                let hover_path = ctx.layout_path.clone();
-                let entity = cx.entity().downgrade();
-                header_button_plain(action, &id_suffix, ButtonSize::COMPACT, &t)
-                    .relative()
-                    .child(
-                        canvas(
-                            move |bounds, _window, app| {
-                                if let Some(entity) = entity.upgrade() {
-                                    entity.update(app, |this, _| {
-                                        this.new_terminal_anchors[index] = bounds;
-                                    });
-                                }
-                            },
-                            |_, _, _, _| {},
-                        )
-                        .absolute()
-                        .top_0()
-                        .left_0()
-                        .size_full(),
-                    )
-                    .on_hover(cx.listener(move |this, hovered: &bool, _window, cx| {
-                        this.hover_new_terminal_button(
-                            target.clone(),
-                            hover_path.clone(),
-                            *hovered,
-                            cx,
-                        );
-                    }))
-                    .on_click(cx.listener(move |this, _, _window, cx| {
-                        let choice = default_choice(cx);
-                        this.create_new_terminal(menu.clone(), choice, cx);
-                    }))
-            };
-
-        div()
-            .flex()
-            .flex_none()
-            .items_center()
-            .gap(px(2.0))
-            .px(px(4.0))
-            .child(new_pane_button(
-                HeaderAction::SplitVertical,
-                NewTerminalTarget::Split(SplitDirection::Vertical),
-                cx,
-            ))
-            .child(new_pane_button(
-                HeaderAction::SplitHorizontal,
-                NewTerminalTarget::Split(SplitDirection::Horizontal),
-                cx,
-            ))
-            .child(new_pane_button(
-                HeaderAction::AddTab,
-                NewTerminalTarget::Tab {
-                    in_group: !standalone,
-                },
-                cx,
-            ))
-            .children(self.render_new_terminal_menu(cx))
-            .child(more_button)
-            .child({
-                header_button_base(
-                    HeaderAction::Close,
-                    &id_suffix,
-                    ButtonSize::COMPACT,
-                    &t,
-                    Some(if standalone { "Close" } else { "Close Tab" }),
-                    None,
+        let hover_path = self.layout_path.clone();
+        let entity = cx.entity().downgrade();
+        header_button_plain(action, &id_suffix, ButtonSize::COMPACT, &t)
+            .relative()
+            .child(
+                canvas(
+                    move |bounds, _window, app| {
+                        if let Some(entity) = entity.upgrade() {
+                            entity.update(app, |this, _| {
+                                this.new_terminal_anchors[index] = bounds;
+                            });
+                        }
+                    },
+                    |_, _, _, _| {},
                 )
-                .on_click(move |_, _window, cx| {
-                    if let Some(ref tid) = terminal_id_for_close
-                        && let Some(ref dispatcher) = ctx_close.action_dispatcher
-                    {
-                        dispatcher.dispatch(
-                            okena_core::api::ActionRequest::CloseTerminal {
-                                project_id: ctx_close.project_id.clone(),
-                                terminal_id: tid.clone(),
-                            },
-                            cx,
-                        );
-                    }
-                })
-            })
+                .absolute()
+                .top_0()
+                .left_0()
+                .size_full(),
+            )
+            .on_hover(cx.listener(move |this, hovered: &bool, _window, cx| {
+                this.hover_new_terminal_button(target.clone(), hover_path.clone(), *hovered, cx);
+            }))
+            .on_click(cx.listener(move |this, _, _window, cx| {
+                let choice = default_choice(cx);
+                this.create_new_terminal(menu.clone(), choice, cx);
+            }))
+            .into_any_element()
     }
 
     pub(super) fn render_tabs(
@@ -228,6 +147,7 @@ impl<D: ActionDispatch + Send + Sync> LayoutContainer<D> {
                             self.active_drag.clone(),
                             self.pane_move.clone(),
                             self.action_dispatcher.clone(),
+                            self.new_tip_card,
                             cx,
                         )
                     })
@@ -314,6 +234,7 @@ impl<D: ActionDispatch + Send + Sync> LayoutContainer<D> {
                                 self.active_drag.clone(),
                                 self.pane_move.clone(),
                                 self.action_dispatcher.clone(),
+                                self.new_tip_card,
                                 cx,
                             )
                         })
@@ -328,7 +249,7 @@ impl<D: ActionDispatch + Send + Sync> LayoutContainer<D> {
         &mut self,
         _window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> Div {
+    ) -> HeaderActionBar {
         let node = {
             let ws = self.workspace.read(cx);
             self.get_layout(ws).cloned()
@@ -348,7 +269,7 @@ impl<D: ActionDispatch + Send + Sync> LayoutContainer<D> {
         active_tab: usize,
         standalone: bool,
         cx: &mut Context<Self>,
-    ) -> Div {
+    ) -> HeaderActionBar {
         let t = theme(cx);
         let workspace = self.workspace.clone();
         let project_id = self.project_id.clone();
@@ -376,6 +297,8 @@ impl<D: ActionDispatch + Send + Sync> LayoutContainer<D> {
                 f.project_id == self.project_id && f.layout_path.starts_with(&self.layout_path)
             });
 
+        let mut active_pane_id = None;
+        let mut active_is_start_page = false;
         let tab_elements: Vec<_> = children.iter().enumerate().map(|(i, child)| {
             let is_active = i == active_tab;
             let workspace = workspace.clone();
@@ -386,10 +309,11 @@ impl<D: ActionDispatch + Send + Sync> LayoutContainer<D> {
             let layout_path_for_drag = layout_path.clone();
             let layout_path_for_drop = layout_path.clone();
 
-            let terminal_id = match child {
-                LayoutNode::Terminal { terminal_id: Some(id), .. } => Some(id.clone()),
-                _ => None,
+            let (terminal_id, start_page) = match child {
+                LayoutNode::Terminal { terminal_id, start_page, .. } => (terminal_id.clone(), start_page.as_ref()),
+                _ => (None, None),
             };
+            let pane_id = terminal_id.clone().or_else(|| start_page.map(|page| page.id.clone()));
 
             let (is_waiting, idle_label, progress, agent_status, has_bell) =
                 terminal_id.as_ref().map_or((false, None, None, None, false), |tid| {
@@ -444,7 +368,9 @@ impl<D: ActionDispatch + Send + Sync> LayoutContainer<D> {
             });
             let agent_stopped = child.is_agent() && terminal_id.is_none();
 
-            let tab_label = if agent_stopped {
+            let tab_label = if start_page.is_some() {
+                "Start Page".to_owned()
+            } else if agent_stopped {
                 "stopped".to_string()
             } else if let Some(ref tid) = terminal_id {
                 if let Some(ref p) = project_for_names {
@@ -463,15 +389,21 @@ impl<D: ActionDispatch + Send + Sync> LayoutContainer<D> {
                 .map(|(_, p)| p)
                 .unwrap_or(0.0);
 
+            if is_active {
+                active_pane_id = pane_id.clone();
+                active_is_start_page = start_page.is_some();
+            }
+
             div()
                 .id(ElementId::Name(format!("tab-{}-{:?}", i, layout_path).into()))
+                .debug_selector(|| format!("hover-source-{i}"))
                 .cursor_pointer()
-                .when_some(agent_tooltip, |d, text| {
+                .when_some(agent_tooltip.clone(), |d, text| {
                     d.tooltip(move |window, cx| Tooltip::new(text.clone()).build(window, cx))
                 })
                 .relative()
                 .flex_shrink_0()
-                .max_w(px(200.0))
+                .max_w(relative(1.0))
                 .overflow_hidden()
                 .px(px(8.0))
                 .pt(px(4.0))
@@ -537,24 +469,19 @@ impl<D: ActionDispatch + Send + Sync> LayoutContainer<D> {
                             }))
                             .into_any_element()
                     } else {
-                        let icon_path = if has_bell { "icons/bell.svg" } else { "icons/terminal.svg" };
-                        let icon_color = if has_bell {
-                            rgb(t.border_bell)
-                        } else if let Some(a) = agent_status.as_ref() {
-                            rgb(a.lifecycle.theme_color(&t))
-                        } else if is_hook {
-                            rgb(t.term_yellow)
-                        } else if is_waiting {
-                            rgb(t.border_idle)
-                        } else if is_active {
-                            rgb(t.success)
-                        } else {
-                            rgb(t.text_muted)
-                        };
+                        let (icon_path, icon_color) = crate::layout::layout_container::terminal_status_icon(
+                            has_bell,
+                            agent_status.as_ref(),
+                            is_hook,
+                            is_waiting,
+                            is_active,
+                            &t,
+                        );
+                        let icon_color = rgb(icon_color);
                         h_flex()
+                            .min_w_0()
                             .gap(px(6.0))
                             .overflow_hidden()
-                            .text_ellipsis()
                             .child(svg().path(icon_path).size(px(12.0)).flex_shrink_0().text_color(icon_color))
                             .children(agent_badge.as_ref().map(|badge| {
                                 div()
@@ -566,9 +493,20 @@ impl<D: ActionDispatch + Send + Sync> LayoutContainer<D> {
                                     .text_color(rgb(t.border_active))
                                     .child(badge.clone())
                             }))
-                            .child(tab_label.clone())
+                            // `min_w_0` lets the title shrink below its text width, so
+                            // a long title ends in "…" instead of being cut by the tab.
+                            .child(
+                                adaptive_label_container(ui_text_md(cx))
+                                    // The hovered title's tooltip wins over the tab's,
+                                    // so it carries the agent status along with it.
+                                    .child(truncated_text(
+                                        "tab-title",
+                                        tab_label.clone(),
+                                        agent_tooltip.map(SharedString::from),
+                                    )),
+                            )
                             .children(idle_label.as_ref().map(|d| {
-                                div().text_size(ui_text_sm(cx)).text_color(rgb(t.border_idle)).child(d.clone())
+                                div().flex_shrink_0().text_size(ui_text_sm(cx)).text_color(rgb(t.border_idle)).child(d.clone())
                             }))
                             // Determinate OSC 9;4 progress also shows a percentage in
                             // the label, so it reads even when the bar is a thin sliver.
@@ -644,7 +582,7 @@ impl<D: ActionDispatch + Send + Sync> LayoutContainer<D> {
                 })
                 .on_mouse_down(MouseButton::Middle, {
                     let project_id = project_id.clone();
-                    let terminal_id = terminal_id.clone();
+                    let terminal_id = pane_id.clone();
                     let action_dispatcher = self.action_dispatcher.clone();
                     cx.listener(move |_this, _event: &MouseDownEvent, _window, cx| {
                         if let Some(ref tid) = terminal_id
@@ -657,7 +595,7 @@ impl<D: ActionDispatch + Send + Sync> LayoutContainer<D> {
                         cx.stop_propagation();
                     })
                 })
-                .when_some(terminal_id.clone(), |el, tid| {
+                .when_some(pane_id.clone(), |el, tid| {
                     let terminal_path = if standalone {
                         layout_path_for_drag.clone()
                     } else {
@@ -757,7 +695,7 @@ impl<D: ActionDispatch + Send + Sync> LayoutContainer<D> {
                                 }, cx);
                             }
 
-                        if terminal_id.is_some() {
+                        if pane_id.is_some() {
                             let terminal_path = if standalone {
                                 layout_path.clone()
                             } else {
@@ -863,53 +801,25 @@ impl<D: ActionDispatch + Send + Sync> LayoutContainer<D> {
                 }));
         }
 
-        let action_ctx = TabActionContext {
-            project_id: self.project_id.clone(),
-            layout_path: self.layout_path.clone(),
-            active_tab,
-            standalone,
-            action_dispatcher: self.action_dispatcher.clone(),
-        };
-
-        let terminal_id_for_actions = if standalone {
-            match children.first() {
-                Some(LayoutNode::Terminal { terminal_id, .. }) => terminal_id.clone(),
-                _ => None,
-            }
-        } else {
-            self.get_active_terminal_id(active_tab, cx)
-        };
-
-        let action_buttons =
-            self.render_tab_action_buttons(action_ctx, terminal_id_for_actions.clone(), cx);
-
-        // Shell switching is routed through the daemon (SwitchTerminalShell) and
-        // the current shell comes from mirrored layout state, so the selector
-        // works for remote backends too — gate only on the user setting.
-        let show_shell = terminal_view_settings(cx).show_shell_selector;
-
         if self.last_scrolled_to_tab != Some(active_tab) {
             self.tab_scroll_handle.scroll_to_item(active_tab);
             self.last_scrolled_to_tab = Some(active_tab);
         }
 
-        div()
+        let header = div()
+            .id("tab-bar-row")
             .group("tab-bar-row")
             .h(px(28.0))
             .px(px(0.0))
             .flex()
             .items_center()
             .gap(px(0.0))
-            .bg(rgb(if is_pane_focused {
-                t.term_background_unfocused
-            } else {
-                t.bg_header
-            }))
             .child(
                 div()
                     .id(ElementId::Name(
                         format!("tab-scroll-{:?}", self.layout_path).into(),
                     ))
+                    .debug_selector(|| "hover-tab-scroll".into())
                     .flex_1()
                     .min_w_0()
                     .flex()
@@ -918,16 +828,54 @@ impl<D: ActionDispatch + Send + Sync> LayoutContainer<D> {
                     .track_scroll(&self.tab_scroll_handle)
                     .children(tab_elements)
                     .child(end_drop_zone),
-            )
-            .child(
-                h_flex()
-                    .flex_shrink_0()
-                    .opacity(0.0)
-                    .group_hover("tab-bar-row", |s| s.opacity(1.0))
-                    .when(show_shell, |el| {
-                        el.child(self.render_shell_indicator(active_tab, cx))
-                    })
-                    .child(action_buttons),
-            )
+            );
+        let (mut extra, always) = render_action_buttons(
+            TabActionContext {
+                project_id: self.project_id.clone(),
+                layout_path: self.layout_path.clone(),
+                active_tab,
+                standalone,
+                action_dispatcher: self.action_dispatcher.clone(),
+            },
+            active_pane_id,
+            self.request_broker.clone(),
+            !active_is_start_page && self.backend.supports_buffer_capture(),
+            self.focus_manager.clone(),
+            self.workspace.clone(),
+            cx,
+        );
+        // The first three are split vertical, split horizontal and add tab;
+        // here they open the session strip instead (see `render_new_pane_button`).
+        let new_pane_buttons = [
+            (HeaderAction::SplitVertical, NewTerminalTarget::Split(SplitDirection::Vertical)),
+            (HeaderAction::SplitHorizontal, NewTerminalTarget::Split(SplitDirection::Horizontal)),
+            (HeaderAction::AddTab, NewTerminalTarget::Tab { in_group: !standalone }),
+        ];
+        for (slot, (action, target)) in new_pane_buttons.into_iter().enumerate() {
+            if slot < extra.len() {
+                extra[slot] = self.render_new_pane_button(action, target, cx);
+            }
+        }
+        let always = always.children(self.render_new_terminal_menu(cx));
+        if !active_is_start_page && terminal_view_settings(cx).show_shell_selector {
+            extra.insert(
+                0,
+                self.render_shell_indicator(active_tab, cx)
+                    .into_any_element(),
+            );
+        }
+        let measured_tabs = self.tab_scroll_handle.clone();
+        HeaderActionBar::new("tab-header-actions", header, extra, always, move || {
+            (0..num_children)
+                .filter_map(|i| measured_tabs.bounds_for_item(i))
+                .map(|b| b.size.width)
+                .sum::<Pixels>()
+                + px(20.0)
+        })
+        .background(rgb(if is_pane_focused {
+            t.term_background_unfocused
+        } else {
+            t.bg_header
+        }))
     }
 }

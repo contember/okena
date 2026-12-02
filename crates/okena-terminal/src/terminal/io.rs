@@ -1,5 +1,6 @@
 use alacritty_terminal::grid::Dimensions;
-use alacritty_terminal::term::TermMode;
+use alacritty_terminal::index::{Column, Line};
+use alacritty_terminal::term::{LineDamageBounds, TermDamage, TermMode};
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
@@ -24,17 +25,17 @@ impl Terminal {
             format!("{} bytes", data.len()),
         );
         let mut term = self.term.lock();
+        let mut scrollback = self.scrollback.lock();
         let mut processor = self.processor.lock();
         let mut sidecar = self.osc_sidecar.lock();
         let mut prompt_sidecar = self.prompt_sidecar.lock();
         let mut prompt_tracker = self.prompt_tracker.lock();
 
-        let history_before = term.grid().history_size();
         let modes_before = TerminalModeState::from_term_mode(term.mode());
 
         // OSC 7 / OSC 9 / XTVERSION observer runs on the full chunk in one
         // pass — it never needs cursor-accurate positioning.
-        sidecar.advance(data);
+        let content_activity = sidecar.advance(data) || processor.sync_bytes_count() != 0;
 
         // OSC 133 requires the main processor and the prompt sidecar to
         // advance in lockstep so we can snapshot the cursor at the exact
@@ -46,19 +47,14 @@ impl Terminal {
             &mut processor,
             &mut prompt_sidecar,
             &mut prompt_tracker,
+            &mut scrollback,
             data,
         );
         if command_finished {
             self.command_finished_pending.store(true, Ordering::Relaxed);
         }
 
-        let history_after = term.grid().history_size();
         let modes_after = TerminalModeState::from_term_mode(term.mode());
-        prompt_tracker.on_history_changed(
-            history_before,
-            history_after,
-            term.grid().topmost_line().0,
-        );
 
         // New output disengages the prompt-jump walker so the next
         // Above jump starts from the newest prompt again.
@@ -67,6 +63,12 @@ impl Terminal {
 
         self.dirty.store(true, Ordering::Relaxed);
         self.content_generation.fetch_add(1, Ordering::Relaxed);
+        // Keep the conservative repaint while sync output was already buffered
+        // (it may be released now) or this chunk became buffered itself.
+        if !content_activity && processor.sync_bytes_count() == 0 {
+            self.non_content_output_generations
+                .fetch_add(1, Ordering::Relaxed);
+        }
         if sequence != 0 {
             self.processed_output_sequence
                 .store(sequence, Ordering::Release);
@@ -80,6 +82,7 @@ impl Terminal {
         drop(prompt_sidecar);
         drop(sidecar);
         drop(processor);
+        drop(scrollback);
         drop(term);
         if modes_after != modes_before {
             self.transport
@@ -120,6 +123,52 @@ impl Terminal {
         self.drain_pending_output();
     }
 
+    /// Whether the output parsed since the previous call rewrote one visible
+    /// line in place, as a spinner or progress line does: nothing scrolled, the
+    /// cursor ends where it was, and the same span of the same line changed as
+    /// in the previous call, keeping its number of non-blank cells. Streamed
+    /// text grows the span or that number, so it does not count. Resets the
+    /// emulator's damage; nothing else reads it.
+    pub fn take_single_line_rewrite(&self) -> bool {
+        let mut term = self.term.lock();
+        let cursor = term.grid().cursor.point;
+        let display_offset = term.grid().display_offset();
+        // `damage()` always marks the cursor cell, so a TUI that draws its
+        // spinner elsewhere and parks the cursor would count two lines.
+        let cursor_cell = LineDamageBounds::new(
+            cursor.line.0.max(0) as usize + display_offset,
+            cursor.column.0,
+            cursor.column.0,
+        );
+        let changed = match term.damage() {
+            TermDamage::Full => None,
+            TermDamage::Partial(lines) => {
+                let mut changed = lines.filter(|line| *line != cursor_cell);
+                match (changed.next(), changed.next()) {
+                    (line, None) => Some(line),
+                    _ => None,
+                }
+            }
+        };
+        // An erase-line damages the whole row whatever it holds, so the span
+        // alone can't tell a spinner from text streamed into a redrawn row.
+        let rewrite = changed.map(|line| {
+            let line = line.map(|line| {
+                let row = &term.grid()[Line(line.line.saturating_sub(display_offset) as i32)];
+                let non_blank = (0..term.columns())
+                    .filter(|column| row[Column(*column)].c != ' ')
+                    .count();
+                (line, non_blank)
+            });
+            (cursor, line)
+        });
+        term.reset_damage();
+        let mut previous = self.previous_rewrite.lock();
+        let single_line = rewrite.is_some() && *previous == rewrite;
+        *previous = rewrite;
+        single_line
+    }
+
     /// Drain all pending output and feed it into the terminal emulator.
     ///
     /// Called automatically by `with_content` before rendering.
@@ -137,30 +186,31 @@ impl Terminal {
             format!("{} bytes", data.len()),
         );
         let mut term = self.term.lock();
+        let mut scrollback = self.scrollback.lock();
         let mut processor = self.processor.lock();
         let mut sidecar = self.osc_sidecar.lock();
         let mut prompt_sidecar = self.prompt_sidecar.lock();
         let mut prompt_tracker = self.prompt_tracker.lock();
 
-        let history_before = term.grid().history_size();
-        sidecar.advance(&data);
+        let content_activity = sidecar.advance(&data) || processor.sync_bytes_count() != 0;
         let command_finished = advance_with_prompt_marks(
             &mut *term,
             &mut processor,
             &mut prompt_sidecar,
             &mut prompt_tracker,
+            &mut scrollback,
             &data,
         );
         if command_finished {
             self.command_finished_pending.store(true, Ordering::Relaxed);
         }
-        let history_after = term.grid().history_size();
-        prompt_tracker.on_history_changed(
-            history_before,
-            history_after,
-            term.grid().topmost_line().0,
-        );
         self.content_generation.fetch_add(1, Ordering::Relaxed);
+        // Keep the conservative repaint while sync output was already buffered
+        // (it may be released now) or this chunk became buffered itself.
+        if !content_activity && processor.sync_bytes_count() == 0 {
+            self.non_content_output_generations
+                .fetch_add(1, Ordering::Relaxed);
+        }
         self.processed_output_epoch
             .fetch_max(output_epoch, Ordering::Release);
     }
@@ -174,6 +224,15 @@ impl Terminal {
     /// Get the current content generation counter.
     pub fn content_generation(&self) -> u64 {
         self.content_generation.load(Ordering::Relaxed)
+    }
+
+    /// Generation for activity-driven content presentation. Unlike the activity
+    /// counter, title-only output does not advance it. Read only on the owning
+    /// reactor thread, never concurrently with parsing. Resize/scroll changes
+    /// still count, and every other parsed command is conservatively included.
+    pub fn content_repaint_generation(&self) -> u64 {
+        self.content_generation()
+            .wrapping_sub(self.non_content_output_generations.load(Ordering::Relaxed))
     }
 
     fn mark_user_input(&self, payload: &[u8]) {

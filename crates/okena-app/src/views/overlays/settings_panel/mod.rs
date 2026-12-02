@@ -8,6 +8,7 @@ mod components;
 mod controls;
 mod footer;
 mod header;
+mod render_ai_proxy;
 mod render_extensions;
 mod render_font;
 mod render_general;
@@ -16,17 +17,22 @@ mod render_harness;
 mod render_hooks;
 mod render_library;
 mod render_paired_devices;
+mod render_start_page;
 mod render_tasks;
 mod render_terminal;
 mod render_worktree;
 mod sidebar;
 
+mod board_columns;
+
 use categories::SettingsCategory;
 use components::opt_string;
+pub(crate) use render_ai_proxy::{format_remaining, login_age_text, send_ai_proxy_command};
 
 use crate::keybindings::Cancel;
 use crate::remote::auth::TokenInfo;
 use crate::remote::local::DaemonEndpoint;
+use crate::remote_client::manager::RemoteConnectionManager;
 use crate::settings::settings_entity;
 use crate::terminal::shell_config::{AvailableShell, available_shells};
 use crate::theme::theme;
@@ -36,6 +42,7 @@ use crate::workspace::state::Workspace;
 use gpui::prelude::*;
 use gpui::*;
 use okena_extensions::ExtensionRegistry;
+use okena_transport::client::LOCAL_DAEMON_CONNECTION_ID;
 use okena_ui::scrollbar::vertical_scrollbar;
 use std::collections::HashMap;
 
@@ -68,6 +75,10 @@ pub struct SettingsPanel {
     pub(super) shell_button_bounds: Option<Bounds<Pixels>>,
     pub(super) session_backend_button_bounds: Option<Bounds<Pixels>>,
     pub(super) available_shells: Vec<AvailableShell>,
+    start_page_shell_dropdown_open: bool,
+    start_page_shell_button_bounds: Option<Bounds<Pixels>>,
+    start_page_button_draft: Option<render_start_page::StartPageButtonDraft>,
+    remote_manager: Option<Entity<RemoteConnectionManager>>,
     // Global hook inputs
     pub(super) hook_project_open: Entity<SimpleInputState>,
     pub(super) hook_project_close: Entity<SimpleInputState>,
@@ -116,6 +127,8 @@ pub struct SettingsPanel {
     pub(super) file_opener_input: Entity<SimpleInputState>,
     // Remote listen address input
     pub(super) listen_address_input: Entity<SimpleInputState>,
+    /// One name input per status board column, by column id.
+    pub(super) board_column_inputs: Vec<(String, Entity<SimpleInputState>)>,
     // Paired devices. The remote server lives in the daemon process, so the list
     // is fetched over its REST API rather than read from an in-process store.
     pub(super) daemon_endpoint: Option<DaemonEndpoint>,
@@ -138,6 +151,7 @@ pub struct SettingsPanel {
     pub(super) tasks_renaming: Option<String>,
     pub(super) tasks_rename_input: Entity<SimpleInputState>,
     pub(super) paired_devices: PairedDevices,
+    ai_proxy: render_ai_proxy::AiProxyPanel,
     /// Cached extension settings views (lazily created on first access).
     extension_views: HashMap<String, AnyView>,
     /// Extensions installed from git, made when the Extensions page first shows.
@@ -163,9 +177,10 @@ impl SettingsPanel {
     pub fn new(
         workspace: Entity<Workspace>,
         daemon_endpoint: Option<DaemonEndpoint>,
+        remote_manager: Option<Entity<RemoteConnectionManager>>,
         cx: &mut Context<Self>,
     ) -> Self {
-        Self::new_with_options(workspace, None, None, daemon_endpoint, cx)
+        Self::new_with_options(workspace, None, None, daemon_endpoint, remote_manager, cx)
     }
 
     /// The one section slug `new_at` understands: a page's "add a store" form.
@@ -182,6 +197,7 @@ impl SettingsPanel {
         page: Option<&str>,
         section: Option<&str>,
         daemon_endpoint: Option<DaemonEndpoint>,
+        remote_manager: Option<Entity<RemoteConnectionManager>>,
         cx: &mut Context<Self>,
     ) -> Self {
         // A built-in extension's page is named by its id.
@@ -193,7 +209,7 @@ impl SettingsPanel {
                 .any(|ext| ext.manifest.id == id && ext.settings_view.is_some())
                 .then(|| SettingsCategory::Extension(id.to_string()))
         });
-        let mut panel = Self::new_with_options(workspace, None, category, daemon_endpoint, cx);
+        let mut panel = Self::new_with_options(workspace, None, category, daemon_endpoint, remote_manager, cx);
         if page == Some(okena_views_extensions::SETTINGS_PAGE)
             && let Some(key) = section
         {
@@ -224,6 +240,7 @@ impl SettingsPanel {
         workspace: Entity<Workspace>,
         project_id: String,
         daemon_endpoint: Option<DaemonEndpoint>,
+        remote_manager: Option<Entity<RemoteConnectionManager>>,
         cx: &mut Context<Self>,
     ) -> Self {
         Self::new_with_options(
@@ -231,6 +248,7 @@ impl SettingsPanel {
             Some(project_id),
             Some(SettingsCategory::Hooks),
             daemon_endpoint,
+            remote_manager,
             cx,
         )
     }
@@ -240,6 +258,7 @@ impl SettingsPanel {
         project_id: Option<String>,
         category: Option<SettingsCategory>,
         daemon_endpoint: Option<DaemonEndpoint>,
+        remote_manager: Option<Entity<RemoteConnectionManager>>,
         cx: &mut Context<Self>,
     ) -> Self {
         let s = settings_entity(cx).read(cx).settings.clone();
@@ -1057,6 +1076,25 @@ impl SettingsPanel {
         )
         .detach();
 
+        if let Some(manager) = &remote_manager {
+            let mut supported = manager
+                .read(cx)
+                .supports_command_tabs(LOCAL_DAEMON_CONNECTION_ID);
+            cx.observe(manager, move |panel, manager, cx| {
+                let current = manager
+                    .read(cx)
+                    .supports_command_tabs(LOCAL_DAEMON_CONNECTION_ID);
+                if current != supported {
+                    supported = current;
+                    if !current {
+                        panel.stop_start_page_shortcut_recording(cx);
+                    }
+                    cx.notify();
+                }
+            })
+            .detach();
+        }
+
         let mut panel = Self {
             workspace,
             focus_handle: cx.focus_handle(),
@@ -1073,6 +1111,10 @@ impl SettingsPanel {
             shell_button_bounds: None,
             session_backend_button_bounds: None,
             available_shells: available_shells(),
+            start_page_shell_dropdown_open: false,
+            start_page_shell_button_bounds: None,
+            start_page_button_draft: None,
+            remote_manager,
             hook_project_open,
             hook_project_close,
             hook_worktree_create,
@@ -1110,7 +1152,9 @@ impl SettingsPanel {
             harness_agent_mcp_args_input,
             file_opener_input,
             listen_address_input,
+            board_column_inputs: Vec::new(),
             paired_devices: PairedDevices::Loading,
+            ai_proxy: render_ai_proxy::AiProxyPanel::new(cx),
             daemon_endpoint,
             action_client: None,
             tasks_api_key_input,
@@ -1129,6 +1173,14 @@ impl SettingsPanel {
 
         panel.load_paired_devices(cx);
         panel
+    }
+
+    fn supports_start_page_shortcuts(&self, cx: &App) -> bool {
+        self.remote_manager.as_ref().is_some_and(|manager| {
+            manager
+                .read(cx)
+                .supports_command_tabs(LOCAL_DAEMON_CONNECTION_ID)
+        })
     }
 
     /// Fetch the paired-device list from the local daemon (`GET /v1/tokens`).
@@ -1200,6 +1252,7 @@ impl SettingsPanel {
     }
 
     pub(super) fn close_all_dropdowns(&mut self) {
+        self.start_page_shell_dropdown_open = false;
         self.font_dropdown_open = None;
         self.shell_dropdown_open = false;
         self.session_backend_dropdown_open = false;
@@ -1210,11 +1263,13 @@ impl SettingsPanel {
         self.font_dropdown_open.is_some()
             || self.shell_dropdown_open
             || self.session_backend_dropdown_open
+            || self.start_page_shell_dropdown_open
             || self.project_dropdown_open
     }
 
     /// Switch to a different project (or "User" if None)
     pub(super) fn select_project(&mut self, project_id: Option<String>, cx: &mut Context<Self>) {
+        self.stop_start_page_shortcut_recording(cx);
         // Flush the outgoing project's hook edits before switching away.
         self.flush_project_hooks(cx);
         self.selected_project_id = project_id.clone();
@@ -1236,10 +1291,18 @@ impl SettingsPanel {
 
     /// Switch the visible category, scrolling the content pane back to the top.
     pub(super) fn set_category(&mut self, category: SettingsCategory, cx: &mut Context<Self>) {
+        self.stop_start_page_shortcut_recording(cx);
         self.active_category = category;
         self.close_all_dropdowns();
         self.content_scroll.set_offset(point(px(0.0), px(0.0)));
         cx.notify();
+    }
+
+    pub(crate) fn show_updater(&mut self, cx: &mut Context<Self>) {
+        self.set_category(
+            SettingsCategory::Extension(okena_ext_updater::EXTENSION_ID.to_string()),
+            cx,
+        );
     }
 
     /// Reload per-project hook inputs with values from the selected project
@@ -1493,6 +1556,7 @@ impl SettingsPanel {
     fn render_content(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
         let content = match &self.active_category {
             SettingsCategory::General => self.render_general(cx).into_any_element(),
+            SettingsCategory::StartPage => self.render_start_page(cx).into_any_element(),
             SettingsCategory::Font => self.render_font(cx).into_any_element(),
             SettingsCategory::Terminal => self.render_terminal(cx).into_any_element(),
             SettingsCategory::Worktree => self.render_worktree(cx).into_any_element(),
@@ -1503,6 +1567,7 @@ impl SettingsPanel {
             SettingsCategory::Hooks => self.render_hooks(cx).into_any_element(),
             SettingsCategory::Extensions => self.render_extensions(cx).into_any_element(),
             SettingsCategory::PairedDevices => self.render_paired_devices(cx).into_any_element(),
+            SettingsCategory::AiProxy => self.render_ai_proxy(cx).into_any_element(),
             SettingsCategory::Extension(ext_id) => {
                 self.render_extension_settings(ext_id.clone(), cx)
             }
@@ -1680,6 +1745,17 @@ impl Render for SettingsPanel {
                             modal.child(dropdown_anchored_below(
                                 bounds,
                                 self.render_shell_dropdown_overlay(&current, cx),
+                            ))
+                        },
+                    )
+                    .when_some(
+                        self.start_page_shell_dropdown_open
+                            .then_some(self.start_page_shell_button_bounds)
+                            .flatten(),
+                        |modal, bounds| {
+                            modal.child(dropdown_anchored_below(
+                                bounds,
+                                self.render_start_page_shell_overlay(cx),
                             ))
                         },
                     )

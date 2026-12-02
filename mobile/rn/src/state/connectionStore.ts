@@ -7,8 +7,11 @@
  *   - the current connection (`connId`, `activeServer`) and its `status`,
  *   - the connect → pair → disconnect lifecycle,
  *   - `secondsSinceActivity` (staleness indicator),
- *   - status polling: ~500ms while connecting/pairing, ~2s once connected
- *     (matching the Dart `_startPolling(fast:)` cadence),
+ *   - status polling: ~500ms while connecting/pairing/reconnecting, ~2s once
+ *     connected (matching the Dart `_startPolling(fast:)` cadence),
+ *   - app lifecycle: tells the transport when the app goes to the background
+ *     (pause reconnects unless a foreground service is running) and returns
+ *     (retry now), and "Retry now",
  *   - persisting the auth token and its certificate pin back onto the saved
  *     server once paired.
  *
@@ -24,6 +27,10 @@ import { create, type StoreApi, type UseBoundStore } from 'zustand';
 import type { ConnectionStatus, ConnId, OkenaNative } from '../native/okena';
 import { getOkenaNative } from '../native/okena';
 import {
+  connectionService,
+  type ConnectionService,
+} from '../native/connectionService';
+import {
   createSavedServer,
   listFromJson,
   listToJson,
@@ -31,10 +38,7 @@ import {
   withSavedServer,
   type SavedServer,
 } from '../models/savedServer';
-import {
-  asyncStoragePersistence,
-  type Persistence,
-} from './persistence';
+import { asyncStoragePersistence, type Persistence } from './persistence';
 
 /** AsyncStorage key for the persisted server list (matches Dart `_kSavedServersKey`). */
 export const SAVED_SERVERS_KEY = 'saved_servers';
@@ -62,12 +66,26 @@ export type ConnectionNative = Pick<
   | 'disconnect'
   | 'connectionStatus'
   | 'secondsSinceActivity'
+  | 'onAppForeground'
+  | 'onAppBackground'
+  | 'setAppInBackground'
+  | 'reconnectNow'
+  | 'canReconnectNow'
 >;
+
+/** The app lifecycle states the store reacts to (RN `AppStateStatus`). */
+export type AppLifecycleState =
+  | 'active'
+  | 'background'
+  | 'inactive'
+  | 'unknown'
+  | 'extension';
 
 /** Dependencies the store calls out to. Overridable for tests. */
 export interface ConnectionDeps {
   native: ConnectionNative;
   persistence: Persistence;
+  service: ConnectionService;
 }
 
 /**
@@ -88,6 +106,17 @@ export interface ConnectionState {
   secondsSinceActivity: number;
   /** Whether the persisted server list has finished loading. */
   loaded: boolean;
+  /**
+   * Whether the current connection reached `connected` at least once. A drop
+   * after that keeps the user in the workspace with a reconnect banner instead
+   * of sending them back to the pairing screen.
+   */
+  hasConnected: boolean;
+  /**
+   * `Date.now()` when the current (re)connect attempt began, or null while
+   * connected / idle. Drives the elapsed-time and "Retry now" UI.
+   */
+  connectingSince: number | null;
 
   // ── derived helpers (cheap, recomputed by callers via selectors) ─────────
   // (Booleans like isConnected are intentionally NOT stored; derive from
@@ -128,6 +157,17 @@ export interface ConnectionState {
   pair(code: string): Promise<void>;
   /** Tear down the current connection and reset to disconnected. Mirrors `disconnect`. */
   disconnect(): void;
+  /**
+   * Retry the current connection now with a fresh attempt budget, keeping
+   * terminals and cached state. Falls back to a fresh connect when the
+   * binding predates `reconnect_now`.
+   */
+  retryNow(): void;
+  /**
+   * Feed RN `AppState` changes in. Without a running service, `background` pauses reconnects;
+   * returning to `active` from the background retries immediately.
+   */
+  onAppStateChange(next: AppLifecycleState): void;
 }
 
 /**
@@ -143,6 +183,7 @@ function deps(): ConnectionDeps {
     resolvedDeps = {
       native: injectedDeps.native ?? getOkenaNative(),
       persistence: injectedDeps.persistence ?? asyncStoragePersistence,
+      service: injectedDeps.service ?? connectionService,
     };
   }
   return resolvedDeps;
@@ -153,7 +194,9 @@ function deps(): ConnectionDeps {
  * the first action runs — e.g. at the top of a test, or once at app start if
  * you wire a custom native module. Subsequent calls reset the resolved cache.
  */
-export function configureConnectionStore(overrides: Partial<ConnectionDeps>): void {
+export function configureConnectionStore(
+  overrides: Partial<ConnectionDeps>,
+): void {
   injectedDeps = { ...injectedDeps, ...overrides };
   resolvedDeps = null;
 }
@@ -161,6 +204,9 @@ export function configureConnectionStore(overrides: Partial<ConnectionDeps>): vo
 // ── polling: the store owns a single timer (start/stop) ─────────────────────
 
 let pollTimer: ReturnType<typeof setInterval> | null = null;
+let pollFast = false;
+/** Last app lifecycle state seen by {@link ConnectionState.onAppStateChange}. */
+let lastAppState: AppLifecycleState = 'active';
 
 function stopPolling(): void {
   if (pollTimer !== null) {
@@ -175,7 +221,16 @@ function startPolling(
   fast: boolean,
 ): void {
   stopPolling();
-  pollTimer = setInterval(() => pollStatus(get, set), fast ? FAST_POLL_MS : SLOW_POLL_MS);
+  pollFast = fast;
+  pollTimer = setInterval(
+    () => pollStatus(get, set),
+    fast ? FAST_POLL_MS : SLOW_POLL_MS,
+  );
+}
+
+/** A connect or reconnect is in flight. */
+function isAttempting(status: ConnectionStatus): boolean {
+  return status.kind === 'connecting' || status.kind === 'reconnecting';
 }
 
 /** Persist the active server list to storage. Fire-and-forget (Dart did the same). */
@@ -267,12 +322,27 @@ function pollStatus(
   const newStatus = native.connectionStatus(connId);
   const activity = native.secondsSinceActivity(connId);
 
+  deps().service.setActive(
+    newStatus.kind === 'connected' || isAttempting(newStatus),
+  );
   set({ status: newStatus, secondsSinceActivity: activity });
 
   if (newStatus.kind === 'connected' && oldStatus.kind !== 'connected') {
     // Connected edge: slow down polling and capture the credentials.
+    set({ hasConnected: true, connectingSince: null });
     startPolling(get, set, /* fast */ false);
     persistCredentials(get, set);
+  }
+
+  if (
+    isAttempting(newStatus) &&
+    (!isAttempting(oldStatus) || get().connectingSince === null)
+  ) {
+    // Dropped (or restarted): follow the reconnect closely.
+    set({ connectingSince: Date.now() });
+  }
+  if (isAttempting(newStatus) && !pollFast) {
+    startPolling(get, set, /* fast */ true);
   }
 
   if (newStatus.kind === 'disconnected' || newStatus.kind === 'error') {
@@ -305,6 +375,8 @@ export const useConnectionStore: UseBoundStore<StoreApi<ConnectionState>> =
     status: DISCONNECTED,
     secondsSinceActivity: Number.MAX_SAFE_INTEGER,
     loaded: false,
+    hasConnected: false,
+    connectingSince: null,
 
     initApp() {
       deps().native.initApp();
@@ -352,6 +424,7 @@ export const useConnectionStore: UseBoundStore<StoreApi<ConnectionState>> =
         native.disconnect(connId);
         stopPolling();
       }
+      deps().service.setActive(true);
       const newConnId = connectSavedServer(
         native,
         server,
@@ -362,6 +435,8 @@ export const useConnectionStore: UseBoundStore<StoreApi<ConnectionState>> =
         connId: newConnId,
         status: { kind: 'connecting' },
         secondsSinceActivity: Number.MAX_SAFE_INTEGER,
+        hasConnected: false,
+        connectingSince: Date.now(),
       });
       startPolling(get, set, /* fast */ true);
     },
@@ -373,7 +448,10 @@ export const useConnectionStore: UseBoundStore<StoreApi<ConnectionState>> =
         await deps().native.pair(connId, code);
       } catch (e) {
         set({
-          status: { kind: 'error', message: e instanceof Error ? e.message : String(e) },
+          status: {
+            kind: 'error',
+            message: e instanceof Error ? e.message : String(e),
+          },
         });
       }
     },
@@ -382,12 +460,57 @@ export const useConnectionStore: UseBoundStore<StoreApi<ConnectionState>> =
       const { connId } = get();
       if (connId) deps().native.disconnect(connId);
       stopPolling();
+      deps().service.setActive(false);
       set({
         connId: null,
         activeServer: null,
         status: DISCONNECTED,
         secondsSinceActivity: Number.MAX_SAFE_INTEGER,
+        hasConnected: false,
+        connectingSince: null,
       });
+    },
+
+    retryNow() {
+      const { connId, activeServer } = get();
+      if (!connId) return;
+      const native = deps().native;
+      if (!native.canReconnectNow()) {
+        if (activeServer) get().connectTo(activeServer);
+        return;
+      }
+      deps().service.setActive(true);
+      native.reconnectNow(connId);
+      // `hasConnected` is kept, so a reconnecting user stays in the workspace.
+      set({
+        status: native.connectionStatus(connId),
+        connectingSince: Date.now(),
+      });
+      startPolling(get, set, /* fast */ true);
+    },
+
+    onAppStateChange(next) {
+      const previous = lastAppState;
+      lastAppState = next;
+      const native = deps().native;
+      if (next === 'background') {
+        // State fetches wait for the foreground even while the service keeps
+        // the session alive; reconnects pause only without the service.
+        native.setAppInBackground(true);
+        if (!deps().service.isRunning()) native.onAppBackground();
+        return;
+      }
+      // Resume state fetches on any return to active: iOS may go background →
+      // inactive → active, and a deferral left on would freeze the state.
+      if (next === 'active') native.setAppInBackground(false);
+      if (next !== 'active' || previous !== 'background') return;
+      native.onAppForeground();
+      const { connId } = get();
+      if (!connId) return;
+      // The transport may have restarted an errored connect: resume polling.
+      pollStatus(get, set);
+      if (get().status.kind !== 'connected')
+        startPolling(get, set, /* fast */ true);
     },
   }));
 
@@ -406,10 +529,20 @@ export function connectionStore(): StoreApi<ConnectionState> {
 export const selectIsConnected = (s: ConnectionState): boolean =>
   s.status.kind === 'connected';
 /** True while pairing. Mirrors Dart `isPairing`. */
-export const selectIsPairing = (s: ConnectionState): boolean => s.status.kind === 'pairing';
+export const selectIsPairing = (s: ConnectionState): boolean =>
+  s.status.kind === 'pairing';
 /** True while connecting. Mirrors Dart `isConnecting`. */
 export const selectIsConnecting = (s: ConnectionState): boolean =>
   s.status.kind === 'connecting';
+/**
+ * True while a once-established connection is being re-established. The user
+ * stays in the workspace (with a banner) during this.
+ */
+export const selectIsReconnecting = (s: ConnectionState): boolean =>
+  s.hasConnected && isAttempting(s.status);
+/** True when the workspace should be on screen: connected, or reconnecting. */
+export const selectShowWorkspace = (s: ConnectionState): boolean =>
+  selectIsConnected(s) || selectIsReconnecting(s);
 /**
  * True when fully idle: disconnected AND no active server selected. Mirrors
  * Dart `isDisconnected` (used to decide the server-list screen is shown).

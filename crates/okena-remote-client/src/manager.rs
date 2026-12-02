@@ -3,12 +3,14 @@ use okena_terminal::TerminalsRegistry;
 use okena_terminal::backend::TerminalBackend;
 use okena_terminal::terminal::Terminal;
 use okena_workspace::settings::{AppSettings, load_settings, update_remote_connections};
+use okena_workspace::state::{ProjectLayoutMode, WindowId};
 use okena_workspace::toast::{Toast, ToastManager};
 
-use okena_core::api::{ActionRequest, ApiSystemStats, StateResponse};
+use okena_core::api::{ActionRequest, ApiSystemStats, ApiWindow, StateResponse};
 use okena_core::soft_close::{
     SOFT_CLOSE_KILL_PREFIX, SOFT_CLOSE_UNDO_PREFIX, decode_action, encode_action,
 };
+use okena_core::ws::ClientPresentationRequest;
 use okena_transport::client::connection::try_refresh_token;
 use okena_transport::client::{
     ConnectionEvent, ConnectionStatus, LOCAL_DAEMON_CONNECTION_ID, RemoteConnectionConfig,
@@ -23,6 +25,20 @@ struct QueuedAction {
     config: RemoteConnectionConfig,
     token: String,
     action: ActionRequest,
+    result_tx: Option<async_channel::Sender<Result<serde_json::Value, String>>>,
+}
+
+/// An action that could not be queued. `notify_user` marks the failures
+/// `send_action` toasts; the rest are only logged.
+struct ActionPreflightError {
+    message: String,
+    notify_user: bool,
+}
+
+impl QueuedAction {
+    fn can_coalesce_settings(&self) -> bool {
+        self.result_tx.is_none() && matches!(self.action, ActionRequest::SetSettings { .. })
+    }
 }
 
 struct PasteUpload {
@@ -50,7 +66,11 @@ impl ActionQueues {
         }
     }
 
-    fn enqueue(&self, connection_id: &str, action: QueuedAction) {
+    fn enqueue(
+        &self,
+        connection_id: &str,
+        action: QueuedAction,
+    ) -> async_channel::Sender<QueuedAction> {
         let sender = self
             .senders
             .lock()
@@ -69,6 +89,7 @@ impl ActionQueues {
         if sender.try_send(action).is_err() {
             log::error!("action queue unexpectedly closed for {connection_id}");
         }
+        sender
     }
 }
 
@@ -86,9 +107,9 @@ async fn run_action_queue(
                 Err(_) => break,
             },
         };
-        if matches!(&action.action, ActionRequest::SetSettings { .. }) {
+        if action.can_coalesce_settings() {
             while let Ok(next) = receiver.try_recv() {
-                if matches!(&next.action, ActionRequest::SetSettings { .. }) {
+                if next.can_coalesce_settings() {
                     action = coalesce_settings_actions(action, next);
                 } else {
                     pending = Some(next);
@@ -119,6 +140,7 @@ fn coalesce_settings_actions(older: QueuedAction, newer: QueuedAction) -> Queued
         config,
         token,
         action,
+        result_tx,
     } = newer;
     let action = match (older.action, action) {
         (
@@ -134,6 +156,7 @@ fn coalesce_settings_actions(older: QueuedAction, newer: QueuedAction) -> Queued
         config,
         token,
         action,
+        result_tx,
     }
 }
 
@@ -151,6 +174,33 @@ fn merge_settings_patches(base: &mut serde_json::Value, newer: serde_json::Value
     }
 }
 
+fn action_for_daemon(
+    mut action: ActionRequest,
+    supports_start_page: bool,
+    supports_command_tabs: bool,
+) -> Result<ActionRequest, &'static str> {
+    if matches!(&action, ActionRequest::AddCommandTab { .. }) && !supports_command_tabs {
+        return Err("Command tabs are unavailable on this daemon");
+    }
+    if supports_start_page {
+        return Ok(action);
+    }
+    action.set_show_start_page(false);
+    match action {
+        ActionRequest::LaunchStartPage {
+            project_id,
+            page_id: None,
+            shell: okena_core::shell::ShellType::Default,
+            command: None,
+        } => Ok(ActionRequest::CreateTerminal {
+            project_id,
+            start_page: false,
+        }),
+        ActionRequest::LaunchStartPage { .. } => Err("Start Page is unavailable on this daemon"),
+        _ => Ok(action),
+    }
+}
+
 async fn send_queued_action(
     connection_id: &str,
     queued: QueuedAction,
@@ -160,26 +210,33 @@ async fn send_queued_action(
         config,
         token,
         action,
+        result_tx,
     } = queued;
     let name = config.name.clone();
     let result = okena_transport::remote_action::post_action_async(&config, &token, action).await;
 
-    let message = match result {
+    let message = match &result {
         Ok(_) => {
             log::debug!("send_action: success for {name}");
-            return;
+            None
         }
         Err(error) => {
             log::error!("send_action: request error for {name}: {error}");
-            format!("Action request failed: {error}")
+            Some(format!("Action request failed: {error}"))
         }
     };
-    let _ = event_tx
-        .send(ConnectionEvent::ServerWarning {
-            connection_id: connection_id.to_string(),
-            message,
-        })
-        .await;
+    if let Some(result_tx) = result_tx {
+        let _ = result_tx
+            .try_send(result.map(|body| body.unwrap_or_else(|| serde_json::json!({ "ok": true }))));
+    }
+    if let Some(message) = message {
+        let _ = event_tx
+            .send(ConnectionEvent::ServerWarning {
+                connection_id: connection_id.to_string(),
+                message,
+            })
+            .await;
+    }
 }
 
 /// Lightweight events emitted by [`RemoteConnectionManager`] that must NOT go
@@ -205,13 +262,71 @@ pub enum RemoteManagerEvent {
     /// notification queues would be parsed here but never fire an OS bubble.
     TerminalActivity(Vec<String>),
 
+    /// OSC titles changed after parsing output. Invalidate title-bearing views,
+    /// including cached ancestors, without synchronizing daemon workspace state.
+    TerminalTitlesChanged(Vec<String>),
+
     /// An external API client asked the desktop to focus and raise an exact
-    /// remote terminal. IDs are already prefixed for this manager connection.
+    /// remote terminal. IDs are already prefixed for this manager connection;
+    /// `window: None` leaves the choice to the desktop.
     TerminalFocusRequested {
         project_id: String,
         terminal_id: String,
-        window: Option<String>,
+        window: Option<WindowId>,
     },
+
+    /// An external API client showed or hid a project. The desktop applies the
+    /// requested state to its own window (`None` = its active window). The
+    /// project id is already prefixed for this manager connection.
+    ProjectVisibilityRequested {
+        project_id: String,
+        show: bool,
+        window: Option<WindowId>,
+    },
+
+    /// An external API client entered (`terminal_id: Some`) or exited
+    /// fullscreen. The desktop applies it to its own window (`None` = its
+    /// active window). IDs are already prefixed for this manager connection.
+    FullscreenRequested {
+        project_id: String,
+        terminal_id: Option<String>,
+        window: Option<WindowId>,
+    },
+
+    /// An external API client created a project (`okena worktree add --window`)
+    /// for one window: the desktop shows it there and hides it elsewhere. The
+    /// project id is already prefixed for this manager connection.
+    ProjectPlacementRequested {
+        project_id: String,
+        window: WindowId,
+    },
+
+    /// An external API client set a window's project layout mode. The desktop
+    /// applies it to its own window (`None` = its active window).
+    ProjectLayoutRequested {
+        mode: ProjectLayoutMode,
+        window: Option<WindowId>,
+    },
+
+    /// An external API client showed or flattened a project family's status
+    /// lanes. The project id is already prefixed for this manager connection;
+    /// the desktop applies it to its own window (`None` = its active window).
+    StatusLanesRequested {
+        project_id: String,
+        on: bool,
+        window: Option<WindowId>,
+    },
+
+    /// An external API client showed or flattened a window's overview status
+    /// lanes. The desktop applies it to its own window (`None` = its active
+    /// window).
+    OverviewStatusLanesRequested { on: bool, window: Option<WindowId> },
+
+    /// The local daemon is restarting into an installed update and asks this
+    /// desktop to relaunch once the replacement is up. Emitted ONLY for
+    /// `LOCAL_DAEMON_CONNECTION_ID`: a remote host's update does not replace
+    /// this desktop's binary.
+    AppRestartRequested(okena_core::api::ApiAppRestartRequest),
 
     /// The implicit local-daemon loopback connection reached a terminal failed
     /// state (its own connect/reconnect retries are exhausted against a dead
@@ -222,6 +337,12 @@ pub enum RemoteManagerEvent {
 
     /// The local daemon published a new authoritative settings snapshot.
     SettingsChanged(Box<AppSettings>),
+
+    /// A connection's agent usage snapshot changed: the server pushed a new
+    /// one, or it was dropped because the connection was removed or ended in
+    /// `Disconnected` / `Error` (a transient `Reconnecting` keeps it). Read it
+    /// with [`RemoteConnectionManager::usage`], which is then `None`.
+    UsageChanged { connection_id: String },
 }
 
 /// GPUI Entity managing all remote connections.
@@ -329,6 +450,7 @@ impl RemoteConnectionManager {
             // disappeared) means derived state the sidebar reads may have
             // changed.
             let mut last_generations: HashMap<String, u64> = HashMap::new();
+            let mut last_title_stamps: HashMap<String, u64> = HashMap::new();
 
             while activity_rx.recv().await.is_ok() {
                 let result = this.update(cx, |this, cx| {
@@ -342,6 +464,8 @@ impl RemoteConnectionManager {
                     };
 
                     let mut next_generations = HashMap::with_capacity(terminals.len());
+                    let mut next_title_stamps = HashMap::with_capacity(terminals.len());
+                    let mut changed_titles = Vec::new();
                     // Terminals whose generation advanced this wake — i.e. ones
                     // that actually parsed new output. `Okena` drains their
                     // notification/bell queues; an OSC alert or bell always
@@ -357,15 +481,33 @@ impl RemoteConnectionManager {
                         // Parse on the GPUI thread so bell/idle flags are
                         // current even for terminals with no mounted pane.
                         terminal.process_pending_output();
+                        // A stamp compare, not a title clone, per terminal and wake.
+                        let title_stamp = terminal.title_stamp();
+                        let title_changed =
+                            last_title_stamps.get(id).copied().unwrap_or(0) != title_stamp;
+                        if title_changed {
+                            changed_titles.push(id.clone());
+                        }
+                        next_title_stamps.insert(id.clone(), title_stamp);
                         okena_core::latency_probe::client_output_parsed(id);
                         let generation = terminal.content_generation();
-                        if last_generations.get(id) != Some(&generation) {
+                        // Every title event must be followed by activity for
+                        // the same ID, even if a replacement has the same content
+                        // generation. The app queues titles and schedules once
+                        // on activity, through its existing repaint throttles.
+                        if title_changed || last_generations.get(id) != Some(&generation) {
                             advanced.push(id.clone());
                         }
                         next_generations.insert(id.clone(), generation);
                     }
-                    let changed = activity_changed(&last_generations, &next_generations);
+                    let changed = !advanced.is_empty()
+                        || activity_changed(&last_generations, &next_generations);
                     last_generations = next_generations;
+                    last_title_stamps = next_title_stamps;
+
+                    if !changed_titles.is_empty() {
+                        cx.emit(RemoteManagerEvent::TerminalTitlesChanged(changed_titles));
+                    }
 
                     if changed {
                         for terminal_id in &advanced {
@@ -460,7 +602,13 @@ impl RemoteConnectionManager {
     /// Remove a connection (disconnects first).
     pub fn remove_connection(&mut self, connection_id: &str, cx: &mut Context<Self>) {
         if let Some(mut conn) = self.connections.remove(connection_id) {
+            let had_usage = conn.usage().is_some();
             conn.disconnect();
+            if had_usage {
+                cx.emit(RemoteManagerEvent::UsageChanged {
+                    connection_id: connection_id.to_string(),
+                });
+            }
         }
         file_process_memory(connection_id, None, cx);
         // Remove from saved settings (off GPUI thread)
@@ -567,6 +715,22 @@ impl RemoteConnectionManager {
             .and_then(|conn| conn.remote_state())
     }
 
+    /// Read from the last state the daemon sent, so a reconnect does not
+    /// briefly downgrade Start Page actions.
+    pub fn supports_start_page(&self, connection_id: &str) -> bool {
+        self.connections
+            .get(connection_id)
+            .and_then(|connection| connection.remote_state())
+            .is_some_and(|state| state.supports_start_page)
+    }
+
+    pub fn supports_command_tabs(&self, connection_id: &str) -> bool {
+        self.connections
+            .get(connection_id)
+            .and_then(|connection| connection.remote_state())
+            .is_some_and(|state| state.supports_command_tabs)
+    }
+
     /// Auto-connect to all saved connections with valid tokens.
     pub fn auto_connect_all(&mut self, cx: &mut Context<Self>) {
         let settings = load_settings();
@@ -608,37 +772,197 @@ impl RemoteConnectionManager {
         }
     }
 
+    /// Tell every connection which windows this client has. `windows` carry
+    /// client-side (prefixed) project ids; each connection receives the list
+    /// with only its own projects, unprefixed.
+    pub fn publish_windows(&self, windows: &[ApiWindow]) {
+        for (connection_id, connection) in &self.connections {
+            connection.set_windows(windows_for_connection(windows, connection_id));
+        }
+    }
+
     /// Send an action to a remote server via HTTP POST /v1/actions.
     ///
     /// Fire-and-forget from the UI thread, but FIFO within each connection.
     pub fn send_action(&self, connection_id: &str, action: ActionRequest, cx: &mut Context<Self>) {
-        let config = match self.connections.get(connection_id) {
-            Some(conn) => conn.config().clone(),
-            None => {
-                log::error!("send_action: connection {} not found", connection_id);
-                return;
+        match self.queued_action(connection_id, action, None) {
+            Ok(queued) => {
+                self.action_queues.enqueue(connection_id, queued);
             }
-        };
-        let token = match config.effective_auth_token() {
-            Some(t) => t,
-            None => {
-                log::error!(
-                    "send_action: no auth token for connection {}",
-                    connection_id
-                );
-                ToastManager::error("No auth token for remote connection".to_string(), cx);
-                return;
-            }
-        };
+            Err(error) if error.notify_user => ToastManager::error(error.message, cx),
+            Err(error) => log::error!("send_action: {}", error.message),
+        }
+    }
 
-        self.action_queues.enqueue(
-            connection_id,
-            QueuedAction {
-                config,
-                token,
-                action,
-            },
-        );
+    /// Resolve an action and its connection's credentials before it is queued.
+    fn queued_action(
+        &self,
+        connection_id: &str,
+        action: ActionRequest,
+        result_tx: Option<async_channel::Sender<Result<serde_json::Value, String>>>,
+    ) -> Result<QueuedAction, ActionPreflightError> {
+        let Some(connection) = self.connections.get(connection_id) else {
+            return Err(ActionPreflightError {
+                message: format!("Connection {connection_id} not found"),
+                notify_user: false,
+            });
+        };
+        let action = action_for_daemon(
+            action,
+            self.supports_start_page(connection_id),
+            self.supports_command_tabs(connection_id),
+        )
+        .map_err(|error| ActionPreflightError {
+            message: error.to_string(),
+            notify_user: true,
+        })?;
+        let config = connection.config().clone();
+        let Some(token) = config.effective_auth_token() else {
+            return Err(ActionPreflightError {
+                message: "No auth token for remote connection".to_string(),
+                notify_user: true,
+            });
+        };
+        Ok(QueuedAction {
+            config,
+            token,
+            action,
+            result_tx,
+        })
+    }
+
+    /// Latest agent usage snapshot pushed by `connection_id`'s server.
+    pub fn usage(&self, connection_id: &str) -> Option<&okena_core::api::ApiUsage> {
+        self.connections.get(connection_id)?.usage()
+    }
+
+    /// Ask `connection_id`'s server to refetch agent usage
+    /// (`POST /v1/usage/refresh`). Fire-and-forget: the fetched result arrives
+    /// as a `usage_changed` push. Returns whether a request was sent (false
+    /// when the connection is unknown, not connected, or has no token).
+    pub fn request_usage_refresh(
+        &self,
+        connection_id: &str,
+        provider: Option<okena_core::api::ApiUsageProvider>,
+    ) -> bool {
+        let Some(connection) = self.connections.get(connection_id) else {
+            return false;
+        };
+        if !matches!(connection.status(), ConnectionStatus::Connected) {
+            return false;
+        }
+        let config = connection.config().clone();
+        let Some(token) = config.effective_auth_token() else {
+            return false;
+        };
+        self.runtime.spawn(async move {
+            if let Err(error) = okena_transport::remote_action::request_usage_refresh_async(
+                &config, &token, provider,
+            )
+            .await
+            {
+                log::debug!("usage refresh for {} failed: {error}", config.name);
+            }
+        });
+        true
+    }
+
+    /// One AI proxy pool account's windows with their history
+    /// (`GET /v1/usage/pool/{account_id}`), from `connection_id`'s server.
+    pub fn pool_account_history(
+        &self,
+        connection_id: &str,
+        account_id: &str,
+        cx: &mut Context<Self>,
+    ) -> gpui::Task<Result<okena_core::api::ApiPoolAccountHistory, String>> {
+        let Some(connection) = self.connections.get(connection_id) else {
+            return Task::ready(Err(format!("Connection {connection_id} not found")));
+        };
+        let config = connection.config().clone();
+        let Some(token) = config.effective_auth_token() else {
+            return Task::ready(Err("No auth token for remote connection".to_string()));
+        };
+        let account_id = account_id.to_string();
+        let request = self.runtime.spawn(async move {
+            okena_transport::remote_action::get_json_async(
+                &config,
+                &token,
+                &["v1", "usage", "pool", &account_id],
+                &[],
+            )
+            .await
+            .map_err(|error| match error {
+                okena_transport::remote_action::JsonRequestError::Status {
+                    status: 404, ..
+                } => "History is unavailable from this host".to_string(),
+                error => error.to_string(),
+            })
+        });
+        cx.background_executor().spawn(async move {
+            request
+                .await
+                .unwrap_or_else(|error| Err(format!("History request failed: {error}")))
+        })
+    }
+
+    /// Send through the same FIFO as `send_action` and return the API response.
+    /// Void responses use the canonical `{"ok": true}` envelope.
+    pub fn send_action_with_result(
+        &self,
+        connection_id: &str,
+        action: ActionRequest,
+        cx: &mut Context<Self>,
+    ) -> gpui::Task<Result<serde_json::Value, String>> {
+        self.send_action_returning_result(connection_id, action, false, cx)
+    }
+
+    /// Return a desktop action's result while retaining the usual action error toasts.
+    pub fn send_user_action_with_result(
+        &self,
+        connection_id: &str,
+        action: ActionRequest,
+        cx: &mut Context<Self>,
+    ) -> gpui::Task<Result<serde_json::Value, String>> {
+        self.send_action_returning_result(connection_id, action, true, cx)
+    }
+
+    fn send_action_returning_result(
+        &self,
+        connection_id: &str,
+        action: ActionRequest,
+        show_preflight_errors: bool,
+        cx: &mut Context<Self>,
+    ) -> gpui::Task<Result<serde_json::Value, String>> {
+        let (result_tx, result_rx) = async_channel::bounded(1);
+        let queued = match self.queued_action(connection_id, action, Some(result_tx)) {
+            Ok(queued) => queued,
+            Err(error) => {
+                if show_preflight_errors && error.notify_user {
+                    ToastManager::error(error.message.clone(), cx);
+                }
+                return Task::ready(Err(error.message));
+            }
+        };
+        let queue = self.action_queues.enqueue(connection_id, queued);
+        cx.background_executor().spawn(async move {
+            let mut result = std::pin::pin!(result_rx.recv());
+            let mut closed = std::pin::pin!(queue.closed());
+            // A closed queue can retain buffered items while its sender is cached.
+            std::future::poll_fn(|cx| {
+                use std::future::Future as _;
+                use std::task::Poll;
+                match result.as_mut().poll(cx) {
+                    Poll::Ready(Ok(result)) => return Poll::Ready(result),
+                    Poll::Ready(Err(_)) => {}
+                    Poll::Pending if closed.as_mut().poll(cx).is_pending() => return Poll::Pending,
+                    Poll::Pending => {}
+                }
+                Poll::Ready(Err(
+                    "Action queue closed before returning a result".to_string()
+                ))
+            })
+            .await
+        })
     }
 
     /// Upload a pasted clipboard image to the remote server, which writes it to
@@ -785,8 +1109,10 @@ impl RemoteConnectionManager {
             ConnectionEvent::SubscriptionMappings { .. } => "SubscriptionMappings",
             ConnectionEvent::GitStatusChanged { .. } => "GitStatusChanged",
             ConnectionEvent::SystemStatsChanged { .. } => "SystemStatsChanged",
+            ConnectionEvent::UsageChanged { .. } => "UsageChanged",
             ConnectionEvent::Toast { .. } => "Toast",
-            ConnectionEvent::TerminalFocusRequested { .. } => "TerminalFocusRequested",
+            ConnectionEvent::PresentationRequested { .. } => "PresentationRequested",
+            ConnectionEvent::AppRestartRequested { .. } => "AppRestartRequested",
             ConnectionEvent::ServerWarning { .. } => "ServerWarning",
             ConnectionEvent::TokenRefreshed { .. } => "TokenRefreshed",
         };
@@ -826,6 +1152,18 @@ impl RemoteConnectionManager {
                             ToastManager::info(format!("{}: Reconnected", name), cx);
                         }
                         _ => {}
+                    }
+                    // A dead connection's usage is stale; drop it so the
+                    // widgets stop showing old numbers. Reconnects re-push.
+                    if matches!(
+                        status,
+                        ConnectionStatus::Disconnected | ConnectionStatus::Error(_)
+                    ) && conn.usage().is_some()
+                    {
+                        conn.set_usage(None);
+                        cx.emit(RemoteManagerEvent::UsageChanged {
+                            connection_id: connection_id.clone(),
+                        });
                     }
                 }
                 // The local daemon backs the whole GUI; when its connection
@@ -900,7 +1238,7 @@ impl RemoteConnectionManager {
                 state,
             } => {
                 if let Some(conn) = self.connections.get_mut(&connection_id) {
-                    conn.set_remote_state(Some(state));
+                    conn.set_remote_state(Some(*state));
                 }
                 cx.notify();
             }
@@ -949,15 +1287,33 @@ impl RemoteConnectionManager {
                     conn.set_system_stats(Some(stats));
                 }
             }
-            ConnectionEvent::TerminalFocusRequested {
+            ConnectionEvent::UsageChanged {
+                connection_id,
+                usage,
+            } => {
+                if let Some(conn) = self.connections.get_mut(&connection_id) {
+                    conn.set_usage(Some(usage));
+                    cx.emit(RemoteManagerEvent::UsageChanged { connection_id });
+                }
+            }
+            ConnectionEvent::PresentationRequested {
+                connection_id,
+                request,
+            } => match presentation_event(&connection_id, request) {
+                Ok(event) => cx.emit(event),
+                Err(window) => {
+                    log::warn!("Ignoring presentation request for invalid window id: {window}");
+                }
+            },
+            ConnectionEvent::AppRestartRequested {
                 connection_id,
                 request,
             } => {
-                cx.emit(RemoteManagerEvent::TerminalFocusRequested {
-                    project_id: make_prefixed_id(&connection_id, &request.project_id),
-                    terminal_id: make_prefixed_id(&connection_id, &request.terminal_id),
-                    window: request.window,
-                });
+                if connection_id == LOCAL_DAEMON_CONNECTION_ID {
+                    cx.emit(RemoteManagerEvent::AppRestartRequested(request));
+                } else {
+                    log::warn!("Ignoring app restart request from remote {connection_id}");
+                }
             }
             ConnectionEvent::Toast {
                 connection_id,
@@ -1099,24 +1455,177 @@ fn now_unix_timestamp() -> i64 {
         .as_secs() as i64
 }
 
+fn windows_for_connection(windows: &[ApiWindow], connection_id: &str) -> Vec<ApiWindow> {
+    windows
+        .iter()
+        .map(|window| {
+            let mut window = window.clone();
+            window.visible_project_ids = window
+                .visible_project_ids
+                .iter()
+                .filter(|id| is_remote_terminal(id, connection_id))
+                .map(|id| strip_prefix(id, connection_id))
+                .collect();
+            window
+        })
+        .collect()
+}
+
+/// Map a daemon's presentation request onto this client: prefix its ids for
+/// `connection_id` and parse its window. `Err` carries a malformed window id.
+fn presentation_event(
+    connection_id: &str,
+    request: ClientPresentationRequest,
+) -> Result<RemoteManagerEvent, String> {
+    let parse_window = |window: Option<String>| match window {
+        None => Ok(None),
+        Some(raw) => WindowId::from_wire(&raw).map(Some).ok_or(raw),
+    };
+    Ok(match request {
+        ClientPresentationRequest::FocusTerminal(request) => {
+            RemoteManagerEvent::TerminalFocusRequested {
+                project_id: make_prefixed_id(connection_id, &request.project_id),
+                terminal_id: make_prefixed_id(connection_id, &request.terminal_id),
+                window: parse_window(request.window)?,
+            }
+        }
+        ClientPresentationRequest::ProjectVisibility(request) => {
+            RemoteManagerEvent::ProjectVisibilityRequested {
+                project_id: make_prefixed_id(connection_id, &request.project_id),
+                show: request.show,
+                window: parse_window(request.window)?,
+            }
+        }
+        ClientPresentationRequest::Fullscreen(request) => RemoteManagerEvent::FullscreenRequested {
+            project_id: make_prefixed_id(connection_id, &request.project_id),
+            terminal_id: request
+                .terminal_id
+                .map(|terminal_id| make_prefixed_id(connection_id, &terminal_id)),
+            window: parse_window(request.window)?,
+        },
+        ClientPresentationRequest::ProjectPlacement(request) => {
+            RemoteManagerEvent::ProjectPlacementRequested {
+                project_id: make_prefixed_id(connection_id, &request.project_id),
+                window: WindowId::from_wire(&request.window).ok_or(request.window)?,
+            }
+        }
+        ClientPresentationRequest::ProjectLayout(request) => {
+            RemoteManagerEvent::ProjectLayoutRequested {
+                mode: request.mode,
+                window: parse_window(request.window)?,
+            }
+        }
+        ClientPresentationRequest::StatusLanes(request) => {
+            RemoteManagerEvent::StatusLanesRequested {
+                project_id: make_prefixed_id(connection_id, &request.project_id),
+                on: request.on,
+                window: parse_window(request.window)?,
+            }
+        }
+        ClientPresentationRequest::OverviewStatusLanes(request) => {
+            RemoteManagerEvent::OverviewStatusLanesRequested {
+                on: request.on,
+                window: parse_window(request.window)?,
+            }
+        }
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
-        ActionQueues, QueuedAction, RemoteConnectionManager, activity_changed,
-        coalesce_settings_actions, is_local_connection_terminal_failure, merge_settings_patches,
-        run_action_queue,
+        ActionQueues, QueuedAction, RemoteConnectionManager, RemoteManagerEvent, activity_changed,
+        coalesce_settings_actions, is_local_connection_terminal_failure, make_prefixed_id,
+        merge_settings_patches, presentation_event, run_action_queue, windows_for_connection,
     };
-    use okena_core::api::ActionRequest;
+    use okena_core::api::{
+        ActionRequest, ApiFullscreenRequest, ApiOverviewStatusLanesRequest,
+        ApiProjectLayoutRequest, ApiProjectPlacementRequest, ApiProjectVisibilityRequest,
+        ApiStatusLanesRequest, ApiWindow,
+    };
+    use okena_core::ws::ClientPresentationRequest;
     use okena_transport::client::{ConnectionStatus, LOCAL_DAEMON_CONNECTION_ID};
+    use okena_workspace::state::{ProjectLayoutMode, WindowId};
+    use okena_workspace::toast::ToastManager;
     use serde_json::json;
     use std::io::{BufRead, BufReader, Read, Write};
     use std::net::{TcpListener, TcpStream};
     use std::time::{Duration, Instant};
 
+    #[test]
+    fn old_daemon_keeps_legacy_terminal_actions() {
+        use okena_core::shell::ShellType;
+
+        let action = ActionRequest::CreateTerminal {
+            project_id: "p1".into(),
+            start_page: true,
+        };
+        let legacy = super::action_for_daemon(action.clone(), false, false).unwrap();
+        assert_eq!(
+            serde_json::to_value(legacy).unwrap(),
+            json!({ "action": "create_terminal", "project_id": "p1" })
+        );
+        assert!(matches!(
+            super::action_for_daemon(action, true, false).unwrap(),
+            ActionRequest::CreateTerminal {
+                start_page: true,
+                ..
+            }
+        ));
+
+        let launch = |command| ActionRequest::LaunchStartPage {
+            project_id: "p1".into(),
+            page_id: None,
+            shell: ShellType::Default,
+            command,
+        };
+        assert!(matches!(
+            super::action_for_daemon(launch(None), false, false).unwrap(),
+            ActionRequest::CreateTerminal {
+                start_page: false,
+                ..
+            }
+        ));
+        assert!(
+            super::action_for_daemon(launch(Some("echo original".into())), false, false).is_err()
+        );
+    }
+
+    #[test]
+    fn command_tabs_require_an_explicit_daemon_capability() {
+        let action = ActionRequest::AddCommandTab {
+            project_id: "p1".into(),
+            terminal_id: "source".into(),
+            shell: okena_core::shell::ShellType::Default,
+            command: "echo command".into(),
+        };
+        for supports_start_page in [false, true] {
+            assert_eq!(
+                super::action_for_daemon(action.clone(), supports_start_page, false).err(),
+                Some("Command tabs are unavailable on this daemon")
+            );
+        }
+        let supported = super::action_for_daemon(action.clone(), true, true).unwrap();
+        assert_eq!(
+            serde_json::to_value(supported).unwrap(),
+            serde_json::to_value(action).unwrap()
+        );
+    }
+
     fn accept_until(listener: &TcpListener, deadline: Instant) -> TcpStream {
         loop {
             match listener.accept() {
-                Ok((stream, _)) => return stream,
+                Ok((stream, _)) => {
+                    // Winsock inherits the listener's nonblocking mode. The
+                    // HTTP request parser below expects blocking reads.
+                    stream.set_nonblocking(false).unwrap();
+                    let remaining = deadline
+                        .saturating_duration_since(Instant::now())
+                        .max(Duration::from_millis(1));
+                    stream.set_read_timeout(Some(remaining)).unwrap();
+                    stream.set_write_timeout(Some(remaining)).unwrap();
+                    return stream;
+                }
                 Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
                     assert!(Instant::now() < deadline, "timed out waiting for request");
                     std::thread::sleep(Duration::from_millis(5));
@@ -1131,7 +1640,11 @@ mod tests {
         let mut content_length = 0;
         loop {
             let mut line = String::new();
-            reader.read_line(&mut line).unwrap();
+            assert_ne!(
+                reader.read_line(&mut line).unwrap(),
+                0,
+                "connection closed before the HTTP headers ended"
+            );
             if line == "\r\n" {
                 break;
             }
@@ -1146,8 +1659,19 @@ mod tests {
     }
 
     fn respond_ok(stream: &mut TcpStream) {
+        respond_json(stream, "200 OK", json!({ "ok": true }));
+    }
+
+    fn respond_json(stream: &mut TcpStream, status: &str, body: serde_json::Value) {
+        let body = body.to_string();
         stream
-            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            .write_all(
+                format!(
+                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+                .as_bytes(),
+            )
             .unwrap();
     }
 
@@ -1208,7 +1732,7 @@ mod tests {
 
             let mut second = accept_until(&listener, deadline);
             assert!(read_request_body(&mut second).contains("second"));
-            respond_ok(&mut second);
+            respond_json(&mut second, "200 OK", json!({ "mission_id": "created" }));
         });
 
         let runtime = Arc::new(
@@ -1218,15 +1742,17 @@ mod tests {
                 .unwrap(),
         );
         let (event_tx, _event_rx) = async_channel::unbounded();
-        let queues = ActionQueues::new(runtime, event_tx);
+        let queues = ActionQueues::new(runtime.clone(), event_tx);
         let mut config = make_config("127.0.0.1", port);
         config.name = "ordered-test".to_string();
+        let (result_tx, result_rx) = async_channel::bounded(1);
         for terminal_id in ["first", "second"] {
             queues.enqueue(
                 "connection",
                 QueuedAction {
                     config: config.clone(),
                     token: "token".to_string(),
+                    result_tx: (terminal_id == "second").then(|| result_tx.clone()),
                     action: ActionRequest::SendText {
                         terminal_id: terminal_id.to_string(),
                         text: "input".to_string(),
@@ -1234,8 +1760,181 @@ mod tests {
                 },
             );
         }
+        drop(result_tx);
+
+        runtime.block_on(async {
+            let result = tokio::time::timeout(Duration::from_secs(3), result_rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(result.unwrap(), json!({ "mission_id": "created" }));
+            assert!(result_rx.recv().await.is_err(), "result must be sent once");
+        });
 
         server.join().unwrap();
+    }
+
+    #[test]
+    fn settings_results_are_not_coalesced_and_rejections_still_warn() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(3);
+            for font_size in [18, 19, 20, 21, 22] {
+                let mut request = accept_until(&listener, deadline);
+                let body: serde_json::Value =
+                    serde_json::from_str(&read_request_body(&mut request)).unwrap();
+                assert_eq!(body["patch"]["font_size"], font_size);
+                if font_size == 19 {
+                    respond_json(
+                        &mut request,
+                        "400 Bad Request",
+                        json!({ "error": "rejected" }),
+                    );
+                } else {
+                    respond_ok(&mut request);
+                }
+            }
+        });
+        let (action_tx, action_rx) = async_channel::unbounded();
+        let mut results = Vec::new();
+        for font_size in [18, 19, 20, 21, 22] {
+            let mut action = settings_action(json!({ "font_size": font_size }), port);
+            if font_size == 19 || font_size == 20 {
+                let (tx, rx) = async_channel::bounded(1);
+                action.result_tx = Some(tx);
+                results.push(rx);
+            } else if font_size == 22 {
+                let (tx, rx) = async_channel::bounded(1);
+                action.result_tx = Some(tx);
+                drop(rx);
+            }
+            action_tx.try_send(action).unwrap();
+        }
+        drop(action_tx);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let (event_tx, event_rx) = async_channel::unbounded();
+        runtime.block_on(run_action_queue(
+            "connection".to_string(),
+            action_rx,
+            event_tx,
+        ));
+        assert!(
+            results[0]
+                .try_recv()
+                .unwrap()
+                .unwrap_err()
+                .contains("rejected")
+        );
+        assert_eq!(
+            results[1].try_recv().unwrap().unwrap(),
+            json!({ "ok": true })
+        );
+        for result in results {
+            assert!(result.is_closed());
+            assert!(result.try_recv().is_err());
+        }
+        match event_rx.try_recv().unwrap() {
+            okena_transport::client::ConnectionEvent::ServerWarning { message, .. } => {
+                assert!(message.contains("rejected"));
+            }
+            _ => panic!("expected ServerWarning"),
+        }
+        server.join().unwrap();
+    }
+
+    #[gpui::test]
+    fn action_result_reports_missing_connection_token_and_closed_queue(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let manager = cx.new(|cx| RemoteConnectionManager::new(make_terminals(), cx));
+        let missing = manager.update(cx, |rm, cx| {
+            rm.send_action_with_result(
+                "missing",
+                ActionRequest::SetSettings { patch: json!({}) },
+                cx,
+            )
+        });
+        assert!(
+            cx.foreground_executor
+                .block_test(missing)
+                .unwrap_err()
+                .contains("not found")
+        );
+
+        let mut config = make_config("127.0.0.1", 1);
+        let id = config.id.clone();
+        manager.update(cx, |rm, _cx| {
+            let connection = crate::connection::RemoteConnection::new(
+                config.clone(),
+                rm.runtime.clone(),
+                rm.terminals.clone(),
+                rm.event_tx.clone(),
+                rm.activity_tx.clone(),
+            );
+            rm.connections.insert(id.clone(), connection);
+        });
+        let toasts = ToastManager::new();
+        cx.update(|cx| cx.set_global(toasts.clone()));
+        let no_token = manager.update(cx, |rm, cx| {
+            rm.send_action_with_result(&id, ActionRequest::SetSettings { patch: json!({}) }, cx)
+        });
+        assert!(
+            cx.foreground_executor
+                .block_test(no_token)
+                .unwrap_err()
+                .contains("No auth token")
+        );
+        assert!(toasts.0.lock().is_empty());
+        // Desktop-initiated actions keep the toast `send_action` shows.
+        let user_no_token = manager.update(cx, |rm, cx| {
+            rm.send_user_action_with_result(
+                &id,
+                ActionRequest::SetSettings { patch: json!({}) },
+                cx,
+            )
+        });
+        assert!(
+            cx.foreground_executor
+                .block_test(user_no_token)
+                .unwrap_err()
+                .contains("No auth token")
+        );
+        let posted: Vec<String> = toasts.0.lock().iter().map(|t| t.message.clone()).collect();
+        assert_eq!(posted, ["No auth token for remote connection"]);
+
+        config.saved_token = Some("token".to_string());
+        let closed = manager.update(cx, |rm, cx| {
+            *rm.connections.get_mut(&id).unwrap().config_mut() = config;
+            let (tx, rx) = async_channel::unbounded();
+            drop(rx);
+            rm.action_queues.senders.lock().insert(id.clone(), tx);
+            rm.send_action_with_result(&id, ActionRequest::SetSettings { patch: json!({}) }, cx)
+        });
+        assert!(
+            cx.foreground_executor
+                .block_test(closed)
+                .unwrap_err()
+                .contains("queue closed")
+        );
+
+        let (tx, rx) = async_channel::unbounded();
+        let interrupted = manager.update(cx, |rm, cx| {
+            rm.action_queues.senders.lock().insert(id.clone(), tx);
+            rm.send_action_with_result(&id, ActionRequest::SetSettings { patch: json!({}) }, cx)
+        });
+        assert_eq!(rx.len(), 1);
+        drop(rx);
+        assert!(
+            cx.foreground_executor
+                .block_test(interrupted)
+                .unwrap_err()
+                .contains("queue closed")
+        );
     }
 
     fn settings_action(patch: serde_json::Value, port: u16) -> QueuedAction {
@@ -1243,6 +1942,7 @@ mod tests {
             config: make_config("127.0.0.1", port),
             token: "token".to_string(),
             action: ActionRequest::SetSettings { patch },
+            result_tx: None,
         }
     }
 
@@ -1382,6 +2082,115 @@ mod tests {
     }
 
     #[gpui::test]
+    fn title_only_output_notifies_without_focus_or_workspace_changes(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use okena_terminal::terminal::{Terminal, TerminalSize};
+
+        let terminals = make_terminals();
+        let id = "remote:test:title".to_string();
+        let (tx, _rx) = async_channel::unbounded();
+        let terminal = Arc::new(Terminal::new(
+            id.clone(),
+            TerminalSize::default(),
+            Arc::new(crate::backend::RemoteTransport::new(tx, "test".into())),
+            String::new(),
+        ));
+        terminals.lock().insert(id.clone(), terminal.clone());
+        let manager = cx.new(|cx| RemoteConnectionManager::new(terminals.clone(), cx));
+        let titles = Arc::new(PMutex::new(Vec::new()));
+        let awaiting_activity = Arc::new(PMutex::new(Vec::<String>::new()));
+        let _subscription = cx.update({
+            let titles = titles.clone();
+            let awaiting_activity = awaiting_activity.clone();
+            let terminals = terminals.clone();
+            let id = id.clone();
+            |cx| {
+                cx.subscribe(&manager, move |_, event: &RemoteManagerEvent, _| {
+                    if let RemoteManagerEvent::TerminalTitlesChanged(ids) = event {
+                        assert_eq!(ids, &vec![id.clone()]);
+                        // Subscribers must see the already parsed title.
+                        titles
+                            .lock()
+                            .push(terminals.lock().get(&id).unwrap().title());
+                        assert!(awaiting_activity.lock().is_empty());
+                        *awaiting_activity.lock() = ids.clone();
+                    } else if let RemoteManagerEvent::TerminalActivity(ids) = event {
+                        let mut pending = awaiting_activity.lock();
+                        assert!(pending.iter().all(|id| ids.contains(id)));
+                        pending.clear();
+                    }
+                })
+            }
+        });
+        let wake = |cx: &mut gpui::TestAppContext| {
+            manager.update(cx, |manager, _| {
+                manager.activity_tx.try_send(()).unwrap();
+            });
+            cx.run_until_parked();
+            assert!(
+                awaiting_activity.lock().is_empty(),
+                "title event must be followed by activity"
+            );
+        };
+
+        // A split OSC is not a title change until its terminator arrives.
+        terminal.enqueue_output(b"\x1b]0;working");
+        wake(cx);
+        assert!(titles.lock().is_empty());
+        terminal.enqueue_output(b"\x07");
+        wake(cx);
+        assert_eq!(*titles.lock(), vec![Some("working".into())]);
+
+        // Neither identical titles nor ordinary text invalidate headers.
+        terminal.enqueue_output(b"\x1b]2;working\x1b\\ordinary output");
+        wake(cx);
+        assert_eq!(titles.lock().len(), 1);
+
+        // Multiple updates in one drain publish only the latest title.
+        terminal.enqueue_output(b"\x1b]0;step 1\x07\x1b]2;step 2\x1b\\");
+        wake(cx);
+        assert_eq!(titles.lock().last(), Some(&Some("step 2".into())));
+        assert_eq!(titles.lock().len(), 2);
+        terminal.enqueue_output(b"\x1b]0;\x07");
+        wake(cx);
+        assert_eq!(titles.lock().last(), Some(&Some(String::new())));
+        assert_eq!(titles.lock().len(), 3);
+
+        // Removal prunes the remembered title; a reused ID must notify again.
+        terminal.enqueue_output(b"\x1b]0;reused\x07");
+        wake(cx);
+        terminals.lock().remove(&id);
+        wake(cx);
+        terminals.lock().insert(id.clone(), terminal.clone());
+        wake(cx);
+        assert_eq!(titles.lock().len(), 5);
+        assert_eq!(titles.lock().last(), Some(&Some("reused".into())));
+
+        // Replacement without an intervening removal wake can reuse a content
+        // generation. Its changed title still needs one scheduling activity.
+        let (tx, _rx) = async_channel::unbounded();
+        let replacement = Arc::new(Terminal::new(
+            id.clone(),
+            TerminalSize::default(),
+            Arc::new(crate::backend::RemoteTransport::new(tx, "test".into())),
+            String::new(),
+        ));
+        for _ in 0..terminal.content_generation() {
+            replacement.enqueue_output(b"\x1b]0;replacement\x07");
+            replacement.process_pending_output();
+        }
+        assert_eq!(
+            replacement.content_generation(),
+            terminal.content_generation()
+        );
+        terminals.lock().insert(id, replacement);
+        wake(cx);
+        assert_eq!(titles.lock().len(), 6);
+        assert_eq!(titles.lock().last(), Some(&Some("replacement".into())));
+    }
+
+    #[gpui::test]
     fn test_add_duplicate_connection_returns_err(cx: &mut gpui::TestAppContext) {
         let terminals = make_terminals();
         let manager = cx.new(|cx| RemoteConnectionManager::new(terminals, cx));
@@ -1401,6 +2210,50 @@ mod tests {
     }
 
     #[gpui::test]
+    fn dead_connection_drops_usage_and_emits_usage_changed(cx: &mut gpui::TestAppContext) {
+        let manager = cx.new(|cx| RemoteConnectionManager::new(make_terminals(), cx));
+        let config = make_config("127.0.0.1", 1);
+        let id = config.id.clone();
+        manager.update(cx, |rm, _cx| {
+            let mut connection = crate::connection::RemoteConnection::new(
+                config,
+                rm.runtime.clone(),
+                rm.terminals.clone(),
+                rm.event_tx.clone(),
+                rm.activity_tx.clone(),
+            );
+            connection.set_usage(Some(okena_core::api::ApiUsage::default()));
+            rm.connections.insert(id.clone(), connection);
+        });
+        let events = Arc::new(PMutex::new(Vec::new()));
+        let _subscription = cx.update({
+            let events = events.clone();
+            |cx| {
+                cx.subscribe(&manager, move |_, event: &RemoteManagerEvent, _| {
+                    if let RemoteManagerEvent::UsageChanged { connection_id } = event {
+                        events.lock().push(connection_id.clone());
+                    }
+                })
+            }
+        });
+
+        let status = |status| okena_transport::client::ConnectionEvent::StatusChanged {
+            connection_id: id.clone(),
+            status,
+        };
+        manager.update(cx, |rm, cx| {
+            rm.handle_event(status(ConnectionStatus::Reconnecting { attempt: 2 }), cx);
+            assert!(rm.usage(&id).is_some(), "a transient drop keeps usage");
+            rm.handle_event(status(ConnectionStatus::Error("gone".into())), cx);
+            assert!(rm.usage(&id).is_none());
+            // Already empty: no second event.
+            rm.handle_event(status(ConnectionStatus::Disconnected), cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(*events.lock(), vec![id.clone()]);
+    }
+
+    #[gpui::test]
     fn test_add_different_host_port_returns_ok(cx: &mut gpui::TestAppContext) {
         let terminals = make_terminals();
         let manager = cx.new(|cx| RemoteConnectionManager::new(terminals, cx));
@@ -1414,5 +2267,158 @@ mod tests {
             assert!(rm.add_connection(config2, cx).is_ok());
             assert!(rm.add_connection(config3, cx).is_ok());
         });
+    }
+
+    #[test]
+    fn presentation_event_prefixes_ids_and_parses_window() {
+        let extra = uuid::Uuid::new_v4();
+        let event = presentation_event(
+            "conn",
+            ClientPresentationRequest::ProjectVisibility(ApiProjectVisibilityRequest {
+                project_id: "p1".into(),
+                show: false,
+                window: Some(extra.to_string()),
+            }),
+        );
+        assert!(matches!(
+            event,
+            Ok(RemoteManagerEvent::ProjectVisibilityRequested { project_id, show: false, window: Some(WindowId::Extra(id)) })
+                if project_id == "remote:conn:p1" && id == extra
+        ));
+
+        let event = presentation_event(
+            "conn",
+            ClientPresentationRequest::Fullscreen(ApiFullscreenRequest {
+                project_id: "p1".into(),
+                terminal_id: Some("t1".into()),
+                window: None,
+            }),
+        );
+        assert!(matches!(
+            event,
+            Ok(RemoteManagerEvent::FullscreenRequested { project_id, terminal_id: Some(terminal_id), window: None })
+                if project_id == "remote:conn:p1" && terminal_id == "remote:conn:t1"
+        ));
+    }
+
+    #[test]
+    fn presentation_event_maps_project_layout() {
+        let event = presentation_event(
+            "conn",
+            ClientPresentationRequest::ProjectLayout(ApiProjectLayoutRequest {
+                mode: ProjectLayoutMode::Grid,
+                window: Some("main".into()),
+            }),
+        );
+        assert!(matches!(
+            event,
+            Ok(RemoteManagerEvent::ProjectLayoutRequested {
+                mode: ProjectLayoutMode::Grid,
+                window: Some(WindowId::Main)
+            })
+        ));
+    }
+
+    #[test]
+    fn presentation_event_maps_status_lanes_with_a_prefixed_project() {
+        let event = presentation_event(
+            "conn",
+            ClientPresentationRequest::StatusLanes(ApiStatusLanesRequest {
+                project_id: "p1".into(),
+                on: true,
+                window: None,
+            }),
+        );
+        let Ok(RemoteManagerEvent::StatusLanesRequested {
+            project_id,
+            on: true,
+            window: None,
+        }) = event
+        else {
+            panic!("expected a status lanes request");
+        };
+        assert_eq!(project_id, make_prefixed_id("conn", "p1"));
+    }
+
+    #[test]
+    fn presentation_event_maps_overview_status_lanes() {
+        let event = presentation_event(
+            "conn",
+            ClientPresentationRequest::OverviewStatusLanes(ApiOverviewStatusLanesRequest {
+                on: true,
+                window: Some("main".into()),
+            }),
+        );
+        assert!(matches!(
+            event,
+            Ok(RemoteManagerEvent::OverviewStatusLanesRequested {
+                on: true,
+                window: Some(WindowId::Main),
+            })
+        ));
+    }
+
+    #[test]
+    fn presentation_event_rejects_a_malformed_window() {
+        let event = presentation_event(
+            "conn",
+            ClientPresentationRequest::ProjectVisibility(ApiProjectVisibilityRequest {
+                project_id: "p1".into(),
+                show: true,
+                window: Some("second".into()),
+            }),
+        );
+        assert!(matches!(event, Err(window) if window == "second"));
+    }
+
+    #[test]
+    fn windows_for_connection_keeps_only_its_own_unprefixed_projects() {
+        let window = ApiWindow {
+            id: "main".into(),
+            kind: "main".into(),
+            active: true,
+            focused_project_id: None,
+            focused_terminal_id: None,
+            fullscreen: None,
+            visible_project_ids: vec![
+                "remote:conn:p1".into(),
+                "remote:other:p2".into(),
+                "remote:conn:p3".into(),
+            ],
+            folder_filter: None,
+            bounds: None,
+            sidebar_open: None,
+        };
+        let windows = windows_for_connection(&[window], "conn");
+        assert_eq!(windows.len(), 1);
+        assert_eq!(windows[0].id, "main");
+        assert!(windows[0].active);
+        assert_eq!(windows[0].visible_project_ids, ["p1", "p3"]);
+    }
+
+    #[test]
+    fn presentation_event_maps_project_placement() {
+        let extra = uuid::Uuid::new_v4();
+        let event = presentation_event(
+            "conn",
+            ClientPresentationRequest::ProjectPlacement(ApiProjectPlacementRequest {
+                project_id: "p1".into(),
+                window: extra.to_string(),
+            }),
+        );
+        assert!(matches!(
+            event,
+            Ok(RemoteManagerEvent::ProjectPlacementRequested { project_id, window: WindowId::Extra(id) })
+                if project_id == "remote:conn:p1" && id == extra
+        ));
+
+        let event = presentation_event(
+            "conn",
+            ClientPresentationRequest::ProjectPlacement(ApiProjectPlacementRequest {
+                project_id: "p1".into(),
+                window: "second".into(),
+            }),
+        );
+        assert!(matches!(event, Err(window) if window == "second"));
     }
 }

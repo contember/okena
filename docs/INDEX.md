@@ -29,6 +29,7 @@ Architecture and build rules live next to the code, not here:
 
 <!-- list the sprint files currently in sprints/ ; empty between sprints -->
 - [Knowledge stores in the harness](sprints/sprint-2026-09-10-knowledge-stores.md) (2026-09-10)
+- [Native terminal view (iOS + Android)](sprints/sprint-2026-10-17-native-terminal-view.md) — replace the JS/Skia renderer with Swift/Kotlin views over a Rust C ABI
 
 ## What's hot
 

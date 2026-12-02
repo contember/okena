@@ -26,6 +26,10 @@ export interface StateResponse {
   spaces?: ApiSpace[];
   /** Which space is showing. One per profile: switching it here switches it everywhere. */
   active_space?: string;
+  /** Open Claude remote dialogs per terminal id; terminals without one are absent. */
+  claude_dialogs?: Record<string, number>;
+  /** Terminals whose `claude` is connected to Claude remote. */
+  claude_sessions?: string[];
 }
 
 /**
@@ -49,6 +53,7 @@ export interface ApiProject {
   show_in_overview: boolean;
   layout: ApiLayoutNode | null;
   terminal_names: Record<string, string>;
+  terminal_agent_status?: Record<string, AgentStatus>;
   git_status?: ApiGitStatus | null;
   folder_color?: string;
   services?: ApiServiceInfo[];
@@ -61,6 +66,15 @@ export interface ApiProject {
   hooks?: ApiHooksConfig;
   /** The space this project belongs to. Missing means Default. */
   space_id?: string;
+}
+
+// serde(rename_all = "snake_case")
+export type AgentLifecycle = "working" | "blocked" | "done" | "idle" | "error" | "unknown";
+
+export interface AgentStatus {
+  lifecycle: AgentLifecycle;
+  custom?: string;
+  labels?: Record<string, string>;
 }
 
 export interface ApiFolder {
@@ -203,6 +217,7 @@ export interface ApiServiceInfo {
 export interface ApiWorktreeMetadata {
   parent_project_id: string;
   color_override?: FolderColor | null;
+  custom_name?: boolean;
 }
 
 export type ApiHookTerminalStatus =
@@ -307,13 +322,17 @@ export type ActionRequest =
   | { action: "close_terminal_now"; terminal_id: string }
   | { action: "focus_terminal"; project_id: string; terminal_id: string; window?: string | null }
   | { action: "record_project_activity"; project_id: string }
-  | { action: "read_content"; terminal_id: string }
+  | { action: "read_content"; terminal_id: string; scrollback?: number }
   | { action: "export_buffer"; terminal_id: string }
   | { action: "resize"; terminal_id: string; cols: number; rows: number }
   | { action: "create_terminal"; project_id: string }
   | { action: "update_split_sizes"; project_id: string; path: number[]; sizes: number[] }
   | { action: "toggle_minimized"; project_id: string; terminal_id: string }
   | { action: "set_fullscreen"; project_id: string; terminal_id: string | null; window?: string | null }
+  | { action: "set_project_layout"; mode: "columns" | "rows" | "grid"; window?: string | null }
+  | { action: "set_project_status"; project_id: string; status?: string | null }
+  | { action: "set_status_lanes"; project_id: string; on: boolean; window?: string | null }
+  | { action: "set_overview_status_lanes"; on: boolean; window?: string | null }
   | { action: "rename_terminal"; project_id: string; terminal_id: string; name: string }
   | { action: "switch_terminal_shell"; project_id: string; terminal_id: string; shell: ShellType }
   | { action: "add_tab"; project_id: string; path: number[]; in_group: boolean }
@@ -432,6 +451,77 @@ export type ActionRequest =
   | { action: "save_custom_theme"; id: string; config: JsonValue; activate?: boolean }
   | { action: "list_actions" }
   | { action: "invoke_action"; action_name: string; window?: string | null };
+
+// ── Claude remote (okena-core claude_remote.rs) ────────────────────────────
+
+export interface ApiClaudeSession {
+  terminal_id: string;
+  session_id?: string;
+  has_transcript: boolean;
+  hooks_attached: boolean;
+  channel_attached: boolean;
+  /** Absent when unknown. */
+  busy?: boolean;
+  queued_prompts: number;
+  /** Oldest first. */
+  dialogs: ApiClaudeDialog[];
+  /** Pull requests the session created or touched, newest first. Absent from older servers. */
+  pr_links?: ApiClaudePrLink[];
+}
+
+export interface ApiClaudePrLink {
+  number: number;
+  /** Always `https://`. */
+  url: string;
+  /** `owner/repo`. */
+  repository: string;
+  /** RFC 3339. */
+  last_seen_at: string;
+}
+
+export interface ApiClaudeDialog {
+  id: string;
+  tool_name: string;
+  tool_input: JsonValue;
+  permission_suggestions: JsonValue[];
+  created_at_ms: number;
+}
+
+// serde(tag = "decision", rename_all = "snake_case")
+export type ApiClaudeDecision =
+  | { decision: "allow"; always?: boolean }
+  | { decision: "deny"; message?: string }
+  | { decision: "answer"; answers: Record<string, string> };
+
+export interface ApiClaudePromptRequest {
+  text: string;
+}
+
+// serde(rename_all = "snake_case")
+export type ApiClaudePromptDelivery = "channel" | "pty" | "queued";
+
+export interface ApiClaudePromptResponse {
+  delivery: ApiClaudePromptDelivery;
+}
+
+export interface ApiClaudeTranscriptPage {
+  session_id?: string;
+  entries: ApiClaudeEntry[];
+  cursor: number;
+  reset: boolean;
+}
+
+// serde(rename_all = "snake_case")
+export type ApiClaudePromptOrigin = "terminal" | "channel";
+
+// serde(tag = "kind", rename_all = "snake_case")
+/** `timestamp`: when Claude recorded the entry (RFC 3339, UTC). */
+export type ApiClaudeEntry = { uuid: string; timestamp?: string | null } & (
+  | { kind: "user"; text: string; origin: ApiClaudePromptOrigin }
+  | { kind: "assistant"; text: string }
+  | { kind: "tool_use"; tool_use_id: string; name: string; summary: string }
+  | { kind: "tool_result"; tool_use_id: string; text: string; is_error: boolean }
+);
 
 export interface PairRequest {
   code: string;

@@ -4,7 +4,7 @@
 
 # Okena
 
-A fast, native terminal multiplexer built in Rust with [GPUI](https://github.com/zed-industries/zed/tree/main/crates/gpui) (the UI framework from Zed editor).
+A fast, native terminal multiplexer built in Rust with [GPUI Fast](https://github.com/longbridge/gpui-fast), a retained-mode build of [GPUI](https://github.com/zed-industries/zed/tree/main/crates/gpui) (the UI framework from Zed editor).
 Tabs, splits, detachable windows, command palette, and automatic workspace restore.
 
 ## Installation
@@ -59,7 +59,7 @@ This fork publishes its own releases from [`n1rna/okena`](https://github.com/n1r
 - **Bracketed paste mode** - Proper multi-line paste handling with escape sequence injection protection
 - **Image paste** - Paste clipboard images (PrintScreen, Snipping Tool, browser "Copy image") into TUIs like Claude Code. On Windows in a WSL terminal this needs `wl-clipboard` installed inside the distro (`sudo apt install wl-clipboard`) so the image is forwarded to WSL's clipboard and attached as `[Image #N]`; without it, the bracketed paste falls back to a `/tmp/...` file-path reference
 - **Shift+Enter** - Send literal newline for multi-line input (useful for Claude Code, Python, etc.)
-- **Configurable scrollback** - 100 to 100,000 lines
+- **Configurable scrollback** - 100 to 20,000 lines
 - **Cursor blink** - Toggleable cursor blinking
 - **Bell notification** - Visual indicator when a terminal rings the bell
 - **Per-terminal shell selection** - Choose a different shell for each terminal
@@ -129,7 +129,8 @@ This fork publishes its own releases from [`n1rna/okena`](https://github.com/n1r
 
 ### Auto-Update
 - **Built-in updater** - Background update checks via GitHub Releases
-- **Version rollback** - Reinstall an older stable release from Settings or `okena update revert`
+- **Update channels** - Choose Release (the default) or Nightly in Settings → Auto Update. Okena downloads the selected build and waits for you to install and restart. To return from a nightly, choose Release and confirm the stable version.
+- **Version history** - Reinstall an earlier stable release in Settings or with `okena update revert`. On the Nightly channel the list also holds nightly builds and newer stable releases, ordered by publication date, and installing a stable release keeps you on Nightly
 - **Config checkpoints** - Restore the matching pre-upgrade config by default, with an explicit keep-current opt-out
 - **SHA256 verification** - Downloaded updates are cryptographically verified
 - **Homebrew-aware** - Skips self-update when installed via Homebrew
@@ -298,6 +299,16 @@ what CI does, so that a green run proves what it claims.
 See [docs/reference/testing.md](docs/reference/testing.md) for test selection
 rules and the GPUI test harness.
 
+### Developing Okena inside Okena
+
+Started from inside an Okena pane, the GUI starts a detached copy of itself and
+exits, so it does not inherit that pane's session, stdio and environment. To keep
+it attached while developing Okena inside Okena (log on stderr, Ctrl-C stops it):
+
+```bash
+OKENA_ATTACH=1 cargo run
+```
+
 ## Keyboard Shortcuts
 
 | Action | macOS | Linux/Windows |
@@ -347,7 +358,7 @@ Settings are stored in the platform's config directory (macOS: `~/Library/Applic
 
 ## Dependencies
 
-- **GPUI** + **gpui-component** - UI framework
+- **GPUI Fast** + **GPUI Kit** - UI framework
 - **alacritty_terminal** - Terminal emulation
 - **portable-pty** - PTY management
 - **smol** - Async runtime

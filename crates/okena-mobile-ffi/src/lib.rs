@@ -26,20 +26,32 @@
 #![cfg_attr(not(test), warn(clippy::unwrap_used, clippy::expect_used))]
 
 mod api;
+mod claude;
 mod client;
+mod logging;
+pub mod render;
+mod text_export;
 mod types;
+mod upload;
+mod usage;
 
 use okena_core::api::ActionRequest;
 use okena_core::keys::SpecialKey;
 use okena_core::theme::DARK_THEME;
 use okena_core::types::{DiffMode, SplitDirection};
 use okena_transport::client::{WsClientMessage, collect_state_terminal_ids};
+use std::collections::HashMap;
 
 use crate::client::manager::ConnectionManager;
 
 pub use types::{
     CellData, ConnectionStatus, CursorShape, CursorState, FolderInfo, FullscreenInfo, ProjectInfo,
-    ScrollInfo, SelectionBounds, ServiceInfo, SpaceInfo,
+    ScrollInfo, SelectionBounds, ServiceInfo, SpaceInfo, TerminalActivity, TrafficInfo,
+};
+pub use usage::{
+    ExtraUsageInfo, PoolAccountInfo, PoolAmountInfo, PoolInfo, PoolNonstopInfo, PoolPaceInfo,
+    PoolTodayInfo, ProviderUsageInfo, ResetCreditInfo, ResetCreditsInfo, UsageCreditsInfo,
+    UsageInfo, UsagePointInfo, UsageWindowInfo,
 };
 
 uniffi::setup_scaffolding!();
@@ -49,7 +61,55 @@ uniffi::setup_scaffolding!();
 /// Initialize the app. Must be called once at startup before any other fn.
 #[uniffi::export]
 pub fn init_app() {
+    logging::init();
     ConnectionManager::init();
+}
+
+/// The app returned to the foreground: resume reconnect attempts and retry
+/// every connection now with a fresh attempt budget (an established session
+/// gets a quick liveness probe instead).
+#[uniffi::export]
+pub fn on_app_foreground() {
+    ConnectionManager::get().on_app_foreground();
+}
+
+/// The app went to the background: pause reconnect attempts until
+/// [`on_app_foreground`]. Established sessions are left running.
+#[uniffi::export]
+pub fn on_app_background() {
+    ConnectionManager::get().on_app_background();
+}
+
+/// Stream PTY output only for `terminal_ids`, the terminals on screen; an
+/// empty list streams nothing (dashboard, background). A connection starts
+/// with nothing streamed. A terminal that comes back on screen gets a fresh
+/// snapshot from the server.
+#[uniffi::export]
+pub fn set_streamed_terminals(conn_id: String, terminal_ids: Vec<String>) {
+    ConnectionManager::get().set_streamed_terminals(&conn_id, terminal_ids);
+}
+
+/// The app went to (`true`) or left (`false`) the background. Call on every
+/// change, also while the Android connection service runs: in the background
+/// no workspace state is fetched, and a changed state is fetched once on return.
+#[uniffi::export]
+pub fn set_app_in_background(background: bool) {
+    ConnectionManager::get().set_app_in_background(background);
+}
+
+/// Payload bytes a connection has received since it was created, by kind.
+#[uniffi::export]
+pub fn get_traffic_stats(conn_id: String) -> Option<TrafficInfo> {
+    ConnectionManager::get()
+        .traffic_stats(&conn_id)
+        .map(Into::into)
+}
+
+/// Retry one connection now ("Retry now" in the UI): skips the backoff and
+/// resets the attempt budget, keeping terminals and cached state.
+#[uniffi::export]
+pub fn reconnect_now(conn_id: String) {
+    ConnectionManager::get().reconnect_now(&conn_id);
 }
 
 /// Connect to an Okena remote server. Returns a connection ID.
@@ -107,9 +167,8 @@ pub fn disconnect(conn_id: String) {
 /// Get current connection status.
 #[uniffi::export]
 pub fn connection_status(conn_id: String) -> ConnectionStatus {
-    // Delegate to the native api fn, which already maps okena-core's status
-    // (collapsing `Reconnecting` into `Connecting`) into its own enum; we then
-    // convert that into our uniffi enum.
+    // Delegate to the native api fn, which maps okena-transport's status into
+    // its own enum; we then convert that into our uniffi enum.
     crate::api::connection::connection_status(conn_id).into()
 }
 
@@ -219,9 +278,12 @@ pub fn get_cursor(conn_id: String, terminal_id: String) -> CursorState {
 }
 
 /// Send text input to a terminal. Synchronous: only enqueues a WS message.
+/// Like every desktop input path, typing snaps the view back to the bottom.
 #[uniffi::export]
 pub fn send_text(conn_id: String, terminal_id: String, text: String) {
-    ConnectionManager::get().send_ws_message(
+    let mgr = ConnectionManager::get();
+    mgr.with_terminal(&conn_id, &terminal_id, |holder| holder.scroll_to_bottom());
+    mgr.send_ws_message(
         &conn_id,
         WsClientMessage::SendInput {
             terminal_id,
@@ -255,6 +317,31 @@ pub fn scroll(conn_id: String, terminal_id: String, delta: i32) {
     mgr.with_terminal(&conn_id, &terminal_id, |holder| {
         holder.scroll(delta);
     });
+}
+
+/// Scroll gesture of `lines` notches at visual cell `col`/`row` (positive = up).
+///
+/// Mirrors the desktop `TerminalContent::handle_scroll`: when the app enabled
+/// mouse reporting (vim, less with mouse, tmux `mouse on`, agent TUIs) the
+/// notches go to the PTY as wheel events; otherwise the local scrollback moves.
+#[uniffi::export]
+pub fn scroll_wheel(conn_id: String, terminal_id: String, lines: i32, col: u16, row: u16) {
+    if lines == 0 {
+        return;
+    }
+    let mgr = ConnectionManager::get();
+    let wheel = mgr
+        .with_terminal(&conn_id, &terminal_id, |holder| {
+            let wheel = holder.mouse_wheel_input(lines > 0, col, row, lines.unsigned_abs());
+            if wheel.is_none() {
+                holder.scroll(lines);
+            }
+            wheel
+        })
+        .flatten();
+    if let Some(data) = wheel {
+        mgr.send_ws_message(&conn_id, WsClientMessage::SendInput { terminal_id, data });
+    }
 }
 
 /// Get scroll info: total lines, visible lines, display offset.
@@ -350,6 +437,24 @@ pub fn get_projects(conn_id: String) -> Vec<ProjectInfo> {
         .collect()
 }
 
+/// Activity signals of every mirrored terminal of a connection (unseen bell /
+/// notification, time since the last live output). One call per state poll
+/// feeds the project list's activity ordering.
+#[uniffi::export]
+pub fn get_terminal_activity(conn_id: String) -> Vec<TerminalActivity> {
+    ConnectionManager::get()
+        .terminal_activity(&conn_id)
+        .into_iter()
+        .map(|(terminal_id, activity)| TerminalActivity::new(terminal_id, activity))
+        .collect()
+}
+
+/// The user viewed a terminal: clear its unseen bell and notification.
+#[uniffi::export]
+pub fn mark_terminal_seen(conn_id: String, terminal_id: String) {
+    ConnectionManager::get().with_terminal(&conn_id, &terminal_id, |holder| holder.mark_seen());
+}
+
 /// Get the focused project ID from the cached remote state.
 #[uniffi::export]
 pub fn get_focused_project_id(conn_id: String) -> Option<String> {
@@ -414,6 +519,57 @@ pub fn is_dirty(conn_id: String, terminal_id: String) -> bool {
         .unwrap_or(false)
 }
 
+/// Consume the dirty flag: true once per batch of changes (output, resize,
+/// scroll, selection). The render loop polls this so idle panes stop repainting.
+#[uniffi::export]
+pub fn take_dirty(conn_id: String, terminal_id: String) -> bool {
+    let mgr = ConnectionManager::get();
+    mgr.with_terminal(&conn_id, &terminal_id, |holder| holder.take_dirty())
+        .unwrap_or(false)
+}
+
+// ── Agent usage ─────────────────────────────────────────────────────
+
+/// Latest Claude Code / Codex / Grok usage snapshot the server pushed
+/// (`usage_changed`). `None` until the first push (or for a daemon that
+/// predates the usage API).
+#[uniffi::export]
+pub fn get_usage(conn_id: String) -> Option<UsageInfo> {
+    ConnectionManager::get()
+        .get_usage(&conn_id)
+        .map(|usage| UsageInfo::from(&usage))
+}
+
+/// Changes whenever the stored usage snapshot changes; `0` before the first
+/// one. Lets the state poll call [`get_usage`] (history-heavy) only on change.
+#[uniffi::export]
+pub fn get_usage_revision(conn_id: String) -> u32 {
+    ConnectionManager::get().usage_revision(&conn_id)
+}
+
+/// Ask the daemon to refetch usage now. `provider` is `"claude"`, `"codex"`,
+/// `"grok"` or `None` for every enabled provider. The daemon throttles to one attempt
+/// per provider per 60 s; the fresh snapshot arrives via `usage_changed`.
+/// Resolves to whether a fetch is now running for the requested provider(s)
+/// (`false` when throttled), so the UI can end its spinner right away.
+#[uniffi::export(async_runtime = "tokio")]
+pub async fn request_usage_refresh(
+    conn_id: String,
+    provider: Option<String>,
+) -> Result<bool, MobileFfiError> {
+    let provider = match provider.as_deref() {
+        None => None,
+        Some(name) => Some(
+            usage::parse_provider(name).ok_or_else(|| MobileFfiError::Action {
+                message: format!("Unknown usage provider: {name}"),
+            })?,
+        ),
+    };
+    Ok(ConnectionManager::get()
+        .request_usage_refresh(&conn_id, provider)
+        .await?)
+}
+
 /// Get all terminal IDs from the cached remote state (flat list).
 #[uniffi::export]
 pub fn get_all_terminal_ids(conn_id: String) -> Vec<String> {
@@ -422,6 +578,26 @@ pub fn get_all_terminal_ids(conn_id: String) -> Vec<String> {
         Some(state) => collect_state_terminal_ids(&state),
         None => Vec::new(),
     }
+}
+
+/// Open Claude dialogs per terminal id, from the cached remote state.
+/// Terminals without an open dialog are absent.
+#[uniffi::export]
+pub fn get_claude_dialog_counts(conn_id: String) -> HashMap<String, u32> {
+    ConnectionManager::get()
+        .get_state(&conn_id)
+        .map(|state| state.claude_dialogs)
+        .unwrap_or_default()
+}
+
+/// Terminals whose `claude` is connected to Claude remote, from the cached
+/// remote state.
+#[uniffi::export]
+pub fn get_claude_sessions(conn_id: String) -> Vec<String> {
+    ConnectionManager::get()
+        .get_state(&conn_id)
+        .map(|state| state.claude_sessions)
+        .unwrap_or_default()
 }
 
 /// Send a special key (e.g. `"Enter"`, `"CtrlC"`, `"ArrowUp"`) to a terminal.
@@ -440,7 +616,9 @@ pub fn send_special_key(
             message: format!("Unknown special key: {key}"),
         })?;
     let bytes = special_key.to_bytes();
-    ConnectionManager::get().send_ws_message(
+    let mgr = ConnectionManager::get();
+    mgr.with_terminal(&conn_id, &terminal_id, |holder| holder.scroll_to_bottom());
+    mgr.send_ws_message(
         &conn_id,
         WsClientMessage::SendInput {
             terminal_id,
@@ -500,7 +678,14 @@ pub async fn activate_space(conn_id: String, space_id: String) -> Result<(), Mob
 /// Create a new terminal in the given project.
 #[uniffi::export(async_runtime = "tokio")]
 pub async fn create_terminal(conn_id: String, project_id: String) -> Result<(), MobileFfiError> {
-    send_mobile_action(&conn_id, ActionRequest::CreateTerminal { project_id }).await
+    send_mobile_action(
+        &conn_id,
+        ActionRequest::CreateTerminal {
+            start_page: false,
+            project_id,
+        },
+    )
+    .await
 }
 
 /// Close a terminal in the given project.
@@ -610,6 +795,7 @@ pub async fn split_terminal(
     send_mobile_action(
         &conn_id,
         ActionRequest::SplitTerminal {
+            start_page: false,
             project_id,
             path: path.into_iter().map(|v| v as usize).collect(),
             direction: dir,
@@ -640,7 +826,13 @@ pub async fn run_command(
 #[uniffi::export(async_runtime = "tokio")]
 pub async fn read_content(conn_id: String, terminal_id: String) -> Result<String, MobileFfiError> {
     Ok(ConnectionManager::get()
-        .send_action_with_response(&conn_id, ActionRequest::ReadContent { terminal_id })
+        .send_action_with_response(
+            &conn_id,
+            ActionRequest::ReadContent {
+                terminal_id,
+                scrollback: None,
+            },
+        )
         .await?)
 }
 
@@ -800,7 +992,16 @@ pub async fn add_project(
     name: String,
     path: String,
 ) -> Result<(), MobileFfiError> {
-    send_mobile_action(&conn_id, ActionRequest::AddProject { name, path }).await
+    send_mobile_action(
+        &conn_id,
+        ActionRequest::AddProject {
+            start_page: false,
+            name,
+            path,
+            nest_worktree: false,
+        },
+    )
+    .await
 }
 
 /// Set project color (named color, e.g. "blue"; unknown → default).
@@ -892,6 +1093,7 @@ pub async fn add_tab(
     send_mobile_action(
         &conn_id,
         ActionRequest::AddTab {
+            start_page: false,
             project_id,
             path: path.into_iter().map(|v| v as usize).collect(),
             in_group,
@@ -990,4 +1192,78 @@ pub async fn move_pane_to(
         },
     )
     .await
+}
+
+// ── File upload (async) ─────────────────────────────────────────────
+
+/// Upload a file picked on the phone (a plain filesystem path, at most
+/// 64 MiB) to the server host and return its path there.
+#[uniffi::export(async_runtime = "tokio")]
+pub async fn upload_file(conn_id: String, local_path: String) -> Result<String, MobileFfiError> {
+    upload::upload(&conn_id, &local_path).await
+}
+
+// ── Claude remote (async — return JSON strings) ─────────────────────
+
+/// The Claude session in a pane, as JSON `ApiClaudeSession`.
+#[uniffi::export(async_runtime = "tokio")]
+pub async fn claude_get_session(
+    conn_id: String,
+    terminal_id: String,
+) -> Result<String, MobileFfiError> {
+    claude::get_session(&conn_id, &terminal_id).await
+}
+
+/// One transcript page, the server's JSON `ApiClaudeTranscriptPage` forwarded
+/// unchanged (entry kinds are left to the RN parser). Cursor 0 asks for
+/// the first page; pass back the previous page's `cursor` and `session_id` to
+/// get only newer entries. `agent_id` reads that subagent's transcript.
+#[uniffi::export(async_runtime = "tokio")]
+pub async fn claude_get_transcript(
+    conn_id: String,
+    terminal_id: String,
+    cursor: u64,
+    session_id: Option<String>,
+    agent_id: Option<String>,
+) -> Result<String, MobileFfiError> {
+    claude::get_transcript(
+        &conn_id,
+        &terminal_id,
+        cursor,
+        session_id.as_deref(),
+        agent_id.as_deref(),
+    )
+    .await
+}
+
+/// The subagents of the pane's session, as JSON `ApiClaudeSubagentList`.
+#[uniffi::export(async_runtime = "tokio")]
+pub async fn claude_get_subagents(
+    conn_id: String,
+    terminal_id: String,
+) -> Result<String, MobileFfiError> {
+    claude::get_subagents(&conn_id, &terminal_id).await
+}
+
+/// Send a prompt to Claude, as JSON `ApiClaudePromptResponse`. An undeliverable
+/// or empty prompt fails with the server's reason.
+#[uniffi::export(async_runtime = "tokio")]
+pub async fn claude_send_prompt(
+    conn_id: String,
+    terminal_id: String,
+    text: String,
+) -> Result<String, MobileFfiError> {
+    claude::send_prompt(&conn_id, &terminal_id, text).await
+}
+
+/// Answer an open dialog. `decision_json` is an `ApiClaudeDecision`. A dialog
+/// that is no longer open fails with the message "dialog already answered".
+#[uniffi::export(async_runtime = "tokio")]
+pub async fn claude_answer_dialog(
+    conn_id: String,
+    terminal_id: String,
+    dialog_id: String,
+    decision_json: String,
+) -> Result<(), MobileFfiError> {
+    claude::answer_dialog(&conn_id, &terminal_id, &dialog_id, &decision_json).await
 }

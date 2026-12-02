@@ -15,12 +15,15 @@ use crate::state::{WindowId, Workspace};
 impl Workspace {
     /// Set focused project (focus mode)
     ///
-    /// This zooms the main view to show only this project.
-    /// Also focuses the first terminal in the project if one exists.
+    /// This zooms `window_id`'s main view to show only this project and its
+    /// worktrees, then focuses the first terminal of the first column the zoom
+    /// shows — the project itself, or its first visible worktree when the
+    /// project is hidden in that window.
     /// If the project has no layout, drills into the first worktree child.
     pub fn set_focused_project(
         &mut self,
         focus_manager: &mut FocusManager,
+        window_id: WindowId,
         project_id: Option<String>,
         cx: &mut impl WorkspaceCx,
     ) {
@@ -30,9 +33,13 @@ impl Workspace {
         // Set the focused project via FocusManager (controls main view zoom)
         focus_manager.set_focused_project_id(project_id.clone());
 
-        // Focus the first terminal in the project
         if let Some(ref pid) = project_id {
-            self.focus_first_terminal_in(focus_manager, pid);
+            let first_shown = self
+                .visible_projects(window_id, Some(pid), false)
+                .first()
+                .map(|p| p.id.clone())
+                .unwrap_or_else(|| pid.clone());
+            self.focus_first_terminal_in(focus_manager, &first_shown);
         }
 
         cx.notify();
@@ -163,6 +170,7 @@ impl Workspace {
 
         log::info!("layout_path for terminal: {:?}", layout_path);
 
+        let zoom_changed = !focus_manager.is_terminal_fullscreened(&project_id, &terminal_id);
         // Use FocusManager for fullscreen entry (saves current state + sets focused_project_id)
         focus_manager.enter_fullscreen(project_id, layout_path, terminal_id.clone());
 
@@ -172,14 +180,128 @@ impl Workspace {
         );
 
         cx.notify();
+        if zoom_changed {
+            cx.refresh_views();
+        }
     }
 
     /// Exit fullscreen mode
     ///
     /// Restores focus to the previously focused terminal and project view mode.
     pub fn exit_fullscreen(&mut self, focus_manager: &mut FocusManager, cx: &mut impl WorkspaceCx) {
+        let was_fullscreen = focus_manager.has_fullscreen();
         focus_manager.exit_fullscreen();
         cx.notify();
+        if was_fullscreen && !focus_manager.has_fullscreen() {
+            cx.refresh_views();
+        }
+    }
+
+    /// Apply an external fullscreen request once its terminal is in the mirror.
+    /// A newer request, including exiting fullscreen, replaces the pending one.
+    pub fn request_fullscreen(
+        &mut self,
+        focus_manager: &mut FocusManager,
+        window_id: WindowId,
+        project_id: &str,
+        terminal_id: Option<&str>,
+        cx: &mut impl WorkspaceCx,
+    ) {
+        self.remote_sync.take_requested_fullscreen(window_id);
+        if let Some(terminal_id) = terminal_id {
+            self.remote_sync.queue_requested_fullscreen(
+                window_id,
+                okena_core::api::ApiFullscreen {
+                    project_id: project_id.to_owned(),
+                    terminal_id: terminal_id.to_owned(),
+                },
+            );
+            self.apply_requested_fullscreen(focus_manager, window_id, cx);
+        } else {
+            self.exit_fullscreen(focus_manager, cx);
+        }
+    }
+
+    pub(crate) fn apply_requested_fullscreen(
+        &mut self,
+        focus_manager: &mut FocusManager,
+        window_id: WindowId,
+        cx: &mut impl WorkspaceCx,
+    ) {
+        let Some(request) = self.remote_sync.take_requested_fullscreen(window_id) else {
+            return;
+        };
+        if self.data().window(window_id).is_none() {
+            return;
+        }
+        let terminal_known = self
+            .project(&request.project_id)
+            .and_then(|project| project.layout.as_ref())
+            .is_some_and(|layout| layout.find_terminal_path(&request.terminal_id).is_some());
+        if terminal_known {
+            self.set_fullscreen_terminal(
+                focus_manager,
+                request.project_id,
+                request.terminal_id,
+                cx,
+            );
+        } else {
+            self.remote_sync
+                .queue_requested_fullscreen(window_id, request);
+        }
+    }
+
+    /// Focus a requested terminal when its ID reaches this window's layout mirror.
+    /// Optionally reveal its sidebar branch only once the target is present.
+    pub fn request_terminal_focus(
+        &mut self,
+        focus_manager: &mut FocusManager,
+        window_id: WindowId,
+        project_id: String,
+        terminal_id: String,
+        expand_terminal_list: bool,
+        cx: &mut impl WorkspaceCx,
+    ) {
+        self.remote_sync.queue_requested_terminal_focus(
+            window_id,
+            project_id,
+            terminal_id,
+            expand_terminal_list,
+        );
+        self.apply_requested_terminal_focus(focus_manager, window_id, cx);
+    }
+
+    pub(crate) fn apply_requested_terminal_focus(
+        &mut self,
+        focus_manager: &mut FocusManager,
+        window_id: WindowId,
+        cx: &mut impl WorkspaceCx,
+    ) {
+        let Some(request) = self.remote_sync.take_requested_terminal_focus(window_id) else {
+            return;
+        };
+        if self.data().window(window_id).is_none() {
+            return;
+        }
+        let known = self
+            .project(&request.project_id)
+            .and_then(|project| project.layout.as_ref())
+            .is_some_and(|layout| layout.find_terminal_path(&request.terminal_id).is_some());
+        if known {
+            if request.expand_terminal_list {
+                self.expand_terminal_list(window_id, &request.project_id, cx);
+            }
+            self.focus_terminal_by_id(
+                focus_manager,
+                window_id,
+                &request.project_id,
+                &request.terminal_id,
+                cx,
+            );
+        } else {
+            self.remote_sync
+                .retry_requested_terminal_focus(window_id, request);
+        }
     }
 
     /// Set focused terminal (for visual indicator)
@@ -281,6 +403,8 @@ impl Workspace {
             self.notify_data(cx);
             // Reveal: retarget the active zoom/fullscreen onto the target so it
             // is actually visible, then focus it.
+            let zoom_changed = focus_manager.has_fullscreen()
+                && !focus_manager.is_terminal_fullscreened(project_id, terminal_id);
             focus_manager.reveal_terminal(
                 project_id.to_string(),
                 path,
@@ -290,6 +414,9 @@ impl Workspace {
             self.touch_project(project_id);
             self.bump_activity(project_id, cx);
             cx.notify();
+            if zoom_changed {
+                cx.refresh_views();
+            }
         }
     }
 }
@@ -306,6 +433,7 @@ mod gpui_tests {
         WorkspaceData {
             version: 1,
             agent_session_history: Default::default(),
+            dismissed_worktree_paths: Vec::new(),
             projects: vec![],
             project_order: vec![],
             service_panel_heights: HashMap::new(),
@@ -332,6 +460,7 @@ mod gpui_tests {
             path: format!("/tmp/{id}"),
             layout: None,
             terminal_names: HashMap::new(),
+            status: None,
             hidden_terminals: HashMap::new(),
             worktree_info: None,
             worktree_ids: Vec::new(),
@@ -381,7 +510,7 @@ mod gpui_tests {
         fm.focus_terminal("p1".to_string(), Vec::new());
 
         workspace.update(cx, |ws: &mut Workspace, cx| {
-            ws.set_focused_project(&mut fm, Some("p2".to_string()), cx);
+            ws.set_focused_project(&mut fm, WindowId::Main, Some("p2".to_string()), cx);
         });
 
         let focused = fm.focused_terminal_state().expect("focus is anchored");
@@ -400,7 +529,7 @@ mod gpui_tests {
         fm.focus_terminal("p1".to_string(), Vec::new());
 
         workspace.update(cx, |ws: &mut Workspace, cx| {
-            ws.set_focused_project(&mut fm, Some("ghost".to_string()), cx);
+            ws.set_focused_project(&mut fm, WindowId::Main, Some("ghost".to_string()), cx);
         });
 
         assert_eq!(
@@ -547,7 +676,9 @@ mod gpui_tests {
 mod jump_gpui_tests {
     use crate::focus::FocusManager;
     use crate::settings::HooksConfig;
-    use crate::state::{LayoutNode, ProjectData, WindowId, WindowState, Workspace, WorkspaceData};
+    use crate::state::{
+        LayoutNode, ProjectData, WindowId, WindowState, Workspace, WorkspaceData, WorktreeMetadata,
+    };
     use gpui::AppContext as _;
     use okena_core::theme::FolderColor;
     use okena_terminal::shell_config::ShellType;
@@ -560,15 +691,16 @@ mod jump_gpui_tests {
             path: "/tmp/test".to_string(),
             layout: Some(LayoutNode::Terminal {
                 terminal_id: Some(terminal_id.to_string()),
+                start_page: None,
                 pending_agent_resume: None,
                 minimized: false,
                 detached: false,
                 shell_type: ShellType::Default,
                 zoom_level: 1.0,
-                show_name_when_inactive: false,
                 agent: false,
             }),
             terminal_names: HashMap::new(),
+            status: None,
             hidden_terminals: HashMap::new(),
             worktree_info: None,
             worktree_ids: Vec::new(),
@@ -607,6 +739,7 @@ mod jump_gpui_tests {
         WorkspaceData {
             version: 1,
             agent_session_history: Default::default(),
+            dismissed_worktree_paths: Vec::new(),
             projects: vec![project("p1", "t1"), project("p2", "t2")],
             project_order: vec!["p1".to_string(), "p2".to_string()],
             folders: Vec::new(),
@@ -662,6 +795,180 @@ mod jump_gpui_tests {
         );
     }
 
+    /// `p1` with worktree child `w1`, plus an unrelated `p2`.
+    fn workspace_with_worktree() -> WorkspaceData {
+        let mut parent = project("p1", "t1");
+        parent.worktree_ids = vec!["w1".to_string()];
+        let mut child = project("w1", "tw");
+        child.worktree_info = Some(WorktreeMetadata {
+            parent_project_id: "p1".to_string(),
+            color_override: None,
+            custom_name: false,
+            main_repo_path: "/tmp/test".to_string(),
+            worktree_path: "/tmp/w1".to_string(),
+            branch_name: String::new(),
+        });
+        WorkspaceData {
+            projects: vec![parent, child, project("p2", "t2")],
+            project_order: vec!["p1".to_string(), "w1".to_string(), "p2".to_string()],
+            ..workspace_data(&[])
+        }
+    }
+
+    #[gpui::test]
+    fn requested_terminal_focus_reveals_only_its_window_when_enabled(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        for expand in [false, true] {
+            let mut data = workspace_with_worktree();
+            data.folders.push(crate::state::FolderData {
+                space_id: okena_core::spaces::DEFAULT_SPACE_ID.to_string(),
+                id: "folder".into(),
+                name: "Folder".into(),
+                project_ids: vec!["p1".into()],
+                folder_color: FolderColor::default(),
+            });
+            data.project_order = vec!["folder".into(), "p2".into()];
+            data.main_window
+                .folder_collapsed
+                .insert("folder".into(), true);
+            data.main_window
+                .sidebar_tree
+                .collapsed_worktrees
+                .insert("p1".into());
+            data.main_window
+                .sidebar_tree
+                .collapsed_terminals
+                .insert("w1".into());
+            let original = data.main_window.clone();
+            let extra = WindowState {
+                sidebar_tree: original.sidebar_tree.clone(),
+                folder_collapsed: original.folder_collapsed.clone(),
+                ..WindowState::default()
+            };
+            let target = WindowId::Extra(extra.id);
+            data.extra_windows.push(extra);
+            let workspace = cx.new(|_| Workspace::new(data));
+            let mut fm = FocusManager::new();
+
+            workspace.update(cx, |ws, cx| {
+                ws.request_terminal_focus(&mut fm, target, "w1".into(), "tw".into(), expand, cx);
+                let window = ws.data().window(target).unwrap();
+                assert_eq!(window.sidebar_tree.expanded_projects.contains("w1"), expand);
+                assert_eq!(
+                    window.sidebar_tree.collapsed_terminals.contains("w1"),
+                    !expand
+                );
+                assert_eq!(
+                    window.sidebar_tree.collapsed_worktrees.contains("p1"),
+                    !expand
+                );
+                assert_eq!(window.folder_collapsed.contains_key("folder"), !expand);
+                assert_eq!(ws.data().main_window.sidebar_tree, original.sidebar_tree);
+                assert_eq!(
+                    ws.data().main_window.folder_collapsed,
+                    original.folder_collapsed
+                );
+            });
+            assert_eq!(
+                fm.focused_terminal_state().map(|f| f.project_id).as_deref(),
+                Some("w1")
+            );
+        }
+    }
+
+    #[gpui::test]
+    fn ordinary_terminal_navigation_keeps_the_sidebar_collapsed(cx: &mut gpui::TestAppContext) {
+        let mut data = workspace_data(&[]);
+        data.main_window
+            .sidebar_tree
+            .collapsed_terminals
+            .insert("p2".into());
+        let original = data.main_window.sidebar_tree.clone();
+        let workspace = cx.new(|_| Workspace::new(data));
+        let mut fm = FocusManager::new();
+        workspace.update(cx, |ws, cx| {
+            ws.focus_terminal_by_id(&mut fm, WindowId::Main, "p2", "t2", cx);
+            assert_eq!(ws.data().main_window.sidebar_tree, original);
+        });
+        assert_eq!(
+            fm.focused_terminal_state().map(|f| f.project_id).as_deref(),
+            Some("p2")
+        );
+    }
+
+    #[gpui::test]
+    fn jumping_to_a_worktree_child_keeps_the_parent_zoom(cx: &mut gpui::TestAppContext) {
+        // Zoomed into p1, which also shows its worktree child w1. Focus landing
+        // on w1 (e.g. on a sibling after closing a tab) must keep the grouped
+        // view rather than narrow the zoom to w1 alone.
+        let workspace = cx.new(|_cx| Workspace::new(workspace_with_worktree()));
+        let mut fm = FocusManager::new();
+        fm.set_focused_project_id(Some("p1".to_string()));
+
+        workspace.update(cx, |ws: &mut Workspace, cx| {
+            ws.focus_terminal_by_id(&mut fm, WindowId::Main, "w1", "tw", cx);
+        });
+
+        assert_eq!(fm.focused_project_id().map(String::as_str), Some("p1"));
+        assert!(!fm.is_focus_individual());
+        assert_eq!(
+            fm.focused_terminal_state().map(|s| s.project_id).as_deref(),
+            Some("w1")
+        );
+    }
+
+    #[gpui::test]
+    fn jumping_to_a_worktree_child_leaves_an_individual_zoom(cx: &mut gpui::TestAppContext) {
+        // An individual zoom on p1 hides w1, so reaching w1 has to move the zoom.
+        let workspace = cx.new(|_cx| Workspace::new(workspace_with_worktree()));
+        let mut fm = FocusManager::new();
+        fm.set_focused_project_id_individual(Some("p1".to_string()));
+
+        workspace.update(cx, |ws: &mut Workspace, cx| {
+            ws.focus_terminal_by_id(&mut fm, WindowId::Main, "w1", "tw", cx);
+        });
+
+        assert_eq!(fm.focused_project_id().map(String::as_str), Some("w1"));
+        assert!(!fm.is_focus_individual());
+    }
+
+    #[gpui::test]
+    fn jumping_from_a_worktree_child_zoom_to_its_parent_follows_it(cx: &mut gpui::TestAppContext) {
+        // A zoomed worktree child shows only itself, so its parent is off screen.
+        let workspace = cx.new(|_cx| Workspace::new(workspace_with_worktree()));
+        let mut fm = FocusManager::new();
+        fm.set_focused_project_id(Some("w1".to_string()));
+
+        workspace.update(cx, |ws: &mut Workspace, cx| {
+            ws.focus_terminal_by_id(&mut fm, WindowId::Main, "p1", "t1", cx);
+        });
+
+        assert_eq!(fm.focused_project_id().map(String::as_str), Some("p1"));
+        assert!(!fm.is_focus_individual());
+        assert_eq!(
+            fm.focused_terminal_state().map(|s| s.project_id).as_deref(),
+            Some("p1")
+        );
+    }
+
+    #[gpui::test]
+    fn jumping_from_a_zoom_to_another_project_follows_it(cx: &mut gpui::TestAppContext) {
+        let workspace = cx.new(|_cx| Workspace::new(workspace_with_worktree()));
+        let mut fm = FocusManager::new();
+        fm.set_focused_project_id(Some("p1".to_string()));
+
+        workspace.update(cx, |ws: &mut Workspace, cx| {
+            ws.focus_terminal_by_id(&mut fm, WindowId::Main, "p2", "t2", cx);
+        });
+
+        assert_eq!(fm.focused_project_id().map(String::as_str), Some("p2"));
+        assert_eq!(
+            fm.focused_terminal_state().map(|s| s.project_id).as_deref(),
+            Some("p2")
+        );
+    }
+
     #[gpui::test]
     fn jumping_out_of_fullscreen_stays_fullscreen(cx: &mut gpui::TestAppContext) {
         // The regression this pins: callers used to zoom to the target project
@@ -681,6 +988,26 @@ mod jump_gpui_tests {
             fm.fullscreen_state(),
             Some(("p2", "t2")),
             "fullscreen follows the jump onto the target pane"
+        );
+    }
+
+    #[gpui::test]
+    fn focusing_a_hidden_parent_lands_on_its_first_visible_worktree(cx: &mut gpui::TestAppContext) {
+        // The zoom leaves out the hidden parent, so focus must not stay on a
+        // pane the window no longer renders.
+        let mut data = workspace_with_worktree();
+        data.main_window.hidden_project_ids.insert("p1".to_string());
+        let workspace = cx.new(|_cx| Workspace::new(data));
+        let mut fm = FocusManager::new();
+
+        workspace.update(cx, |ws: &mut Workspace, cx| {
+            ws.set_focused_project(&mut fm, WindowId::Main, Some("p1".to_string()), cx);
+        });
+
+        assert_eq!(fm.focused_project_id().map(String::as_str), Some("p1"));
+        assert_eq!(
+            fm.focused_terminal_state().map(|s| s.project_id).as_deref(),
+            Some("w1")
         );
     }
 }

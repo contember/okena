@@ -133,6 +133,207 @@ pub fn cli_state() -> i32 {
     }
 }
 
+/// `okena usage [--json]`
+pub fn cli_usage(json_mode: bool) -> i32 {
+    let token = match ensure_token() {
+        Ok(t) => t,
+        Err(e) => {
+            eprintln!("{e}");
+            return 1;
+        }
+    };
+    let body = match api_get("/v1/usage", &token) {
+        Ok(body) => body,
+        Err(e) => {
+            eprintln!("{e}");
+            return 1;
+        }
+    };
+    if json_mode {
+        println!("{body}");
+        return 0;
+    }
+    let usage: okena_core::api::ApiUsage = match serde_json::from_str(&body) {
+        Ok(usage) => usage,
+        Err(e) => {
+            eprintln!("Invalid usage response: {e}");
+            return 1;
+        }
+    };
+    let now_ms = (okena_agent_usage::now_epoch() * 1000.0) as i64;
+    for line in usage_lines(&usage, now_ms) {
+        println!("{line}");
+    }
+    0
+}
+
+/// `okena ai accounts [--json]`
+pub fn cli_ai_accounts(json_mode: bool) -> i32 {
+    let token = match ensure_token() {
+        Ok(t) => t,
+        Err(e) => {
+            eprintln!("{e}");
+            return 1;
+        }
+    };
+    let request = okena_core::api::ActionRequest::AiProxy {
+        request: okena_core::ai_proxy::AiProxyCommand::Status,
+    };
+    let body = match serde_json::to_string(&request) {
+        Ok(body) => body,
+        Err(e) => {
+            eprintln!("{e}");
+            return 1;
+        }
+    };
+    let reply = match api_action(&token, &body) {
+        Ok(reply) => reply,
+        Err(e) => {
+            eprintln!("{e}");
+            return action_error_exit_code(&e);
+        }
+    };
+    let state: okena_core::ai_proxy::AiProxyState = match serde_json::from_str(&reply) {
+        Ok(state) => state,
+        Err(e) => {
+            eprintln!("Invalid AI proxy response: {e}");
+            return 1;
+        }
+    };
+    let Some(status) = state.status else {
+        eprintln!(
+            "AI proxy unavailable: {}",
+            state.failure.as_deref().unwrap_or("no status")
+        );
+        return 1;
+    };
+    let now_ms = (okena_agent_usage::now_epoch() * 1000.0) as i64;
+    if json_mode {
+        let accounts: Vec<_> = status
+            .accounts
+            .iter()
+            .map(|account| ai_account_json(account, now_ms))
+            .collect();
+        println!("{}", serde_json::Value::Array(accounts));
+    } else {
+        for account in &status.accounts {
+            println!("{}", ai_account_line(account, now_ms));
+        }
+    }
+    0
+}
+
+fn ai_account_line(account: &okena_core::ai_proxy::AiAccount, now_ms: i64) -> String {
+    let seconds = |ms: Option<i64>| ms.map(|ms| (ms / 1000).to_string()).unwrap_or_default();
+    // Labels are free text: keep each account on one line with its columns.
+    let field = |text: &str| text.replace(['\t', '\n', '\r'], " ");
+    format!(
+        "{}\t{}\t{}\t{}\t{}\t{}",
+        account.id,
+        field(&account.label),
+        field(account.email.as_deref().unwrap_or("")),
+        seconds(account.logged_in_ms),
+        seconds(account.refreshed_ms),
+        account.login_state(now_ms).as_str()
+    )
+}
+
+fn ai_account_json(account: &okena_core::ai_proxy::AiAccount, now_ms: i64) -> serde_json::Value {
+    serde_json::json!({
+        "id": account.id,
+        "label": account.label,
+        "email": account.email,
+        "logged_in_ms": account.logged_in_ms,
+        "refreshed_ms": account.refreshed_ms,
+        "login_age_days": account.login_age_days(now_ms),
+        "state": account.login_state(now_ms).as_str(),
+    })
+}
+
+fn usage_lines(usage: &okena_core::api::ApiUsage, now_ms: i64) -> Vec<String> {
+    let status_name = |status| {
+        serde_json::to_value(status)
+            .ok()
+            .and_then(|v| v.as_str().map(ToOwned::to_owned))
+            .unwrap_or_default()
+    };
+    let mut lines = Vec::new();
+    for provider in &usage.providers {
+        // While a pool is published, the login's own windows are not the
+        // ones its terminals use.
+        if let Some(pool) = &provider.pool {
+            lines.extend(pool_lines(provider.provider, pool, now_ms));
+            continue;
+        }
+        let status = status_name(provider.status);
+        if provider.windows.is_empty() {
+            lines.push(format!(
+                "{}\t{}\t{}",
+                provider.provider.as_str(),
+                status,
+                provider.error.as_deref().unwrap_or("")
+            ));
+            continue;
+        }
+        for window in &provider.windows {
+            let reset = window
+                .reset_at
+                .map(|at| format!("{}", at.round() as i64))
+                .unwrap_or_default();
+            lines.push(format!(
+                "{}\t{}\t{}\t{:.0}\t{}",
+                provider.provider.as_str(),
+                status,
+                window.id,
+                window.used_percent,
+                reset
+            ));
+        }
+    }
+    lines
+}
+
+fn pool_lines(
+    provider: okena_core::api::ApiUsageProvider,
+    pool: &okena_core::api::ApiPool,
+    now_ms: i64,
+) -> Vec<String> {
+    use okena_agent_usage::pool_text;
+    use okena_core::api::ApiUsageWindowKind;
+    let provider = provider.as_str();
+    let mut lines = vec![format!(
+        "{provider}\tpool\ttoday\t{}",
+        pool_text::today(pool.today.left)
+    )];
+    if let Some(nonstop) = pool_text::nonstop(&pool.nonstop, now_ms) {
+        lines.push(format!("{provider}\tpool\tnonstop\t{nonstop}"));
+    }
+    for account in &pool.accounts {
+        let used_percent = |kind| {
+            account
+                .windows
+                .iter()
+                .find(|window| window.kind == kind)
+                .map(|window| format!("{:.0}", window.used_percent))
+                .unwrap_or_default()
+        };
+        let blocked_until = account
+            .blocked_until
+            .map(|at| format!("{}", at.round() as i64))
+            .unwrap_or_default();
+        lines.push(format!(
+            "{provider}\taccount\t{}\t{}\t{}\t{}\t{}\t{}",
+            account.label,
+            account.tier.as_deref().unwrap_or(""),
+            used_percent(ApiUsageWindowKind::FiveHour),
+            used_percent(ApiUsageWindowKind::Weekly),
+            account.blocked.as_deref().unwrap_or(""),
+            blocked_until
+        ));
+    }
+    lines
+}
+
 pub fn cli_action(json: &str) -> i32 {
     if serde_json::from_str::<serde_json::Value>(json).is_err() {
         eprintln!("Invalid JSON: {json}");
@@ -156,7 +357,7 @@ pub fn cli_action(json: &str) -> i32 {
         }
         Err(e) => {
             eprintln!("{e}");
-            1
+            action_error_exit_code(&e)
         }
     }
 }
@@ -451,32 +652,24 @@ pub fn cli_whoami(json_mode: bool) -> i32 {
 
     match fetch_state(&token) {
         Ok(state) => {
-            for project in &state.projects {
-                if has_terminal_id(&project.layout, &terminal_id)
-                    || project.terminal_names.contains_key(&terminal_id)
-                    || project
-                        .services
-                        .iter()
-                        .any(|s| s.terminal_id.as_deref() == Some(&terminal_id))
-                {
-                    if json_mode {
-                        println!(
-                            "{}",
-                            serde_json::json!({
-                                "terminal_id": terminal_id,
-                                "project_id": project.id,
-                                "project_name": project.name,
-                                "project_path": project.path,
-                            })
-                        );
-                    } else {
-                        println!(
-                            "{}\t{}\t{}\t{}",
-                            terminal_id, project.id, project.name, project.path
-                        );
-                    }
-                    return 0;
+            if let Some(project) = resolve::project_of_terminal(&state, &terminal_id) {
+                if json_mode {
+                    println!(
+                        "{}",
+                        serde_json::json!({
+                            "terminal_id": terminal_id,
+                            "project_id": project.id,
+                            "project_name": project.name,
+                            "project_path": project.path,
+                        })
+                    );
+                } else {
+                    println!(
+                        "{}\t{}\t{}\t{}",
+                        terminal_id, project.id, project.name, project.path
+                    );
                 }
+                return 0;
             }
 
             // Terminal not found in any project
@@ -496,23 +689,6 @@ pub fn cli_whoami(json_mode: bool) -> i32 {
             eprintln!("Warning: could not fetch state: {e}");
             0
         }
-    }
-}
-
-/// Check if a layout tree contains a terminal with the given ID.
-fn has_terminal_id(node: &Option<okena_core::api::ApiLayoutNode>, terminal_id: &str) -> bool {
-    use okena_core::api::ApiLayoutNode;
-    match node {
-        None => false,
-        Some(ApiLayoutNode::Terminal {
-            terminal_id: Some(id),
-            ..
-        }) => id == terminal_id,
-        Some(ApiLayoutNode::Terminal { .. }) => false,
-        Some(ApiLayoutNode::Split { children, .. })
-        | Some(ApiLayoutNode::Tabs { children, .. }) => children
-            .iter()
-            .any(|c| has_terminal_id(&Some(c.clone()), terminal_id)),
     }
 }
 
@@ -570,7 +746,7 @@ fn resolve_project_id_in_state(
 /// Fetch state and run a closure that builds an action JSON body, then POST it.
 /// `build` receives the parsed state so it can resolve filters → ids/paths.
 /// Returns the (possibly empty) response body on success.
-fn with_state_post<F>(build: F) -> i32
+pub(crate) fn with_state_post<F>(build: F) -> i32
 where
     F: FnOnce(&StateResponse) -> Result<serde_json::Value, String>,
 {
@@ -599,7 +775,7 @@ where
 }
 
 /// POST an action body and print any non-empty response on stdout.
-fn post_action(token: &str, body: &serde_json::Value) -> i32 {
+pub(crate) fn post_action(token: &str, body: &serde_json::Value) -> i32 {
     match api_action(token, &body.to_string()) {
         Ok(resp) => {
             if !resp.trim().is_empty() {
@@ -609,8 +785,19 @@ fn post_action(token: &str, body: &serde_json::Value) -> i32 {
         }
         Err(e) => {
             eprintln!("{e}");
-            1
+            action_error_exit_code(&e)
         }
+    }
+}
+
+/// 1, or `EXIT_RETRYABLE` when the daemon could not confirm a terminal's
+/// processes stopped (`TEARDOWN_UNVERIFIED`): a retry a few seconds later
+/// usually succeeds.
+fn action_error_exit_code(error: &str) -> i32 {
+    if error.contains(okena_core::api::TEARDOWN_UNVERIFIED) {
+        okena_core::api::EXIT_RETRYABLE
+    } else {
+        1
     }
 }
 
@@ -625,7 +812,7 @@ fn post_action_print_ids(token: &str, body: &serde_json::Value, id_fields: &[&st
         }
         Err(e) => {
             eprintln!("{e}");
-            1
+            action_error_exit_code(&e)
         }
     }
 }
@@ -681,7 +868,7 @@ fn resolve_folder_id(state: &StateResponse, filter: &str) -> Result<String, Stri
 }
 
 /// Validate a color against FolderColor's serde names (all lowercase).
-fn validate_color(color: &str) -> Result<String, String> {
+pub(crate) fn validate_color(color: &str) -> Result<String, String> {
     const COLORS: &[&str] = &[
         "default", "red", "orange", "yellow", "lime", "green", "teal", "cyan", "blue", "indigo",
         "purple", "pink",
@@ -813,6 +1000,7 @@ pub fn cli_ls(json_mode: bool) -> i32 {
                     "name": p.name,
                     "path": p.path,
                     "hidden": !p.show_in_overview,
+                    "status": p.status,
                     "git": p.git_status,
                     "terminals": terminals,
                     "layout": p.layout,
@@ -829,7 +1017,13 @@ pub fn cli_ls(json_mode: bool) -> i32 {
         }
         return 0;
     }
-    render_ls(&state);
+    let board = state
+        .projects
+        .iter()
+        .any(|p| p.status.is_some())
+        .then(|| crate::status::try_fetch_board(&token))
+        .flatten();
+    render_ls(&state, board.as_ref());
     0
 }
 
@@ -864,7 +1058,10 @@ fn short_window_id(id: &str) -> String {
 }
 
 /// Render the human-readable `ls` overview (windows + projects + layout tree).
-fn render_ls(state: &StateResponse) {
+fn render_ls(
+    state: &StateResponse,
+    board: Option<&okena_workspace::settings::StatusBoardSettings>,
+) {
     if !state.windows.is_empty() {
         println!("WINDOWS");
         for w in &state.windows {
@@ -903,6 +1100,12 @@ fn render_ls(state: &StateResponse) {
             header.push_str(&format!(
                 "\t[{} +{} -{}]",
                 branch, git.lines_added, git.lines_removed
+            ));
+        }
+        if let Some(status) = &p.status {
+            header.push_str(&format!(
+                "\tstatus: {}",
+                crate::status::status_label(status, board)
             ));
         }
         if !p.show_in_overview {
@@ -1104,6 +1307,7 @@ pub fn cli_project_add(
     name: Option<&str>,
     hidden: bool,
     folder: Option<&str>,
+    top_level: bool,
     window: Option<&str>,
 ) -> i32 {
     // Canonicalize the path to an absolute path (resolve relative to CWD).
@@ -1129,11 +1333,17 @@ pub fn cli_project_add(
         }
     };
 
-    let body = serde_json::json!({
+    let mut body = serde_json::json!({
         "action": "add_project",
         "name": project_name,
         "path": abs_str,
     });
+    // A worktree row cannot live in a folder, so `--folder` keeps it top-level.
+    // Sent only when on: a daemon older than the field refuses unknown fields,
+    // and `--top-level` must keep working against it.
+    if !top_level && folder.is_none() {
+        body["nest_worktree"] = serde_json::Value::Bool(true);
+    }
     let resp = match api_action(&token, &body.to_string()) {
         Ok(r) => r,
         Err(e) => {
@@ -1150,6 +1360,35 @@ pub fn cli_project_add(
         }
     };
     println!("{project_id}");
+    if let Some(parent_id) = v.get("parent_project_id").and_then(|x| x.as_str()) {
+        let parent = fetch_state(&token)
+            .ok()
+            .and_then(|state| {
+                state
+                    .projects
+                    .iter()
+                    .find(|p| p.id == parent_id)
+                    .map(|p| p.name.clone())
+            })
+            .unwrap_or_else(|| parent_id.to_string());
+        eprintln!(
+            "Added as a worktree of '{parent}'. Pass --top-level to add a linked worktree as its own project."
+        );
+        // The daemon labels a nested worktree by its branch; an explicit name wins.
+        if let Some(name) = name {
+            let rename = serde_json::json!({
+                "action": "rename_project",
+                "project_id": project_id,
+                "name": name,
+            });
+            if let Err(e) = api_action(&token, &rename.to_string()) {
+                eprintln!("Warning: failed to name the worktree: {e}");
+                return 1;
+            }
+        }
+    } else if let Some(reason) = v.get("not_nested").and_then(|x| x.as_str()) {
+        eprintln!("Added as a top-level project: {reason}.");
+    }
     project_add_followups(&token, &project_id, hidden, folder, window)
 }
 
@@ -1380,6 +1619,21 @@ pub fn cli_project_color(project: &str, color: &str) -> i32 {
     })
 }
 
+/// `okena project set-parent <project> (<parent> | --top-level)`
+pub fn cli_project_set_parent(project: &str, parent: Option<&str>) -> i32 {
+    with_state_post(|state| {
+        let p = resolve::resolve_project(state, project)?;
+        let parent_id = parent
+            .map(|parent| resolve::resolve_project(state, parent).map(|p| p.id.clone()))
+            .transpose()?;
+        Ok(serde_json::json!({
+            "action": "set_project_parent",
+            "project_id": p.id,
+            "parent_project_id": parent_id,
+        }))
+    })
+}
+
 /// `okena project focus <project> [--window]`
 pub fn cli_project_focus(project: &str, window: Option<&str>) -> i32 {
     with_state_post(|state| {
@@ -1400,8 +1654,21 @@ pub fn cli_project_focus(project: &str, window: Option<&str>) -> i32 {
 
 // ── Worktrees ────────────────────────────────────────────────────────────────
 
-/// `okena worktree add <project> <branch> [--new-branch]`
-pub fn cli_worktree_add(project: &str, branch: &str, new_branch: bool) -> i32 {
+/// `worktree add` flags beyond the branch and window.
+pub struct WorktreeAddOptions {
+    pub wait: bool,
+    pub layout: Option<okena_core::api::WorktreeLayout>,
+    pub terminal_name: Option<String>,
+}
+
+/// `okena worktree add <project> <branch> [--new-branch] [--wait] [--layout l] [--name n]`
+pub fn cli_worktree_add(
+    project: &str,
+    branch: &str,
+    new_branch: bool,
+    window: Option<&str>,
+    options: WorktreeAddOptions,
+) -> i32 {
     let token = match ensure_token() {
         Ok(t) => t,
         Err(e) => {
@@ -1423,12 +1690,24 @@ pub fn cli_worktree_add(project: &str, branch: &str, new_branch: bool) -> i32 {
             return 1;
         }
     };
-    let body = serde_json::json!({
+    let mut body = serde_json::json!({
         "action": "create_worktree",
         "project_id": p.id,
         "branch": branch,
         "create_branch": new_branch,
+        "layout": options.layout,
+        "terminal_name": options.terminal_name,
+        "wait": options.wait,
     });
+    if let Some(w) = window {
+        match resolve::resolve_window(&state, w) {
+            Ok(win) => body["window"] = serde_json::Value::String(win),
+            Err(e) => {
+                eprintln!("{e}");
+                return 1;
+            }
+        }
+    }
     match api_action(&token, &body.to_string()) {
         Ok(resp) => {
             // Returns {project_id, path, pending} — print project_id and path to
@@ -1437,7 +1716,8 @@ pub fn cli_worktree_add(project: &str, branch: &str, new_branch: bool) -> i32 {
             // exist on disk yet — warn on stderr so a script does not `cd` into it
             // immediately. On a later background failure the row is removed from
             // state (observable via `okena ls` / `okena state`) plus a toast.
-            print_response_ids(&resp, &["project_id", "path"]);
+            // `--wait` gets the ready worktree with its first terminal instead.
+            print_response_ids(&resp, &["project_id", "path", "terminal_id"]);
             let pending = serde_json::from_str::<serde_json::Value>(&resp)
                 .ok()
                 .and_then(|v| v.get("pending").and_then(|p| p.as_bool()))
@@ -1705,13 +1985,48 @@ pub fn cli_term_fullscreen(terminal: &str, off: bool, window: Option<&str>) -> i
     })
 }
 
+// ── Windows ──────────────────────────────────────────────────────────────────
+
+/// `okena window layout <columns|rows|grid> [--min-width N] [--min-height N]`
+///
+/// The tile sizes are app settings, so they are set first; the mode is
+/// per-window presentation the daemon pushes on to the attached desktops.
+pub fn cli_window_layout(
+    mode: okena_core::types::ProjectLayoutMode,
+    min_width: Option<f32>,
+    min_height: Option<f32>,
+    window: Option<&str>,
+) -> i32 {
+    let mut patch = serde_json::Map::new();
+    if let Some(width) = min_width {
+        patch.insert("min_tile_width".into(), width.into());
+    }
+    if let Some(height) = min_height {
+        patch.insert("min_tile_height".into(), height.into());
+    }
+    if !patch.is_empty() {
+        let body = serde_json::json!({ "action": "set_settings", "patch": patch });
+        if let Err(e) = post_action_body(&body) {
+            eprintln!("{e}");
+            return 1;
+        }
+    }
+    with_state_post(|state| {
+        let window = window
+            .map(|w| resolve::resolve_window(state, w))
+            .transpose()?;
+        serde_json::to_value(okena_core::api::ActionRequest::SetProjectLayout { mode, window })
+            .map_err(|e| e.to_string())
+    })
+}
+
 // ── I/O (the agent loop) ─────────────────────────────────────────────────────
 
 /// `okena send <terminal> <text...>`
 pub fn cli_send(terminal: &str, text: &[String]) -> i32 {
     let text = text.join(" ");
     with_state_post(|state| {
-        let (_project_id, terminal_id) = resolve::resolve_terminal(state, terminal)?;
+        let terminal_id = resolve::resolve_terminal_id(state, terminal)?;
         Ok(serde_json::json!({
             "action": "send_text",
             "terminal_id": terminal_id,
@@ -1725,7 +2040,7 @@ pub fn cli_run(terminal: &str, command: &[String], wait: bool, timeout_secs: u64
     let command = command.join(" ");
     if !wait {
         return with_state_post(|state| {
-            let (_project_id, terminal_id) = resolve::resolve_terminal(state, terminal)?;
+            let terminal_id = resolve::resolve_terminal_id(state, terminal)?;
             Ok(serde_json::json!({
                 "action": "run_command",
                 "terminal_id": terminal_id,
@@ -1752,8 +2067,8 @@ pub fn cli_run(terminal: &str, command: &[String], wait: bool, timeout_secs: u64
             return 1;
         }
     };
-    let terminal_id = match resolve::resolve_terminal(&state, terminal) {
-        Ok((_project_id, tid)) => tid,
+    let terminal_id = match resolve::resolve_terminal_id(&state, terminal) {
+        Ok(tid) => tid,
         Err(e) => {
             eprintln!("{e}");
             return 1;
@@ -1800,7 +2115,7 @@ pub fn cli_run(terminal: &str, command: &[String], wait: bool, timeout_secs: u64
 }
 
 /// Post a `read_content` action and return the terminal's visible content.
-fn fetch_terminal_content(token: &str, terminal_id: &str) -> Result<String, String> {
+pub(crate) fn fetch_terminal_content(token: &str, terminal_id: &str) -> Result<String, String> {
     let body = serde_json::json!({ "action": "read_content", "terminal_id": terminal_id });
     let resp = api_action(token, &body.to_string())?;
     let v: serde_json::Value =
@@ -1877,7 +2192,10 @@ pub fn cli_update_status(json_mode: bool) -> i32 {
             } else {
                 println!(
                     "{}\t{}",
-                    snapshot.app_version,
+                    snapshot
+                        .running_version
+                        .as_deref()
+                        .unwrap_or(&snapshot.app_version),
                     update_status_label(&snapshot.status)
                 );
             }
@@ -1927,6 +2245,193 @@ pub fn cli_update_list(json_mode: bool, quiet: bool) -> i32 {
     }
 }
 
+/// Bring the latest release to `ReadyToRestart` (check, download, install as
+/// needed), then restart into it when `restart` is set.
+pub fn cli_update_install(restart: bool, json_mode: bool) -> i32 {
+    use okena_ext_updater::daemon_client;
+    use okena_ext_updater::{UpdateStatus, update_version_label};
+
+    let snapshot = match daemon_client::fetch_status() {
+        Ok(snapshot) => snapshot,
+        Err(error) => {
+            eprintln!("Failed to fetch update status: {error}");
+            return 1;
+        }
+    };
+    if snapshot.is_homebrew {
+        eprintln!("This Okena installation is managed by Homebrew; update it with brew.");
+        return 1;
+    }
+    let current_version = snapshot.app_version.clone();
+
+    let mut checked_at = None;
+    let mut install_requested = false;
+    let mut snapshot = snapshot;
+    // Download + install of a full release, so generous — but a wedged daemon
+    // must not pin the terminal for an hour.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15 * 60);
+    let poll_interval = std::time::Duration::from_millis(250);
+    let mut unreachable_for = std::time::Duration::ZERO;
+    let version = loop {
+        match &snapshot.status {
+            UpdateStatus::ReadyToRestart {
+                version, revert, ..
+            } => {
+                // A daemon that predates the `revert` flag only shows an older semver.
+                let staged = okena_ext_updater::checker::parse_release_version(version);
+                let current = okena_ext_updater::checker::parse_release_version(&current_version);
+                let older = staged
+                    .zip(current)
+                    .is_some_and(|(staged, current)| staged < current);
+                if *revert || older {
+                    eprintln!(
+                        "A revert to {} is installed and waiting for a restart; `update install` does not restart into an older version.",
+                        update_version_label(version)
+                    );
+                    return 1;
+                }
+                break version.clone();
+            }
+            UpdateStatus::Ready { .. } if snapshot.stable_return => {
+                eprintln!("Open Settings → Auto Update to confirm the return to Release.");
+                return 1;
+            }
+            UpdateStatus::Ready { .. } if !install_requested => {
+                if let Err(error) = daemon_client::request_install() {
+                    eprintln!("Failed to start the install: {error}");
+                    return 1;
+                }
+                install_requested = true;
+            }
+            UpdateStatus::Ready { .. }
+            | UpdateStatus::Checking
+            | UpdateStatus::Downloading { .. }
+            | UpdateStatus::Installing { .. } => {}
+            UpdateStatus::Idle | UpdateStatus::Failed { .. } | UpdateStatus::Available { .. }
+                if checked_at.is_none() =>
+            {
+                if let Err(error) = daemon_client::request_check() {
+                    eprintln!("Failed to start the update check: {error}");
+                    return 1;
+                }
+                checked_at = Some(std::time::Instant::now());
+            }
+            // The check may not have started yet when the first poll lands, so
+            // `Idle` means "no update" only after a short grace.
+            UpdateStatus::Idle
+                if checked_at
+                    .is_some_and(|at| at.elapsed() >= std::time::Duration::from_secs(3)) =>
+            {
+                if json_mode {
+                    let output = serde_json::json!({
+                        "status": "up-to-date",
+                        "version": current_version,
+                    });
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&output)
+                            .unwrap_or_else(|_| output.to_string())
+                    );
+                } else {
+                    println!("up-to-date\t{current_version}");
+                }
+                return 0;
+            }
+            UpdateStatus::Idle | UpdateStatus::Available { .. } => {}
+            UpdateStatus::Failed { error } => {
+                eprintln!("Update failed: {error}");
+                return 1;
+            }
+            UpdateStatus::BrewUpdate { version } => {
+                eprintln!("v{version} is available through Homebrew; update it with brew.");
+                return 1;
+            }
+        }
+        if std::time::Instant::now() >= deadline {
+            eprintln!("Timed out waiting for the update to install.");
+            return 1;
+        }
+        std::thread::sleep(poll_interval);
+        match daemon_client::fetch_status() {
+            Ok(latest) => {
+                unreachable_for = std::time::Duration::ZERO;
+                snapshot = latest;
+            }
+            Err(error) => {
+                unreachable_for += poll_interval;
+                if unreachable_for >= std::time::Duration::from_secs(15) {
+                    eprintln!("Lost contact with the daemon during the update: {error}");
+                    return 1;
+                }
+            }
+        }
+    };
+
+    if !restart {
+        if json_mode {
+            let output = serde_json::json!({ "status": "ready-to-restart", "version": version });
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&output).unwrap_or_else(|_| output.to_string())
+            );
+        } else {
+            println!("ready-to-restart\t{version}");
+            eprintln!(
+                "Run `okena update install --restart` to restart into {}; active terminal sessions will end.",
+                update_version_label(&version)
+            );
+        }
+        return 0;
+    }
+
+    eprintln!(
+        "Restarting into {}; active terminal sessions will end.",
+        update_version_label(&version)
+    );
+    let reply = match daemon_client::request_update_restart() {
+        Ok(reply) => reply,
+        Err(error) => {
+            eprintln!("Update installed, but the restart failed: {error}");
+            return 1;
+        }
+    };
+    // Report before the wait: this process may end with the old daemon's
+    // terminals. A desktop that reaches this daemon as a user-managed remote
+    // is listed too, but only relaunches for its own local daemon.
+    if reply.desktops.is_empty() {
+        eprintln!("No desktop is attached; restarting the daemon only.");
+    } else {
+        eprintln!(
+            "Asked {} desktop(s) on this host to relaunch.",
+            reply.desktops.len()
+        );
+    }
+    if json_mode {
+        let output = serde_json::json!({
+            "status": "restarting",
+            "version": reply.version,
+            "daemon_pid": reply.daemon_pid,
+            "desktops": reply.desktops,
+        });
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&output).unwrap_or_else(|_| output.to_string())
+        );
+    } else {
+        for desktop in &reply.desktops {
+            println!("desktop\t{}\t{}", desktop.connection_id, desktop.windows);
+        }
+    }
+    if let Err(error) = daemon_client::wait_for_replacement_daemon(reply.daemon_pid) {
+        eprintln!("Restart requested, but the new daemon did not come up: {error}");
+        return 1;
+    }
+    if !json_mode {
+        println!("restarted\t{}", reply.version);
+    }
+    0
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn cli_update_revert(
     version: &str,
@@ -1943,7 +2448,16 @@ pub fn cli_update_revert(
             );
             return 1;
         }
-        Ok(_) => {}
+        Ok(snapshot) => {
+            if yes
+                && !dry_run
+                && let Some(reason) =
+                    okena_ext_updater::daemon_client::revert_block_reason(&snapshot.status)
+            {
+                eprintln!("{reason}");
+                return 1;
+            }
+        }
         Err(error) => {
             eprintln!("Failed to fetch update status: {error}");
             return 1;
@@ -1961,12 +2475,16 @@ pub fn cli_update_revert(
         .iter()
         .find(|release| release.version == version)
     else {
-        eprintln!("Version v{version} is not an available older stable release.");
+        eprintln!(
+            "{} is not in the selected channel history.",
+            okena_ext_updater::update_version_label(version)
+        );
         return 1;
     };
     if !keep_config && release.config_snapshot.is_none() {
         eprintln!(
-            "No config snapshot exists for v{version}. Re-run with --keep-config to accept the compatibility risk."
+            "No config snapshot exists for {}. Re-run with --keep-config to accept the compatibility risk.",
+            okena_ext_updater::update_version_label(version)
         );
         return 1;
     }
@@ -1984,6 +2502,8 @@ pub fn cli_update_revert(
     let plan = serde_json::json!({
         "current_version": catalog.current_version,
         "target_version": release.version,
+        "newer": release.newer,
+        "legacy_nightly": release.legacy_nightly,
         "asset": release.asset_name,
         "config": config_action,
         "restart_daemon": restart,
@@ -2002,12 +2522,14 @@ pub fn cli_update_revert(
     }
     if !yes {
         print_revert_plan(&plan, true);
-        eprintln!("Re-run with --yes to apply this revert.");
+        eprintln!("Re-run with --yes to apply this version change.");
         return 2;
     }
 
-    if let Err(error) = okena_ext_updater::daemon_client::request_revert(version, keep_config) {
-        eprintln!("Failed to start version revert: {error}");
+    if let Err(error) =
+        okena_ext_updater::daemon_client::request_revert(version, keep_config, catalog.channel)
+    {
+        eprintln!("Failed to start version change: {error}");
         return 1;
     }
     // Download + install of a full release, so generous — but a wedged daemon
@@ -2016,7 +2538,7 @@ pub fn cli_update_revert(
     let mut unreachable_for = std::time::Duration::ZERO;
     loop {
         if std::time::Instant::now() >= deadline {
-            eprintln!("Timed out waiting for version revert.");
+            eprintln!("Timed out waiting for version change.");
             return 1;
         }
         let poll_interval = std::time::Duration::from_millis(250);
@@ -2033,12 +2555,18 @@ pub fn cli_update_revert(
                         ..
                     } if ready_version == version => break,
                     okena_ext_updater::UpdateStatus::Failed { error } => {
-                        eprintln!("Version revert failed: {error}");
+                        eprintln!("Version change failed: {error}");
+                        return 1;
+                    }
+                    okena_ext_updater::UpdateStatus::Idle => {
+                        eprintln!(
+                            "Version change was cancelled. Check the selected update channel before retrying."
+                        );
                         return 1;
                     }
                     status => {
                         eprintln!(
-                            "Version revert stopped in unexpected state: {}",
+                            "Version change stopped in unexpected state: {}",
                             update_status_label(status)
                         );
                         return 1;
@@ -2048,7 +2576,7 @@ pub fn cli_update_revert(
             Err(error) => {
                 unreachable_for += poll_interval;
                 if unreachable_for >= std::time::Duration::from_secs(15) {
-                    eprintln!("Lost contact with the daemon during the revert: {error}");
+                    eprintln!("Lost contact with the daemon during the version change: {error}");
                     return 1;
                 }
             }
@@ -2058,14 +2586,21 @@ pub fn cli_update_revert(
     if restart {
         eprintln!("Restarting the daemon; active terminal sessions will end.");
         if let Err(error) = okena_ext_updater::daemon_client::restart_daemon_and_wait() {
-            eprintln!("Revert installed, but daemon restart failed: {error}");
+            eprintln!("Version changed, but daemon restart failed: {error}");
             return 1;
         }
     }
 
+    let status = if !restart {
+        "ready-to-restart"
+    } else if release.newer {
+        "installed"
+    } else {
+        "reverted"
+    };
     if json_mode {
         let output = serde_json::json!({
-            "status": if restart { "reverted" } else { "ready-to-restart" },
+            "status": status,
             "version": version,
             "config": config_action,
         });
@@ -2073,10 +2608,8 @@ pub fn cli_update_revert(
             "{}",
             serde_json::to_string_pretty(&output).unwrap_or_else(|_| output.to_string())
         );
-    } else if restart {
-        println!("reverted\t{version}");
     } else {
-        println!("ready-to-restart\t{version}");
+        println!("{status}\t{version}");
     }
     0
 }
@@ -2084,7 +2617,23 @@ pub fn cli_update_revert(
 fn print_revert_plan(plan: &serde_json::Value, diagnostic: bool) {
     let current = plan["current_version"].as_str().unwrap_or("unknown");
     let target = plan["target_version"].as_str().unwrap_or("unknown");
-    let mut lines = vec![format!("Binary: v{current} -> v{target}")];
+    let mut lines = vec![format!(
+        "Binary: {} -> {}",
+        okena_ext_updater::update_version_label(current),
+        okena_ext_updater::update_version_label(target)
+    )];
+    let action = if plan["newer"] == true {
+        "Install"
+    } else {
+        "Revert"
+    };
+    lines.push(format!("Action: {action}"));
+    if plan["legacy_nightly"] == true {
+        lines.push(
+            "After restart, this nightly reports its base version and checks only for stable releases."
+                .to_string(),
+        );
+    }
     if plan["config"]["action"] == "restore" {
         lines.push(format!(
             "Config: restore snapshot from {}",
@@ -2397,7 +2946,7 @@ pub fn cli_key(terminal: &str, key: &str) -> i32 {
         }
     };
     with_state_post(|state| {
-        let (_project_id, terminal_id) = resolve::resolve_terminal(state, terminal)?;
+        let terminal_id = resolve::resolve_terminal_id(state, terminal)?;
         Ok(serde_json::json!({
             "action": "send_special_key",
             "terminal_id": terminal_id,
@@ -2406,8 +2955,8 @@ pub fn cli_key(terminal: &str, key: &str) -> i32 {
     })
 }
 
-/// `okena read <terminal> [--json]`
-pub fn cli_read(terminal: &str, json_mode: bool) -> i32 {
+/// `okena read <terminal> [--scrollback <n>] [--json]`
+pub fn cli_read(terminal: &str, scrollback: Option<std::num::NonZeroU32>, json_mode: bool) -> i32 {
     let token = match ensure_token() {
         Ok(t) => t,
         Err(e) => {
@@ -2422,14 +2971,18 @@ pub fn cli_read(terminal: &str, json_mode: bool) -> i32 {
             return 1;
         }
     };
-    let (_project_id, terminal_id) = match resolve::resolve_terminal(&state, terminal) {
-        Ok(v) => v,
+    let terminal_id = match resolve::resolve_terminal_id(&state, terminal) {
+        Ok(tid) => tid,
         Err(e) => {
             eprintln!("{e}");
             return 1;
         }
     };
-    let body = serde_json::json!({ "action": "read_content", "terminal_id": terminal_id });
+    let mut body = serde_json::json!({ "action": "read_content", "terminal_id": terminal_id });
+    // Only when asked: a daemon without the field rejects it, even as null.
+    if let Some(rows) = scrollback {
+        body["scrollback"] = rows.get().into();
+    }
     match api_action(&token, &body.to_string()) {
         Ok(resp) => {
             if json_mode {
@@ -2453,6 +3006,178 @@ pub fn cli_read(terminal: &str, json_mode: bool) -> i32 {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn an_unverified_teardown_exits_retryable() {
+        let unverified = format!(
+            "Server returned 400 Bad Request: terminal teardown did not release the worktree: \
+             processes of terminal(s) t1 {}; checkout preserved",
+            okena_core::api::TEARDOWN_UNVERIFIED
+        );
+        assert_eq!(super::action_error_exit_code(&unverified), 75);
+        assert_eq!(
+            super::action_error_exit_code("Server returned 400 Bad Request: project not found"),
+            1
+        );
+    }
+
+    #[test]
+    fn ai_account_lines_carry_login_times_and_state() {
+        use super::{ai_account_json, ai_account_line};
+        let now_ms = 40 * 86_400_000;
+        let account = okena_core::ai_proxy::AiAccount {
+            id: "acc1".into(),
+            label: "Work\tMax".into(),
+            email: Some("someone@example.com".into()),
+            plan: Some("max".into()),
+            rate_limit_tier: None,
+            enabled: true,
+            needs_login: false,
+            cooldown_until_ms: None,
+            five_hour: None,
+            seven_day: None,
+            requests: 3,
+            last_used_ms: None,
+            logged_in_ms: Some(now_ms - 26 * 86_400_000),
+            refreshed_ms: Some(now_ms - 1_500),
+        };
+        assert_eq!(
+            ai_account_line(&account, now_ms),
+            "acc1\tWork Max\tsomeone@example.com\t1209600\t3455998\texpiring"
+        );
+        let json = ai_account_json(&account, now_ms);
+        assert_eq!(json["state"], "expiring");
+        assert_eq!(json["login_age_days"], 26);
+
+        let unknown = okena_core::ai_proxy::AiAccount {
+            email: None,
+            logged_in_ms: None,
+            refreshed_ms: None,
+            needs_login: true,
+            ..account
+        };
+        assert_eq!(
+            ai_account_line(&unknown, now_ms),
+            "acc1\tWork Max\t\t\t\trejected"
+        );
+    }
+
+    #[test]
+    fn usage_lines_one_per_window_or_status() {
+        use okena_core::api::{
+            ApiProviderUsage, ApiUsage, ApiUsageProvider, ApiUsageStatus, ApiUsageWindow,
+            ApiUsageWindowKind,
+        };
+        let mut claude = ApiProviderUsage::empty(ApiUsageProvider::Claude, ApiUsageStatus::Ok);
+        claude.windows.push(ApiUsageWindow {
+            id: "five_hour".into(),
+            label: "Session".into(),
+            kind: ApiUsageWindowKind::FiveHour,
+            used_percent: 41.6,
+            window_seconds: 18000.0,
+            reset_at: Some(1_782_371_508.4),
+            active: true,
+            history: Vec::new(),
+        });
+        let mut codex =
+            ApiProviderUsage::empty(ApiUsageProvider::Codex, ApiUsageStatus::NoCredentials);
+        codex.error = Some("signed out".into());
+        let usage = ApiUsage {
+            providers: vec![claude, codex],
+            working_days: vec![0, 1, 2, 3, 4, 5, 6],
+            generated_at: 0.0,
+        };
+        assert_eq!(
+            super::usage_lines(&usage, 0),
+            vec![
+                "claude\tok\tfive_hour\t42\t1782371508".to_string(),
+                "codex\tno_credentials\tsigned out".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn usage_lines_show_a_published_pool_instead_of_the_login() {
+        use okena_core::api::{
+            ApiPool, ApiPoolAccount, ApiPoolAmount, ApiPoolNonstop, ApiPoolPace, ApiPoolToday,
+            ApiProviderUsage, ApiUsage, ApiUsageProvider, ApiUsageStatus, ApiUsageWindow,
+            ApiUsageWindowKind,
+        };
+        let amount = |hours: f64| ApiPoolAmount {
+            work_seconds: hours * 3600.0,
+            account_week_percent: 0.0,
+        };
+        let window = |id: &str, kind, used_percent| ApiUsageWindow {
+            id: id.into(),
+            label: id.into(),
+            kind,
+            used_percent,
+            window_seconds: 0.0,
+            reset_at: None,
+            active: true,
+            history: Vec::new(),
+        };
+        let mut claude = ApiProviderUsage::empty(ApiUsageProvider::Claude, ApiUsageStatus::Ok);
+        claude
+            .windows
+            .push(window("five_hour", ApiUsageWindowKind::FiveHour, 99.0));
+        claude.pool = Some(ApiPool {
+            today: ApiPoolToday {
+                left: amount(-0.75),
+                used: amount(4.0),
+                safe_per_day: amount(3.25),
+                off_day: amount(0.0),
+                runs_short_at: None,
+                runs_short_before: None,
+                runs_out_at_recent_pace: None,
+            },
+            nonstop: ApiPoolNonstop::Lasts {
+                work_seconds: 3.0 * 3600.0 + 600.0,
+            },
+            pace: ApiPoolPace {
+                session_fill_seconds: 3600.0,
+                session_week_percent: 10.0,
+                from_history: true,
+            },
+            accounts: vec![
+                ApiPoolAccount {
+                    id: "a".into(),
+                    label: "work".into(),
+                    tier: Some("Max 5x".into()),
+                    blocked: None,
+                    blocked_until: None,
+                    used_today_percent: 3.0,
+                    windows: vec![
+                        window("seven_day", ApiUsageWindowKind::Weekly, 12.4),
+                        window("five_hour", ApiUsageWindowKind::FiveHour, 41.6),
+                    ],
+                },
+                ApiPoolAccount {
+                    id: "b".into(),
+                    label: "home".into(),
+                    tier: None,
+                    blocked: Some("7d limit".into()),
+                    blocked_until: Some(1_782_371_508.4),
+                    used_today_percent: 0.0,
+                    windows: vec![window("seven_day", ApiUsageWindowKind::Weekly, 100.0)],
+                },
+            ],
+        });
+        let usage = ApiUsage {
+            providers: vec![claude],
+            working_days: vec![0, 1, 2, 3, 4, 5, 6],
+            generated_at: 0.0,
+        };
+        assert_eq!(
+            super::usage_lines(&usage, 0),
+            vec![
+                "claude\tpool\ttoday\t45m over".to_string(),
+                "claude\tpool\tnonstop\t3h10m".to_string(),
+                "claude\taccount\twork\tMax 5x\t42\t12\t\t".to_string(),
+                "claude\taccount\thome\t\t\t100\t7d limit\t1782371508".to_string(),
+            ]
+        );
+    }
+
     use super::parse_done_marker;
 
     #[test]

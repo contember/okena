@@ -5,7 +5,7 @@ use std::time::SystemTime;
 
 use okena_core::process::{command, safe_output};
 
-use super::diff_memo;
+use super::{diff_memo, range_memo};
 use crate::GitStatus;
 
 /// Cheap identity of the commit currently checked out in a worktree.
@@ -44,15 +44,15 @@ pub enum StatusFetch {
 
 /// Get git status for a directory path.
 pub fn get_status(path: &Path) -> StatusFetch {
-    if crate::gix_helpers::open(path).is_none() {
+    let Some(repo) = crate::gix_helpers::open(path) else {
         return StatusFetch::NotRepo;
-    }
+    };
 
-    let branch = get_current_branch(path);
+    let branch = current_branch(&repo);
     let Some((lines_added, lines_removed)) = get_diff_stats(path) else {
         return StatusFetch::Transient;
     };
-    let unpushed = count_unpushed_commits(path);
+    let unpushed = unpushed_commits(&repo);
     let review_base = super::branch::resolve_review_base(path);
     // Only needed to decide whether the base label is redundant (base == default);
     // skip the lookup when there's no base chip to render.
@@ -64,7 +64,7 @@ pub fn get_status(path: &Path) -> StatusFetch {
     // regardless of how `@{u}` is set and matches the "review changes" diff.
     // `None` when there's no base (HEAD is on the default branch).
     let (ahead, behind) = match review_base.as_deref() {
-        Some(base) => match count_ahead_behind_vs(path, base) {
+        Some(base) => match ahead_behind_vs(&repo, base) {
             Some((a, b)) => (Some(a), Some(b)),
             None => (None, None),
         },
@@ -166,7 +166,10 @@ pub fn has_uncommitted_changes(path: &Path) -> bool {
 
 /// Get the current branch name or short commit hash for detached HEAD.
 pub fn get_current_branch(path: &Path) -> Option<String> {
-    let repo = crate::gix_helpers::open(path)?;
+    current_branch(&crate::gix_helpers::open(path)?)
+}
+
+fn current_branch(repo: &gix::Repository) -> Option<String> {
     let head = repo.head().ok()?;
 
     if let Some(name) = head.referent_name() {
@@ -183,11 +186,51 @@ pub fn get_current_branch(path: &Path) -> Option<String> {
 /// Read the symbolic HEAD target and resolved commit without walking the worktree.
 pub fn get_head_snapshot(path: &Path) -> Option<HeadSnapshot> {
     let repo = crate::gix_helpers::open(path)?;
+    head_snapshot(&repo)
+}
+
+fn head_snapshot(repo: &gix::Repository) -> Option<HeadSnapshot> {
     let head = repo.head().ok()?;
     Some(HeadSnapshot {
         reference: head.referent_name().map(ToString::to_string),
         commit_id: head.id().map(|id| id.detach()),
     })
+}
+
+/// Stat identity of a worktree's index file. Git replaces the file whenever it
+/// stages, commits, checks out or refreshes stat data, so a changed stamp means
+/// the next status walk may answer differently.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IndexStamp {
+    modified: Option<SystemTime>,
+    len: u64,
+    /// Git writes the index by rename, so each write gets a new inode even
+    /// within a coarse mtime resolution.
+    #[cfg(unix)]
+    inode: u64,
+}
+
+/// [`HeadSnapshot`] plus the index stamp, from one repository open.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RepoPollSnapshot {
+    pub head: HeadSnapshot,
+    /// `None` when the index does not exist (a fresh repository) or cannot be read.
+    pub index: Option<IndexStamp>,
+}
+
+/// Read HEAD and stat the index without walking the worktree.
+pub fn get_repo_poll_snapshot(path: &Path) -> Option<RepoPollSnapshot> {
+    let repo = crate::gix_helpers::open(path)?;
+    let head = head_snapshot(&repo)?;
+    let index = std::fs::metadata(repo.index_path())
+        .ok()
+        .map(|metadata| IndexStamp {
+            modified: metadata.modified().ok(),
+            len: metadata.len(),
+            #[cfg(unix)]
+            inode: std::os::unix::fs::MetadataExt::ino(&metadata),
+        });
+    Some(RepoPollSnapshot { head, index })
 }
 
 /// Get the full 40-character SHA of HEAD, or `None` if not a git repo or HEAD
@@ -297,25 +340,12 @@ pub(crate) fn worktree_diff(path: &Path) -> Option<WorktreeDiff> {
 
     // Prefix from workdir down to the queried path, scoping untracked entries
     // to the (possibly monorepo-subdir) project. Both lists stay repo-relative.
-    let canonical_query = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
-    let canonical_workdir = workdir.canonicalize().unwrap_or_else(|_| workdir.clone());
-    let untracked_prefix: String = canonical_query
-        .strip_prefix(&canonical_workdir)
-        .ok()
-        .map(|p| {
-            let s = p.to_string_lossy().to_string();
-            if s.is_empty() {
-                String::new()
-            } else {
-                format!("{}/", s)
-            }
-        })
-        .unwrap_or_default();
+    let untracked_prefix = crate::gix_helpers::untracked_prefix(path, &workdir);
 
     // One parallel HEAD → index → worktree walk. Rename tracking is disabled to
     // match `--no-renames`: a rename surfaces as a delete of the old path plus
     // an add of the new one. Capped to one thread (see `single_threaded`).
-    let iter = crate::gix_helpers::single_threaded(repo.status(gix::progress::Discard).ok()?)
+    let mut iter = crate::gix_helpers::single_threaded(repo.status(gix::progress::Discard).ok()?)
         .tree_index_track_renames(gix::status::tree_index::TrackRenames::Disabled)
         .untracked_files(gix::status::UntrackedFiles::Files)
         .into_iter(None)
@@ -330,7 +360,7 @@ pub(crate) fn worktree_diff(path: &Path) -> Option<WorktreeDiff> {
     let mut changed: std::collections::HashSet<gix::bstr::BString> =
         std::collections::HashSet::new();
     let mut untracked: Vec<String> = Vec::new();
-    for item in iter {
+    for item in iter.by_ref() {
         let item = item.ok()?;
         if let gix::status::Item::IndexWorktree(
             gix::status::index_worktree::Item::DirectoryContents { entry, .. },
@@ -346,6 +376,7 @@ pub(crate) fn worktree_diff(path: &Path) -> Option<WorktreeDiff> {
         }
         changed.insert(item.location().to_owned());
     }
+    crate::gix_helpers::refresh_filtered_index(&repo, iter.outcome_mut().as_deref());
 
     // The walk is complete, so nothing below can fail: the memo is only touched
     // by walks that finished, and a transient failure above leaves it as it was.
@@ -373,7 +404,7 @@ pub(crate) fn worktree_diff(path: &Path) -> Option<WorktreeDiff> {
         }
 
         let head_blob = head_blob_bytes(head_entry.as_ref());
-        let worktree_blob = std::fs::read(&full_path);
+        let worktree_blob = read_worktree_blob(&workdir, &rela_path);
         let (added, removed) = tracked_line_counts(
             head_blob.as_deref().unwrap_or_default(),
             worktree_blob.as_deref().unwrap_or_default(),
@@ -399,6 +430,45 @@ pub(crate) fn worktree_diff(path: &Path) -> Option<WorktreeDiff> {
     })
 }
 
+/// Worktree content of `rela` (relative to the worktree `root`) as git sees it,
+/// never reading through a symlink. A symlink yields its target path, the blob
+/// git stores for it: a link to `/dev/full` never reaches EOF and grew the
+/// daemon until the OOM killer stopped it (#377). A path under a symlinked
+/// directory is `NotFound`, as git treats it. Other non-regular files (FIFOs,
+/// sockets, devices) have no content to diff and are refused as `InvalidData`.
+/// `..`, absolute and prefixed paths are refused as `InvalidInput`.
+pub(crate) fn read_worktree_blob(root: &Path, rela: &Path) -> std::io::Result<Vec<u8>> {
+    use std::io::{Error, ErrorKind};
+    use std::path::Component;
+
+    let mut path = root.to_path_buf();
+    let mut components = rela.components().peekable();
+    while let Some(component) = components.next() {
+        match component {
+            Component::Normal(name) => path.push(name),
+            Component::CurDir => continue,
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return Err(Error::new(
+                    ErrorKind::InvalidInput,
+                    "path leaves the worktree",
+                ));
+            }
+        }
+        if components.peek().is_some() && std::fs::symlink_metadata(&path)?.file_type().is_symlink()
+        {
+            return Err(Error::from(ErrorKind::NotFound));
+        }
+    }
+
+    if std::fs::symlink_metadata(&path)?.file_type().is_symlink() {
+        let target = gix::path::into_bstr(std::fs::read_link(&path)?);
+        return Ok(gix::path::to_unix_separators_on_windows(target)
+            .into_owned()
+            .into());
+    }
+    Ok(okena_core::regular_file::read(&path, u64::MAX)?)
+}
+
 /// Line count of an untracked file listed in [`WorktreeDiff::untracked`]
 /// (relative to `root`), each line counting as an addition. Unreadable or
 /// non-UTF-8 files count as zero. Memoized like tracked files, keyed by the
@@ -413,7 +483,10 @@ pub(crate) fn untracked_line_count(path: &Path, root: &Path, file: &str) -> usiz
         return lines;
     }
 
-    let read = std::fs::read_to_string(&full_path);
+    let read = read_worktree_blob(root, Path::new(file)).and_then(|bytes| {
+        String::from_utf8(bytes)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+    });
     let lines = read
         .as_ref()
         .map(|content| content.lines().count())
@@ -454,16 +527,17 @@ fn get_diff_stats(path: &Path) -> Option<(usize, usize)> {
     Some((added, removed))
 }
 
-/// The regular-blob entry at `rela_path` in the HEAD tree. `None` when HEAD
-/// is unborn, the path isn't in HEAD (freshly added), or it isn't a regular
-/// blob (submodule/gitlink) — all of which diff as "no prior content".
+/// The blob entry at `rela_path` in the HEAD tree: a regular file or a symlink,
+/// whose blob is its target path. `None` when HEAD is unborn, the path isn't in
+/// HEAD (freshly added), or it is a submodule/gitlink — all of which diff as
+/// "no prior content".
 fn head_blob_entry<'repo>(
     head_tree: Option<&gix::Tree<'repo>>,
     rela_path: &gix::bstr::BStr,
 ) -> Option<gix::object::tree::Entry<'repo>> {
     let path = gix::path::from_bstr(rela_path);
     match head_tree?.lookup_entry_by_path(path.as_ref()) {
-        Ok(Some(entry)) if entry.mode().is_blob() => Some(entry),
+        Ok(Some(entry)) if entry.mode().is_blob_or_symlink() => Some(entry),
         _ => None,
     }
 }
@@ -538,21 +612,8 @@ pub fn count_ahead_behind(path: &Path) -> Option<(usize, usize)> {
     let head_id = repo.head_id().ok()?.detach();
 
     // ahead = commits reachable from HEAD but not upstream; behind = the reverse.
-    let ahead = repo
-        .rev_walk([head_id])
-        .with_hidden([upstream_id])
-        .all()
-        .ok()?
-        .filter_map(Result::ok)
-        .count();
-    let behind = repo
-        .rev_walk([upstream_id])
-        .with_hidden([head_id])
-        .all()
-        .ok()?
-        .filter_map(Result::ok)
-        .count();
-
+    let ahead = range_memo::count_range(&repo, upstream_id, head_id)?;
+    let behind = range_memo::count_range(&repo, head_id, upstream_id)?;
     Some((ahead, behind))
 }
 
@@ -565,22 +626,24 @@ pub fn count_ahead_behind(path: &Path) -> Option<(usize, usize)> {
 /// `@{u}`), this measures against a fixed base, so the numbers are stable
 /// regardless of how tracking is set up and match the "review changes" diff.
 pub fn count_ahead_behind_vs(path: &Path, base_ref: &str) -> Option<(usize, usize)> {
-    let repo = crate::gix_helpers::open(path)?;
+    ahead_behind_vs(&crate::gix_helpers::open(path)?, base_ref)
+}
 
-    // Count one side of a range spec (e.g. `base..HEAD`) by walking `to` with
-    // `from` hidden — mirrors [`count_unpushed_commits`].
-    let count_range = |range: &str| -> Option<usize> {
-        let spec = repo.rev_parse(range).ok()?;
-        let gix::revision::plumbing::Spec::Range { from, to } = spec.detach() else {
-            return None;
-        };
-        let walk = repo.rev_walk([to]).with_hidden([from]).all().ok()?;
-        Some(walk.filter_map(Result::ok).count())
-    };
-
-    let ahead = count_range(&format!("{base_ref}..HEAD"))?;
-    let behind = count_range(&format!("HEAD..{base_ref}"))?;
+fn ahead_behind_vs(repo: &gix::Repository, base_ref: &str) -> Option<(usize, usize)> {
+    let (base, head) = resolve_range(repo, &format!("{base_ref}..HEAD"))?;
+    let ahead = range_memo::count_range(repo, base, head)?;
+    let behind = range_memo::count_range(repo, head, base)?;
     Some((ahead, behind))
+}
+
+/// Resolve a two-dot range spec such as `origin/main..HEAD` to its
+/// `(from, to)` commit ids.
+fn resolve_range(repo: &gix::Repository, spec: &str) -> Option<(gix::ObjectId, gix::ObjectId)> {
+    let spec = repo.rev_parse(spec).ok()?;
+    let gix::revision::plumbing::Spec::Range { from, to } = spec.detach() else {
+        return None;
+    };
+    Some((from, to))
 }
 
 /// Re-point a status's ahead/behind (and `review_base`) at the branch's open-PR
@@ -617,26 +680,119 @@ pub fn apply_pr_base(status: &mut GitStatus, path: &Path, pr_base: &str) {
 /// been pushed, or remote not configured). Returns `Some(n)` otherwise —
 /// `Some(0)` means everything is pushed.
 pub fn count_unpushed_commits(path: &Path) -> Option<usize> {
-    let repo = crate::gix_helpers::open(path)?;
-    let branch = get_current_branch(path)?;
+    unpushed_commits(&crate::gix_helpers::open(path)?)
+}
 
-    let revspec = format!("origin/{}..HEAD", branch);
-    let spec = repo.rev_parse(revspec.as_str()).ok()?;
-
-    let gix::revision::plumbing::Spec::Range { from, to } = spec.detach() else {
-        return None;
-    };
-
-    let walk = repo.rev_walk([to]).with_hidden([from]).all().ok()?;
-
-    Some(walk.filter_map(Result::ok).count())
+fn unpushed_commits(repo: &gix::Repository) -> Option<usize> {
+    let branch = current_branch(repo)?;
+    let (pushed, head) = resolve_range(repo, &format!("origin/{branch}..HEAD"))?;
+    range_memo::count_range(repo, pushed, head)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::repository::test_support::{git_in, init_temp_repo};
+    use crate::repository::test_support::{git_in, init_temp_repo, repo_with_origin};
+    #[cfg(unix)]
+    use crate::repository::test_support::{make_fifo, within_seconds};
     use std::path::PathBuf;
+
+    #[cfg(unix)]
+    #[test]
+    fn worktree_diff_counts_a_retargeted_symlink_by_its_target_not_its_content() {
+        let (_tmp, repo) = init_temp_repo();
+        std::os::unix::fs::symlink("target-a", repo.join("link")).unwrap();
+        git_in(&repo, &["add", "link"]);
+        git_in(&repo, &["commit", "-m", "add link"]);
+        // Git stores a symlink as its target path, so a retarget is a one-line
+        // change. Reading through it would never reach EOF on /dev/zero.
+        std::fs::remove_file(repo.join("link")).unwrap();
+        std::os::unix::fs::symlink("/dev/zero", repo.join("link")).unwrap();
+
+        let path = repo.clone();
+        let diff = within_seconds(10, move || worktree_diff(&path)).expect("status walk");
+
+        assert_eq!(diff.tracked, vec![("link".to_string(), 1, 1)]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn untracked_symlink_to_a_device_counts_as_one_line() {
+        let (_tmp, repo) = init_temp_repo();
+        std::os::unix::fs::symlink("/dev/zero", repo.join("link")).unwrap();
+
+        let path = repo.clone();
+        let lines = within_seconds(10, move || untracked_line_count(&path, &path, "link"));
+
+        assert_eq!(lines, 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn worktree_diff_does_not_read_through_a_recreated_symlink_to_a_device() {
+        let (_tmp, repo) = init_temp_repo();
+        std::os::unix::fs::symlink("/dev/zero", repo.join("link")).unwrap();
+        git_in(&repo, &["add", "link"]);
+        git_in(&repo, &["commit", "-m", "add link"]);
+        // Same target, new inode: the stat no longer matches the index, so the
+        // walk has to compare the link's content, which is its target path.
+        std::fs::remove_file(repo.join("link")).unwrap();
+        std::os::unix::fs::symlink("/dev/zero", repo.join("link")).unwrap();
+
+        let path = repo.clone();
+        let diff = within_seconds(10, move || worktree_diff(&path)).expect("status walk");
+
+        assert!(diff.tracked.is_empty(), "{:?}", diff.tracked);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn worktree_diff_does_not_read_under_a_directory_replaced_by_a_symlink() {
+        let (_tmp, repo) = init_temp_repo();
+        std::fs::create_dir(repo.join("p")).unwrap();
+        std::fs::write(repo.join("p/f.txt"), "one\n").unwrap();
+        git_in(&repo, &["add", "p/f.txt"]);
+        git_in(&repo, &["commit", "-m", "add p/f.txt"]);
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(outside.path().join("f.txt"), "1\n2\n3\n4\n5\n").unwrap();
+        std::fs::remove_dir_all(repo.join("p")).unwrap();
+        std::os::unix::fs::symlink(outside.path(), repo.join("p")).unwrap();
+
+        let diff = worktree_diff(&repo).expect("status walk");
+
+        // Git does not look past the link: the tracked file is gone, as in
+        // `git diff --numstat`, and the outside file is never read.
+        assert!(
+            diff.tracked.contains(&("p/f.txt".to_string(), 0, 1)),
+            "{:?}",
+            diff.tracked
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn worktree_diff_keeps_listing_files_next_to_a_fifo() {
+        let (_tmp, repo) = init_temp_repo();
+        // A tracked file replaced by a FIFO: opening it would block the walk.
+        std::fs::remove_file(repo.join("file.txt")).unwrap();
+        make_fifo(&repo.join("file.txt"));
+        make_fifo(&repo.join("untracked-fifo"));
+        std::fs::write(repo.join("new.txt"), "a\nb\n").unwrap();
+
+        let path = repo.clone();
+        let (diff, fifo_lines, new_lines) = within_seconds(10, move || {
+            let diff = worktree_diff(&path);
+            let fifo_lines = untracked_line_count(&path, &path, "untracked-fifo");
+            let new_lines = untracked_line_count(&path, &path, "new.txt");
+            (diff, fifo_lines, new_lines)
+        });
+        let diff = diff.expect("status walk");
+
+        assert_eq!(diff.tracked, vec![("file.txt".to_string(), 0, 1)]);
+        assert!(diff.untracked.contains(&"new.txt".to_string()));
+        assert_eq!(fifo_lines, 0);
+        assert_eq!(new_lines, 2);
+    }
 
     #[test]
     fn get_status_returns_not_repo_for_non_git_path() {
@@ -972,6 +1128,36 @@ mod tests {
     }
 
     #[test]
+    fn index_stamp_moves_on_staging_not_on_worktree_edits() {
+        let (_tmp, repo) = init_temp_repo();
+        let linked_parent = tempfile::tempdir().expect("create linked worktree parent");
+        let linked = linked_parent.path().join("feature");
+        git_in(
+            &repo,
+            &["worktree", "add", "-b", "feature", linked.to_str().unwrap()],
+        );
+        let index = |path: &Path| {
+            get_repo_poll_snapshot(path)
+                .expect("read poll snapshot")
+                .index
+                .expect("index exists")
+        };
+        let main_initial = index(&repo);
+        let linked_initial = index(&linked);
+
+        std::fs::write(repo.join("file.txt"), "modified").unwrap();
+        assert_eq!(index(&repo), main_initial);
+
+        git_in(&repo, &["add", "file.txt"]);
+        assert_ne!(index(&repo), main_initial);
+        assert_eq!(
+            index(&linked),
+            linked_initial,
+            "a linked worktree has its own index"
+        );
+    }
+
+    #[test]
     fn diff_stats_clean_repo_is_zero() {
         let (_tmp, repo) = init_temp_repo();
         assert_eq!(get_diff_stats(&repo), Some((0, 0)));
@@ -1197,6 +1383,73 @@ mod tests {
         assert_eq!(get_diff_stats(&repo), Some((4, 1)));
         let computed = diff_memo::computed(&repo);
         assert_eq!((computed.tracked, computed.untracked), (2, 2));
+    }
+
+    fn commit_file(repo: &Path, name: &str) {
+        std::fs::write(repo.join(name), "x").unwrap();
+        git_in(repo, &["add", name]);
+        git_in(repo, &["-c", "commit.gpgsign=false", "commit", "-m", name]);
+    }
+
+    #[test]
+    fn range_memo_skips_the_walk_when_tips_are_unchanged() {
+        let (_tmp, repo, _remote) = repo_with_origin();
+        commit_file(&repo, "unpushed.txt");
+        git_in(&repo, &["checkout", "-b", "feature"]);
+        commit_file(&repo, "f0.txt");
+        git_in(&repo, &["push", "-q", "origin", "feature"]);
+        commit_file(&repo, "f1.txt");
+
+        assert_eq!(count_ahead_behind_vs(&repo, "origin/main"), Some((3, 0)));
+        assert_eq!(count_unpushed_commits(&repo), Some(1));
+        let after_first = range_memo::walks(&repo);
+        assert_eq!(after_first, 3);
+
+        assert_eq!(count_ahead_behind_vs(&repo, "origin/main"), Some((3, 0)));
+        assert_eq!(count_unpushed_commits(&repo), Some(1));
+        assert_eq!(range_memo::walks(&repo), after_first);
+    }
+
+    #[test]
+    fn range_memo_recounts_when_a_tip_moves() {
+        let (_tmp, repo) = init_temp_repo();
+        git_in(&repo, &["checkout", "-b", "feature"]);
+        commit_file(&repo, "f0.txt");
+        assert_eq!(count_ahead_behind_vs(&repo, "main"), Some((1, 0)));
+        let after_first = range_memo::walks(&repo);
+
+        commit_file(&repo, "f1.txt");
+        assert_eq!(count_ahead_behind_vs(&repo, "main"), Some((2, 0)));
+        assert_eq!(range_memo::walks(&repo), after_first + 2);
+
+        git_in(&repo, &["checkout", "main"]);
+        commit_file(&repo, "m0.txt");
+        git_in(&repo, &["checkout", "feature"]);
+        assert_eq!(count_ahead_behind_vs(&repo, "main"), Some((2, 1)));
+        assert_eq!(range_memo::walks(&repo), after_first + 4);
+    }
+
+    #[test]
+    fn range_memo_walks_a_shallow_clone_every_time() {
+        let (_tmp, repo) = init_temp_repo();
+        commit_file(&repo, "second.txt");
+        let clone_tmp = tempfile::tempdir().expect("create clone tempdir");
+        let clone = clone_tmp.path().join("clone");
+        git_in(
+            &repo,
+            &[
+                "clone",
+                "-q",
+                "--depth=1",
+                &format!("file://{}", repo.display()),
+                clone.to_str().expect("clone path is utf-8"),
+            ],
+        );
+
+        assert_eq!(count_ahead_behind_vs(&clone, "origin/main"), Some((0, 0)));
+        let after_first = range_memo::walks(&clone);
+        assert_eq!(count_ahead_behind_vs(&clone, "origin/main"), Some((0, 0)));
+        assert_eq!(range_memo::walks(&clone), after_first + 2);
     }
 
     #[test]
