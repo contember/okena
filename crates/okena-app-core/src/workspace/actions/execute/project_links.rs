@@ -1,4 +1,4 @@
-//! Links between projects: the read, and the multi-project scan (ADR-0006).
+//! Links between projects: the read, and the multi-project scan (ADR-0011).
 //!
 //! The matching is `okena_knowledge::project_links`; this module finds the
 //! projects to read, and opens the session that looks for links the maps do

@@ -2,7 +2,7 @@
 //! stands, Fetch, Pull and Push with the reason any of them is unavailable,
 //! and the uncommitted files with a box to commit them.
 //!
-//! One panel over the same `StoreGitStatus` (ADR-0004) and the same four
+//! One panel over the same `StoreGitStatus` (ADR-0009) and the same four
 //! actions, whatever the origin's type. Every operation goes through the
 //! daemon, which resolves the origin's key itself and refuses to commit any
 //! path its own status did not list.

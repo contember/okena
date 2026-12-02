@@ -1,11 +1,11 @@
 ---
-id: 0005
+id: 0010
 title: A project map is agent-written docs plus one validated manifest in the repo's knowledge root
 status: accepted
 date: 2026-09-13
 ---
 
-# 0005 — A project map is agent-written docs plus one validated manifest in the repo's knowledge root
+# 0010 — A project map is agent-written docs plus one validated manifest in the repo's knowledge root
 
 ## Context
 

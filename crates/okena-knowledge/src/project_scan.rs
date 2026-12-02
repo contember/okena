@@ -4,7 +4,7 @@
 //! starting point, and which one applies is a fact okena can check: whether a
 //! map is there and valid, and if there is none, whether the repository
 //! already describes itself. Code decides the case; the words are the
-//! template's partials (ADR-0005).
+//! template's partials (ADR-0010).
 
 use crate::project_map::{self, manifest_path};
 use crate::{KnowledgeError, project};

@@ -1,11 +1,11 @@
 ---
-id: 0004
+id: 0009
 title: okena commits and pushes store checkouts through one shared store-git module
 status: accepted
 date: 2026-09-12
 ---
 
-# 0004 — okena commits and pushes store checkouts through one shared store-git module
+# 0009 — okena commits and pushes store checkouts through one shared store-git module
 
 ## Context
 

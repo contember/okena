@@ -2504,7 +2504,7 @@ pub enum ActionRequest {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         context: Vec<crate::context::ContextRef>,
     },
-    // ─── Project maps (ADR-0005) ───
+    // ─── Project maps (ADR-0010) ───
     /// Open an agent session in a repository, briefed with the `project-map`
     /// skill to write or update the repository's map.
     ///
@@ -2533,7 +2533,7 @@ pub enum ActionRequest {
         project_id: String,
     },
     /// Open one agent session over several repositories, briefed to find the
-    /// links between them and write each into both projects' maps (ADR-0006).
+    /// links between them and write each into both projects' maps (ADR-0011).
     ///
     /// Refused with fewer than two, or with a worktree or agent session among
     /// them. The session runs at `settings.harness.agent_root`, else the

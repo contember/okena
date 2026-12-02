@@ -1,5 +1,5 @@
 //! Git for a store checkout okena syncs on a person's behalf — OpenSpec stores
-//! and knowledge stores alike (ADR-0004): status with the changed files, fetch,
+//! and knowledge stores alike (ADR-0009): status with the changed files, fetch,
 //! fast-forward pull, a commit of exactly the files a person picked, and a push
 //! that is a separate step so a failed one never costs the commit.
 //!

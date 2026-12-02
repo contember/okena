@@ -208,7 +208,7 @@ one when creating a store; everything else is a commit you asked for from the
 origin overview. Files are edited in the Library, in a terminal, or by an
 agent working in the checkout. The shared store git behind all of this, also
 used by spec and freeform origins, is described in
-[ADR-0004](../decisions/0004-store-commit-and-push.md).
+[ADR-0009](../decisions/0009-store-commit-and-push.md).
 
 ## In okena
 

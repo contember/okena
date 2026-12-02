@@ -1,6 +1,6 @@
 //! A store checkout's git state, as the harness shows it.
 //!
-//! Shared by OpenSpec stores and knowledge stores (ADR-0004): both are git
+//! Shared by OpenSpec stores and knowledge stores (ADR-0009): both are git
 //! checkouts okena fetches, fast-forwards, commits and pushes on a person's
 //! behalf, so both report the same shape. The git itself lives in
 //! `okena_git::store`.

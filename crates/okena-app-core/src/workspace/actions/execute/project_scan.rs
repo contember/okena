@@ -1,4 +1,4 @@
-//! Project maps: the Scan action and the map read (ADR-0005).
+//! Project maps: the Scan action and the map read (ADR-0010).
 //!
 //! An agent writes the map. okena decides where it goes and what the agent
 //! starts from (`okena_knowledge::project_scan`), points it at the

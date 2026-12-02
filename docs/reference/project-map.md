@@ -10,7 +10,7 @@ halves, both committed in the repository:
 
 An agent writes the map by following okena's [`project-map` skill](#the-project-map-skill).
 okena reads the map and never writes it
-([ADR-0005](../decisions/0005-project-maps.md)).
+([ADR-0010](../decisions/0010-project-maps.md)).
 
 ## Layout
 
@@ -146,7 +146,7 @@ The same `type` and `name` may appear only once in `exposes`, and once in
 
 A project's links to other projects are written in its own map, on both sides
 of each link, with no file above the projects
-([ADR-0006](../decisions/0006-project-links-on-both-sides.md)).
+([ADR-0011](../decisions/0011-project-links-on-both-sides.md)).
 
 ```yaml
 links:

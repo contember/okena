@@ -1,7 +1,7 @@
 //! A project's map: `project-map.yaml` at the top of its knowledge root.
 //!
 //! An agent writes the map, following okena's `project-map` skill, and the
-//! repository commits it; okena reads it and never writes it (ADR-0005). The
+//! repository commits it; okena reads it and never writes it (ADR-0010). The
 //! manifest is the half okena parses. The prose beside it, under
 //! `docs/project/`, is ordinary knowledge docs and needs nothing from here.
 //!

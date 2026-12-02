@@ -10,11 +10,11 @@
 //! - [`identity`]: a store's committed `.okena-knowledge/store.yaml`;
 //! - [`project`]: a project's `.okena/knowledge.yaml`;
 //! - [`project_map`]: a project's `project-map.yaml` — what the repo is, read
-//!   and validated (ADR-0005);
+//!   and validated (ADR-0010);
 //! - [`project_scan`]: where a scan writes a project's map and what it
 //!   starts from;
 //! - [`project_links`]: links between projects, matched and listed across
-//!   their maps (ADR-0006);
+//!   their maps (ADR-0011);
 //! - [`registry`]: okena's per-profile list of store checkouts;
 //! - [`tree`]: the entries inside one root;
 //! - [`discover`]: every root on this machine, with health;

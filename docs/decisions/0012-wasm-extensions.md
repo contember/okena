@@ -1,11 +1,11 @@
 ---
-id: 0007
+id: 0012
 title: Extensions from git run as sandboxed WASM in the daemon and return declarative views
 status: accepted
 date: 2026-09-18
 ---
 
-# 0007 — Extensions from git run as sandboxed WASM in the daemon and return declarative views
+# 0012 — Extensions from git run as sandboxed WASM in the daemon and return declarative views
 
 ## Context
 

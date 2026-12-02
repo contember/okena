@@ -139,7 +139,7 @@ pub const PARTIALS: &[(&str, &str)] = &[
     ),
 ];
 
-/// The skill that tells an agent how to map a repository (ADR-0005).
+/// The skill that tells an agent how to map a repository (ADR-0010).
 pub const PROJECT_MAP_SKILL: &str = "project-map";
 
 /// okena's skills: whole Agent Skills handed to an agent as they are, never

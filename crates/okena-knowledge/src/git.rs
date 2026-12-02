@@ -1,5 +1,5 @@
 //! The git a knowledge checkout needs: clone, plus the store git every store
-//! shares (`okena_git::store`, ADR-0004) — sync state with the changed files,
+//! shares (`okena_git::store`, ADR-0009) — sync state with the changed files,
 //! fetch, fast-forward pull, and a commit of picked files with a separate push
 //! — its errors carried over as [`KnowledgeError`]s with their codes.
 //!

@@ -150,7 +150,7 @@ pub enum KnowledgeRootKind {
 }
 
 /// A store checkout's sync state and changed files. The shape is shared with
-/// OpenSpec stores (ADR-0004).
+/// OpenSpec stores (ADR-0009).
 pub type KnowledgeGitStatus = crate::store_git::StoreGitStatus;
 
 /// How many entries of each kind a root holds.

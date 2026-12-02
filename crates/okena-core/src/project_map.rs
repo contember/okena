@@ -4,7 +4,7 @@
 //! into, the concepts those areas implement, what it exposes to other projects
 //! and consumes from them, and how it is built and run. An agent writes it into
 //! the repo's knowledge root and the repo commits it; okena only reads it
-//! (ADR-0005, `docs/reference/project-map.md`):
+//! (ADR-0010, `docs/reference/project-map.md`):
 //!
 //! ```text
 //! <knowledge root>/
@@ -42,7 +42,7 @@ pub struct ProjectMap {
     pub ci: Vec<Pipeline>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub infrastructure: Vec<InfraResource>,
-    /// Links to other projects, written on both sides of each (ADR-0006).
+    /// Links to other projects, written on both sides of each (ADR-0011).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub links: Vec<Link>,
 }
@@ -240,7 +240,7 @@ impl LinkDirection {
 
 /// A link to another project, as one of its two manifests records it.
 ///
-/// Written on both sides (ADR-0006): `uses` in the map of the project that
+/// Written on both sides (ADR-0011): `uses` in the map of the project that
 /// uses the other, `used_by` in the other's, with the same `type` and `name`,
 /// so each project's map says on its own what it is connected to.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

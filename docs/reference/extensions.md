@@ -10,7 +10,7 @@ The four extensions compiled into okena (claude, codex, github, updater) are a
 separate, older mechanism (`okena-extensions`); they share only the
 `enabled_extensions` setting and Settings → Extensions page.
 
-Why this shape: [ADR-0007](../decisions/0007-wasm-extensions.md).
+Why this shape: [ADR-0012](../decisions/0012-wasm-extensions.md).
 
 | Piece | Where |
 |---|---|

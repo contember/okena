@@ -1,4 +1,4 @@
-//! Links between projects, read from their maps (ADR-0006).
+//! Links between projects, read from their maps (ADR-0011).
 //!
 //! Two sources, merged into one list:
 //!

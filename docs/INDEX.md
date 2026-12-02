@@ -44,12 +44,12 @@ Architecture and build rules live next to the code, not here:
   ([launch context](reference/knowledge.md#launch-context)).
 - **Project maps** — each repository maps its areas, concepts, and what it
   exposes and consumes, as docs plus a validated `project-map.yaml` written by
-  an agent ([ADR-0005](decisions/0005-project-maps.md),
+  an agent ([ADR-0010](decisions/0010-project-maps.md),
   [reference](reference/project-map.md)), scanned from and shown in a
   repository's project info panel, and linked to each other on both sides
-  ([ADR-0006](decisions/0006-project-links-on-both-sides.md)), and seen
+  ([ADR-0011](decisions/0011-project-links-on-both-sides.md)), and seen
   together on the projects overview's [canvas](reference/project-map.md#the-canvas).
 - **Extensions from git** — WASM components installed from a team's git repo,
   run sandboxed in the daemon, drawn natively in every client, and able to
-  launch agent sessions ([ADR-0007](decisions/0007-wasm-extensions.md),
+  launch agent sessions ([ADR-0012](decisions/0012-wasm-extensions.md),
   [reference](reference/extensions.md), examples in `examples/extension-library`).

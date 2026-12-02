@@ -1,15 +1,15 @@
 ---
-id: 0006
+id: 0011
 title: Links between projects are written into both projects' maps
 status: accepted
 date: 2026-09-13
 ---
 
-# 0006 — Links between projects are written into both projects' maps
+# 0011 — Links between projects are written into both projects' maps
 
 ## Context
 
-[ADR-0005](0005-project-maps.md) puts each repository's map in that
+[ADR-0010](0010-project-maps.md) puts each repository's map in that
 repository, committed, and leaves one question open: where a link between two
 projects is written. A link belongs to two repositories. okena can match most
 links itself, one project's `consumes` against another's `exposes`, but a

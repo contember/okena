@@ -67,10 +67,10 @@ pub enum Flow {
     /// extension is built against are the same every time, and only the
     /// summary changes.
     ExtensionBuild,
-    /// Writing or updating a repository's project map (ADR-0005).
+    /// Writing or updating a repository's project map (ADR-0010).
     ProjectScan,
     /// Finding the links between several repositories and writing each into
-    /// both of their maps (ADR-0006).
+    /// both of their maps (ADR-0011).
     ProjectsScan,
 }
 
