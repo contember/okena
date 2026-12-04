@@ -241,6 +241,8 @@ jobs:
     needs: [build]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
+    # holds the GitHub App key for the Homebrew tap; only v* tags may use it
+    environment: release
     timeout-minutes: 10
     permissions:
       contents: write
@@ -278,6 +280,7 @@ jobs:
           private-key: ${{ secrets.CONTEMBER_BOT_APP_PRIVATE_KEY }}
           owner: contember
           repositories: homebrew-okena
+          permission-contents: write
 
       - name: Update Homebrew tap
         if: steps.meta.outputs.prerelease == 'false'
