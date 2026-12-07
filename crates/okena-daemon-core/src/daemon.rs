@@ -168,6 +168,44 @@ fn kill_stale_terminal_sessions(
     }
 }
 
+/// How long the removed-worktrees notice stays up; long enough to read a list
+/// of names on a client that is still starting.
+const REMOVED_WORKTREES_TOAST_TTL: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Names listed in the removed-worktrees notice; the rest are counted.
+const REMOVED_WORKTREES_LISTED: usize = 5;
+
+/// The notice for worktree projects the load dropped, or `None` when it dropped
+/// none. Their terminals are gone with them, so the user must hear of it.
+fn removed_worktrees_toast(names: &[String]) -> Option<ApiToast> {
+    let message = match names {
+        [] => return None,
+        [_] => "Removed a worktree project whose checkout is missing".to_string(),
+        _ => format!(
+            "Removed {} worktree projects whose checkout is missing",
+            names.len()
+        ),
+    };
+    let mut detail = names
+        .iter()
+        .take(REMOVED_WORKTREES_LISTED)
+        .map(String::as_str)
+        .collect::<Vec<_>>()
+        .join(", ");
+    if names.len() > REMOVED_WORKTREES_LISTED {
+        detail.push_str(&format!(
+            " and {} more",
+            names.len() - REMOVED_WORKTREES_LISTED
+        ));
+    }
+    Some(
+        okena_state::Toast::warning(message)
+            .with_detail(detail)
+            .with_ttl(REMOVED_WORKTREES_TOAST_TTL)
+            .to_api(),
+    )
+}
+
 /// Keep polling the command loop until its provisional backend migration ends.
 async fn finish_backend_migration_before_shutdown<F>(
     workspace: &Arc<Mutex<Workspace>>,
@@ -198,6 +236,9 @@ pub struct DaemonParams {
     pub workspace_data: WorkspaceData,
     /// Persistent sessions whose stale worktree rows were discarded on load.
     pub stale_terminal_ids: Vec<TerminalSessionTeardown>,
+    /// Names of the worktree projects discarded on load because their checkout
+    /// is gone; the first client to connect is told about them.
+    pub removed_worktrees: Vec<String>,
     /// The app settings (font / theme / shell / session backend), loaded once at
     /// startup and shared with [`DaemonConfig`] as the settings write path.
     pub settings: AppSettings,
@@ -251,6 +292,9 @@ pub struct DaemonCore {
     /// server fans them out to clients. The daemon has no surface of its own, so
     /// this is how hook-failure notifications reach the GUI.
     toast_tx: Arc<tokio::sync::broadcast::Sender<ApiToast>>,
+    /// Toasts raised before any client could connect, held by the toast loop
+    /// until one does.
+    startup_toasts: Vec<ApiToast>,
     /// Client terminal subscriptions (connection id -> subscribed terminal ids),
     /// shared with the remote server. The git poll reads it to fan out the
     /// expensive `gh` PR/CI lookups only for projects a client is viewing.
@@ -326,6 +370,7 @@ impl DaemonCore {
             Ok(latest) => {
                 params.workspace_data = latest.data;
                 params.stale_terminal_ids = latest.stale_terminal_ids;
+                params.removed_worktrees = latest.removed_worktrees;
                 true
             }
             Err(error) => {
@@ -389,6 +434,9 @@ impl DaemonCore {
         let terminals: TerminalsRegistry = Arc::new(Mutex::new(HashMap::new()));
         let backend: Arc<dyn TerminalBackend> = Arc::new(LocalBackend::new(pty_manager.clone()));
         kill_stale_terminal_sessions(backend.as_ref(), &params.stale_terminal_ids);
+        let startup_toasts: Vec<ApiToast> = removed_worktrees_toast(&params.removed_worktrees)
+            .into_iter()
+            .collect();
 
         // ── 3. Workspace + reactor ───────────────────────────────────────────
         let workspace = Workspace::new(params.workspace_data);
@@ -548,6 +596,7 @@ impl DaemonCore {
             state_version,
             git_status_tx,
             toast_tx,
+            startup_toasts,
             remote_subscribed_terminals,
             remote_visible_projects,
             git_poll_trigger_tx,
@@ -584,6 +633,7 @@ impl DaemonCore {
             state_version,
             git_status_tx,
             toast_tx,
+            startup_toasts,
             remote_subscribed_terminals,
             remote_visible_projects,
             git_poll_trigger_tx,
@@ -679,6 +729,7 @@ impl DaemonCore {
                 reactor.hook_monitor.clone(),
                 (*toast_tx).clone(),
                 reactor.state_version.clone(),
+                startup_toasts,
             ));
 
             // Materialize PTYs for every restored project's uninitialized
@@ -1316,5 +1367,41 @@ mod shutdown_tests {
         });
 
         assert_eq!(&*events.lock(), &["autosave", "final"]);
+    }
+}
+
+#[cfg(test)]
+mod removed_worktrees_toast_tests {
+    use super::*;
+
+    #[test]
+    fn no_removed_worktree_raises_no_toast() {
+        assert!(removed_worktrees_toast(&[]).is_none());
+    }
+
+    #[test]
+    fn removed_worktrees_are_named_in_a_warning() {
+        let toast = removed_worktrees_toast(&["feature-x".to_string(), "fix-y".to_string()])
+            .expect("a removal is reported");
+
+        assert_eq!(toast.level, "warning");
+        assert_eq!(
+            toast.message,
+            "Removed 2 worktree projects whose checkout is missing"
+        );
+        assert_eq!(toast.detail.as_deref(), Some("feature-x, fix-y"));
+        assert_eq!(toast.ttl_ms, 30_000);
+    }
+
+    #[test]
+    fn a_long_list_of_removed_worktrees_is_counted_past_five() {
+        let names: Vec<String> = (1..=7).map(|i| format!("wt{i}")).collect();
+
+        let toast = removed_worktrees_toast(&names).expect("a removal is reported");
+
+        assert_eq!(
+            toast.detail.as_deref(),
+            Some("wt1, wt2, wt3, wt4, wt5 and 2 more")
+        );
     }
 }

@@ -180,6 +180,7 @@ fn run_headless(listen_addr: Option<IpAddr>) -> anyhow::Result<()> {
         persistence::LoadedWorkspace {
             data: persistence::default_workspace(),
             stale_terminal_ids: Vec::new(),
+            removed_worktrees: Vec::new(),
         }
     });
     let listen_addrs =
@@ -189,6 +190,7 @@ fn run_headless(listen_addr: Option<IpAddr>) -> anyhow::Result<()> {
     let params = okena_daemon_core::DaemonParams {
         workspace_data: loaded_workspace.data,
         stale_terminal_ids: loaded_workspace.stale_terminal_ids,
+        removed_worktrees: loaded_workspace.removed_worktrees,
         settings: app_settings,
         session_backend,
         listen_addrs,

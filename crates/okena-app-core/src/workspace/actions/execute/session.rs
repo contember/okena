@@ -1564,6 +1564,7 @@ mod tests {
                 Ok(LoadedWorkspace {
                     data: WorkspaceData::empty(),
                     stale_terminal_ids: Vec::new(),
+                    removed_worktrees: Vec::new(),
                 })
             },
         );

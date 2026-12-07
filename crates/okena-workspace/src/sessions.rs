@@ -149,7 +149,7 @@ fn prepare_loaded_session(
     let session_backend = backend.resolve();
     let clear_ids = !session_backend.supports_persistence();
     validate_workspace_data(&mut data, clear_ids, backend);
-    let stale_terminal_ids = super::persistence::sync_worktrees_with_backend_and_shell(
+    let sweep = super::persistence::sync_worktrees_with_backend_and_shell(
         &mut data,
         backend,
         global_default_shell,
@@ -157,7 +157,8 @@ fn prepare_loaded_session(
 
     LoadedWorkspace {
         data,
-        stale_terminal_ids,
+        stale_terminal_ids: sweep.stale_terminal_ids,
+        removed_worktrees: sweep.removed_worktrees,
     }
 }
 

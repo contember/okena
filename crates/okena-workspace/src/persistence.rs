@@ -66,6 +66,15 @@ pub const WORKSPACE_VERSION: u32 = 2;
 pub struct LoadedWorkspace {
     pub data: WorkspaceData,
     pub stale_terminal_ids: Vec<TerminalSessionTeardown>,
+    /// Names of worktree projects dropped on load because their checkout is
+    /// gone. The caller tells the user; their terminals are in `stale_terminal_ids`.
+    pub removed_worktrees: Vec<String>,
+}
+
+/// What [`sync_worktrees_with_backend_and_shell`] removed.
+pub(crate) struct WorktreeSweep {
+    pub stale_terminal_ids: Vec<TerminalSessionTeardown>,
+    pub removed_worktrees: Vec<String>,
 }
 
 /// Get the config directory for the active profile.
@@ -500,14 +509,14 @@ pub fn load_workspace_with_cleanup_for_shell(
         let session_backend = backend.resolve();
         let clear_ids = !session_backend.supports_persistence();
         validate_workspace_data(&mut data, clear_ids, backend);
-        let stale_terminal_ids =
-            sync_worktrees_with_backend_and_shell(&mut data, backend, global_default_shell);
+        let sweep = sync_worktrees_with_backend_and_shell(&mut data, backend, global_default_shell);
 
         // Successful load — allow saving
         LOADED_FROM_DEFAULT.store(false, Ordering::Relaxed);
         Ok(LoadedWorkspace {
             data,
-            stale_terminal_ids,
+            stale_terminal_ids: sweep.stale_terminal_ids,
+            removed_worktrees: sweep.removed_worktrees,
         })
     } else {
         let bak_path = path.with_extension("json.bak");
@@ -527,6 +536,7 @@ pub fn load_workspace_with_cleanup_for_shell(
         Ok(LoadedWorkspace {
             data: default_workspace(),
             stale_terminal_ids: Vec::new(),
+            removed_worktrees: Vec::new(),
         })
     }
 }
@@ -1042,7 +1052,7 @@ pub(crate) fn migrate_workspace(mut data: WorkspaceData) -> WorkspaceData {
 /// Ordinary projects remain untouched unless their persisted `is_creating`
 /// marker proves that their creation was interrupted.
 #[cfg(test)]
-pub(crate) fn sync_worktrees(data: &mut WorkspaceData) -> Vec<TerminalSessionTeardown> {
+pub(crate) fn sync_worktrees(data: &mut WorkspaceData) -> WorktreeSweep {
     sync_worktrees_with_backend_and_shell(data, SessionBackend::None, &ShellType::Default)
 }
 
@@ -1050,7 +1060,7 @@ pub(crate) fn sync_worktrees_with_backend_and_shell(
     data: &mut WorkspaceData,
     backend_preference: SessionBackend,
     global_default_shell: &ShellType,
-) -> Vec<TerminalSessionTeardown> {
+) -> WorktreeSweep {
     backfill_worktree_checkout_roots(data);
 
     let stale_ids: Vec<String> = data
@@ -1064,6 +1074,13 @@ pub(crate) fn sync_worktrees_with_backend_and_shell(
             }
         })
         .map(|p| p.id.clone())
+        .collect();
+
+    let removed_worktrees: Vec<String> = data
+        .projects
+        .iter()
+        .filter(|project| project.worktree_info.is_some() && stale_ids.contains(&project.id))
+        .map(|project| project.name.clone())
         .collect();
 
     let mut stale_terminal_ids: Vec<TerminalSessionTeardown> = data
@@ -1146,7 +1163,10 @@ pub(crate) fn sync_worktrees_with_backend_and_shell(
         p.is_creating = false;
     }
 
-    stale_terminal_ids
+    WorktreeSweep {
+        stale_terminal_ids,
+        removed_worktrees,
+    }
 }
 
 /// Whether what an interrupted create left on disk is worth keeping.
@@ -2966,6 +2986,37 @@ mod tests {
     }
 
     #[test]
+    fn sync_worktrees_names_the_worktrees_it_removes() {
+        // Startup tells the user from this list; a silent sweep is how an OOM
+        // restart lost worktree terminals with no trace.
+        let mut missing = make_worktree_project("wt-missing", "p1");
+        missing.name = "feature-x".to_string();
+        missing.path = format!("/nonexistent/okena-worktree-{}", uuid::Uuid::new_v4());
+        if let Some(info) = missing.worktree_info.as_mut() {
+            info.worktree_path = missing.path.clone();
+        }
+        let mut live = make_worktree_project("wt-live", "p1");
+        live.path = std::env::temp_dir().to_string_lossy().into_owned();
+        if let Some(info) = live.worktree_info.as_mut() {
+            info.worktree_path = live.path.clone();
+        }
+        let mut interrupted_clone = make_project("clone");
+        interrupted_clone.path = format!("/nonexistent/okena-clone-{}", uuid::Uuid::new_v4());
+        interrupted_clone.is_creating = true;
+
+        let mut data = make_workspace(
+            vec![make_project("p1"), missing, live, interrupted_clone],
+            vec!["p1", "wt-missing", "wt-live", "clone"],
+            vec![],
+        );
+
+        let sweep = sync_worktrees(&mut data);
+
+        assert_eq!(sweep.removed_worktrees, vec!["feature-x".to_string()]);
+        assert!(data.projects.iter().any(|p| p.id == "wt-live"));
+    }
+
+    #[test]
     fn sync_worktrees_cleans_up_stale_worktree_from_folders() {
         let mut wt_project = make_project("wt1");
         wt_project.path = "/nonexistent/path".to_string();
@@ -3383,7 +3434,7 @@ mod tests {
         );
 
         let mut data = make_workspace(vec![parent, wt], vec!["p1", "wt1"], vec![]);
-        let stale_terminal_ids = sync_worktrees(&mut data);
+        let stale_terminal_ids = sync_worktrees(&mut data).stale_terminal_ids;
 
         let p1 = data.projects.iter().find(|p| p.id == "p1").unwrap();
         assert!(
@@ -3472,7 +3523,8 @@ mod tests {
         );
 
         let stale =
-            sync_worktrees_with_backend_and_shell(&mut data, SessionBackend::None, &ShellType::Cmd);
+            sync_worktrees_with_backend_and_shell(&mut data, SessionBackend::None, &ShellType::Cmd)
+                .stale_terminal_ids;
         let route = |id: &str| {
             stale
                 .iter()
@@ -3520,7 +3572,8 @@ mod tests {
             &ShellType::Wsl {
                 distro: Some("Debian".to_string()),
             },
-        );
+        )
+        .stale_terminal_ids;
 
         assert!(matches!(
             stale.as_slice(),
