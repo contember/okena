@@ -400,6 +400,36 @@ fn wait_for_spawned_daemon_in(dir: &Path, child: &mut Child, timeout: Duration) 
     }
 }
 
+/// Wait for a just-spawned `child` to make a daemon reachable in `dir`.
+///
+/// A child that exits fails at once with its status and log tail, unless
+/// `lock_held_elsewhere` says it lost the instance lock to another daemon,
+/// which is then awaited for the rest of `timeout`.
+fn await_spawned_daemon_in(
+    dir: &Path,
+    child: &mut Child,
+    timeout: Duration,
+    spawned_at: SystemTime,
+    lock_held_elsewhere: impl Fn() -> bool,
+) -> Result<LocalDaemon, String> {
+    let deadline = Instant::now() + timeout;
+    match wait_for_spawned_daemon_in(dir, child, timeout) {
+        SpawnWait::Ready(daemon) => Ok(daemon),
+        // The flock itself, not the lockfile's PID: a winner writes its PID
+        // only after taking the lock.
+        SpawnWait::Exited(status) if lock_held_elsewhere() => {
+            wait_until_reachable_in(dir, deadline.saturating_duration_since(Instant::now()))
+                .ok_or_else(|| {
+                    format!(
+                        "Daemon exited during startup ({status}) while another process holds the instance lock, and no daemon became reachable in time."
+                    )
+                })
+        }
+        SpawnWait::Exited(status) => Err(spawn_exit_error(dir, status, spawned_at)),
+        SpawnWait::TimedOut => Err("Daemon did not become ready in time.".into()),
+    }
+}
+
 /// Lines of the daemon log quoted when a spawned daemon exits during startup.
 const SPAWN_LOG_TAIL_LINES: usize = 20;
 /// Bytes read from the end of the log to find those lines.
@@ -445,8 +475,17 @@ fn read_log_tail_since(path: &Path, since: SystemTime) -> Option<String> {
         // The read began mid-line.
         lines.remove(0);
     }
-    let tail = &lines[lines.len().saturating_sub(SPAWN_LOG_TAIL_LINES)..];
-    let tail = tail.join("\n");
+    let tail_start = lines.len().saturating_sub(SPAWN_LOG_TAIL_LINES);
+    let mut quoted: Vec<&str> = Vec::new();
+    // A panic's backtrace can push its message, logged at error level, out of
+    // the tail; quote the last error line above an elision mark.
+    if let Some(error_line) = lines.iter().rposition(|line| line.contains(" ERROR "))
+        && error_line < tail_start
+    {
+        quoted.extend([lines[error_line], "…"]);
+    }
+    quoted.extend(&lines[tail_start..]);
+    let tail = quoted.join("\n");
     (!tail.trim().is_empty()).then_some(tail)
 }
 
@@ -949,22 +988,15 @@ pub fn ensure_local_daemon_in(
     }
 
     let spawned_at = SystemTime::now();
-    let deadline = Instant::now() + spawn_timeout;
     let mut child = spawn_daemon().map_err(|e| format!("Failed to spawn daemon: {e}"))?;
-    let ready = match wait_for_spawned_daemon_in(dir, &mut child, spawn_timeout) {
-        SpawnWait::Ready(daemon) => Some(daemon),
-        // A child that lost the instance-lock race to another daemon exits at
-        // once; attach to the winner as soon as it answers.
-        SpawnWait::Exited(_) if instance_lock_owner_alive() => {
-            wait_until_reachable_in(dir, deadline.saturating_duration_since(Instant::now()))
-        }
-        SpawnWait::Exited(status) => {
-            return Err(spawn_exit_error(dir, status, spawned_at));
-        }
-        SpawnWait::TimedOut => None,
-    };
-    match ready {
-        Some(daemon) => {
+    match await_spawned_daemon_in(
+        dir,
+        &mut child,
+        spawn_timeout,
+        spawned_at,
+        instance_lock_is_held,
+    ) {
+        Ok(daemon) => {
             let spawned_this_daemon = daemon.pid == child.id();
             if !spawned_this_daemon {
                 log::info!(
@@ -991,10 +1023,10 @@ pub fn ensure_local_daemon_in(
                 }
             }
         }
-        None => {
+        Err(e) => {
             let _ = child.kill();
             let _ = child.wait();
-            Err("Daemon did not become ready in time.".into())
+            Err(e)
         }
     }
 }
@@ -1866,17 +1898,22 @@ mod tests {
 
         let mut child = child_exiting_with(3);
         let start = Instant::now();
-        let status = match wait_for_spawned_daemon_in(&dir, &mut child, Duration::from_secs(30)) {
-            SpawnWait::Exited(status) => status,
-            other => panic!("expected the exit to be noticed, got {other:?}"),
+        let error = match await_spawned_daemon_in(
+            &dir,
+            &mut child,
+            Duration::from_secs(30),
+            spawned_at,
+            || false,
+        ) {
+            Ok(daemon) => panic!("no daemon was advertised, got {daemon:?}"),
+            Err(error) => error,
         };
         assert!(
             start.elapsed() < Duration::from_secs(5),
             "an exited child must not wait out the spawn timeout"
         );
+        let status = child.wait().unwrap();
         assert_eq!(status.code(), Some(3));
-
-        let error = spawn_exit_error(&dir, status, spawned_at);
         assert!(error.contains(&status.to_string()), "{error}");
         assert!(
             error.contains("Headless daemon failed: port in use"),
@@ -1887,6 +1924,74 @@ mod tests {
             !error.contains("line 11\n"),
             "only the last {SPAWN_LOG_TAIL_LINES} lines: {error}"
         );
+    }
+
+    #[test]
+    fn spawned_daemon_that_lost_the_instance_lock_attaches_to_the_winner() {
+        let dir = temp_dir();
+        let port = spawn_health_server();
+        let advertise_winner = || {
+            std::fs::write(
+                dir.join("remote.json"),
+                format!(
+                    r#"{{"port": {port}, "pid": {}, "tls": false}}"#,
+                    std::process::id()
+                ),
+            )
+            .unwrap();
+            true
+        };
+
+        let mut child = child_exiting_with(1);
+        let daemon = await_spawned_daemon_in(
+            &dir,
+            &mut child,
+            Duration::from_secs(30),
+            SystemTime::now(),
+            advertise_winner,
+        )
+        .expect("attach to the lock winner");
+        assert_eq!(daemon.port, port);
+    }
+
+    #[test]
+    fn lock_winner_that_never_answers_keeps_the_exit_status() {
+        let dir = temp_dir();
+        let mut child = child_exiting_with(1);
+        let error = match await_spawned_daemon_in(
+            &dir,
+            &mut child,
+            Duration::from_millis(300),
+            SystemTime::now(),
+            || true,
+        ) {
+            Ok(daemon) => panic!("no daemon was advertised, got {daemon:?}"),
+            Err(error) => error,
+        };
+        let status = child.wait().unwrap();
+        assert!(error.contains(&status.to_string()), "{error}");
+        assert!(error.contains("instance lock"), "{error}");
+    }
+
+    #[test]
+    fn log_tail_keeps_an_error_line_pushed_out_by_a_backtrace() {
+        let dir = temp_dir();
+        let log_path = dir.join("panic.log");
+        let backtrace: String = (0..40).map(|n| format!("  {n}: frame\n")).collect();
+        let log = format!(
+            "[2026-12-07T15:31:14Z INFO  okena] starting\n[2026-12-07T15:31:14Z ERROR okena] PANIC: boom\n{backtrace}"
+        );
+        std::fs::write(&log_path, log).unwrap();
+
+        let tail = read_log_tail_since(&log_path, SystemTime::now()).expect("fresh log");
+        let mut lines = tail.lines();
+        assert_eq!(
+            lines.next(),
+            Some("[2026-12-07T15:31:14Z ERROR okena] PANIC: boom")
+        );
+        assert_eq!(lines.next(), Some("…"));
+        assert_eq!(lines.next(), Some("  20: frame"));
+        assert_eq!(tail.lines().last(), Some("  39: frame"));
     }
 
     #[test]
