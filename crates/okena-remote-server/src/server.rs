@@ -227,7 +227,7 @@ impl RemoteServer {
                 state_version,
                 start_time,
                 git_status,
-                toast_tx,
+                toast_tx.clone(),
                 presentation_tx,
                 remote_subscribed_terminals,
                 remote_visible_projects,
@@ -267,12 +267,14 @@ impl RemoteServer {
                 })
                 .collect();
             if !unbound.is_empty() {
-                let app = app.clone();
-                let tls_config = tls_server_config.clone();
-                let shutdown_rx = shutdown_rx_clone.clone();
-                tcp_servers.push(tokio::spawn(async move {
-                    retry_unbound(unbound, port, app, tls_config, shutdown_rx).await;
-                }));
+                tcp_servers.push(tokio::spawn(retry_unbound(
+                    unbound,
+                    port,
+                    app.clone(),
+                    tls_server_config.clone(),
+                    toast_tx,
+                    shutdown_rx_clone.clone(),
+                )));
             }
             let _ = shutdown_rx_clone.changed().await;
             for handle in tcp_servers {
@@ -381,7 +383,14 @@ async fn bind_listeners(bind_addrs: &[IpAddr]) -> std::io::Result<BoundListeners
         let Ok(listeners) = bind_all_on_port(&local, port).await else {
             continue;
         };
-        if let Some(bound) = bind_remote_on_port(listeners, &remote, port, false).await {
+        let bound = bind_remote_on_port(listeners, &remote, port).await;
+        // A port taken on a remote address moves the whole server to the next
+        // port; only an address that cannot bind at all is left unbound.
+        if !bound
+            .unbound
+            .iter()
+            .any(|(_, e)| e.kind() == std::io::ErrorKind::AddrInUse)
+        {
             return Ok(bound);
         }
     }
@@ -393,32 +402,27 @@ async fn bind_listeners(bind_addrs: &[IpAddr]) -> std::io::Result<BoundListeners
     let port = first.local_addr()?.port();
     let mut listeners = vec![(*primary, first)];
     listeners.extend(bind_all_on_port(rest, port).await?);
-    Ok(bind_remote_on_port(listeners, &remote, port, true)
-        .await
-        .expect("a final attempt never rejects the port"))
+    Ok(bind_remote_on_port(listeners, &remote, port).await)
 }
 
-/// Add the remote listeners on `port`. Returns `None` when a remote address has
-/// the port in use (so the caller tries the next one), unless `final_attempt`.
+/// Add the remote listeners on `port`; the ones that fail go to `unbound`.
 async fn bind_remote_on_port(
     mut listeners: Vec<(IpAddr, tokio::net::TcpListener)>,
     remote: &[IpAddr],
     port: u16,
-    final_attempt: bool,
-) -> Option<BoundListeners> {
+) -> BoundListeners {
     let mut unbound = Vec::new();
     for addr in remote {
         match tokio::net::TcpListener::bind(SocketAddr::new(*addr, port)).await {
             Ok(listener) => listeners.push((*addr, listener)),
-            Err(e) if e.kind() == std::io::ErrorKind::AddrInUse && !final_attempt => return None,
             Err(e) => unbound.push((*addr, e)),
         }
     }
-    Some(BoundListeners {
+    BoundListeners {
         port,
         listeners,
         unbound,
-    })
+    }
 }
 
 async fn bind_all_on_port(
@@ -433,24 +437,38 @@ async fn bind_all_on_port(
     Ok(listeners)
 }
 
+/// An address still waiting to bind, with the kind of its last error.
+struct PendingAddr {
+    addr: IpAddr,
+    last_error: std::io::ErrorKind,
+}
+
 /// Try each still-unbound address once on `port`; return the ones that bound
-/// and leave the rest in `unbound`.
+/// and leave the rest in `pending`. A new kind of error is logged as a warning
+/// (e.g. the address appeared but the port is taken on it), a repeat at debug.
 async fn bind_unbound(
-    unbound: &mut Vec<IpAddr>,
+    pending: &mut Vec<PendingAddr>,
     port: u16,
 ) -> Vec<(IpAddr, tokio::net::TcpListener)> {
     let mut bound = Vec::new();
-    let mut still_unbound = Vec::new();
-    for addr in unbound.drain(..) {
+    let mut still_pending = Vec::new();
+    for PendingAddr { addr, last_error } in pending.drain(..) {
         match tokio::net::TcpListener::bind(SocketAddr::new(addr, port)).await {
             Ok(listener) => bound.push((addr, listener)),
             Err(e) => {
-                log::debug!("Remote control server still cannot listen on {addr}:{port}: {e}");
-                still_unbound.push(addr);
+                if e.kind() == last_error {
+                    log::debug!("Remote control server still cannot listen on {addr}:{port}: {e}");
+                } else {
+                    log::warn!("Remote control server still cannot listen on {addr}:{port}: {e}");
+                }
+                still_pending.push(PendingAddr {
+                    addr,
+                    last_error: e.kind(),
+                });
             }
         }
     }
-    *unbound = still_unbound;
+    *pending = still_pending;
     bound
 }
 
@@ -461,9 +479,16 @@ async fn retry_unbound(
     port: u16,
     app: axum::Router,
     tls_config: Option<Arc<rustls::ServerConfig>>,
+    toast_tx: Arc<tokio::sync::broadcast::Sender<ApiToast>>,
     mut shutdown_rx: watch::Receiver<bool>,
 ) {
-    let mut pending: Vec<IpAddr> = unbound.into_iter().map(|(addr, _)| addr).collect();
+    let mut pending: Vec<PendingAddr> = unbound
+        .into_iter()
+        .map(|(addr, error)| PendingAddr {
+            addr,
+            last_error: error.kind(),
+        })
+        .collect();
     let mut servers = Vec::new();
     let mut interval = tokio::time::interval(UNBOUND_RETRY_INTERVAL);
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -475,6 +500,10 @@ async fn retry_unbound(
         }
         for (addr, listener) in bind_unbound(&mut pending, port).await {
             log::info!("Remote control server now listening on {addr}:{port}");
+            // No receiver (no client connected) just drops it.
+            let _ = toast_tx.send(
+                okena_state::Toast::info(format!("Remote access is available on {addr}")).to_api(),
+            );
             servers.push(spawn_tcp_server(
                 addr,
                 listener,
@@ -723,15 +752,79 @@ mod tests {
     async fn unbound_address_binds_once_it_becomes_available() {
         let occupant = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = occupant.local_addr().unwrap();
-        let mut pending = vec![addr.ip()];
+        let mut pending = vec![PendingAddr {
+            addr: addr.ip(),
+            last_error: std::io::ErrorKind::AddrNotAvailable,
+        }];
 
         assert!(bind_unbound(&mut pending, addr.port()).await.is_empty());
-        assert_eq!(pending, vec![addr.ip()]);
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].last_error, std::io::ErrorKind::AddrInUse);
 
         drop(occupant);
         let bound = bind_unbound(&mut pending, addr.port()).await;
         assert_eq!(bound.len(), 1);
         assert!(pending.is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn retry_serves_a_recovered_address_and_stops_on_shutdown() {
+        let occupant = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = occupant.local_addr().unwrap();
+        let app = axum::Router::new().route("/health", axum::routing::get(|| async { "ok" }));
+        let (toast_tx, mut toasts) = tokio::sync::broadcast::channel(4);
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let in_use = std::io::Error::from(std::io::ErrorKind::AddrInUse);
+        let retry = tokio::spawn(retry_unbound(
+            vec![(addr.ip(), in_use)],
+            addr.port(),
+            app,
+            None,
+            Arc::new(toast_tx),
+            shutdown_rx,
+        ));
+
+        drop(occupant);
+        let toast = toasts.recv().await.expect("a recovery toast");
+        assert!(toast.message.contains("127.0.0.1"), "{}", toast.message);
+
+        let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+        tokio::io::AsyncWriteExt::write_all(
+            &mut stream,
+            b"GET /health HTTP/1.1\r\nhost: x\r\nconnection: close\r\n\r\n",
+        )
+        .await
+        .unwrap();
+        let mut response = String::new();
+        tokio::io::AsyncReadExt::read_to_string(&mut stream, &mut response)
+            .await
+            .unwrap();
+        assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+
+        shutdown_tx.send(true).unwrap();
+        retry.await.expect("the retry task ends on shutdown");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn retry_stops_on_shutdown_while_an_address_is_still_missing() {
+        let (toast_tx, _toasts) = tokio::sync::broadcast::channel(4);
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let missing: IpAddr = MISSING_ADDR.parse().unwrap();
+        let retry = tokio::spawn(retry_unbound(
+            vec![(
+                missing,
+                std::io::Error::from(std::io::ErrorKind::AddrNotAvailable),
+            )],
+            19100,
+            axum::Router::new(),
+            None,
+            Arc::new(toast_tx),
+            shutdown_rx,
+        ));
+
+        tokio::time::sleep(UNBOUND_RETRY_INTERVAL * 3).await;
+        shutdown_tx.send(true).unwrap();
+        retry.await.expect("the retry task ends on shutdown");
     }
 
     #[test]
