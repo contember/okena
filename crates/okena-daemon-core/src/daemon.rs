@@ -172,20 +172,35 @@ fn kill_stale_terminal_sessions(
 /// of names on a client that is still starting.
 const REMOVED_WORKTREES_TOAST_TTL: std::time::Duration = std::time::Duration::from_secs(30);
 
+/// Names listed in the removed-worktrees notice; the rest are counted.
+const REMOVED_WORKTREES_LISTED: usize = 5;
+
 /// The notice for worktree projects the load dropped, or `None` when it dropped
 /// none. Their terminals are gone with them, so the user must hear of it.
 fn removed_worktrees_toast(names: &[String]) -> Option<ApiToast> {
     let message = match names {
         [] => return None,
-        [_] => "Removed a worktree project whose checkout no longer exists".to_string(),
+        [_] => "Removed a worktree project whose checkout is missing".to_string(),
         _ => format!(
-            "Removed {} worktree projects whose checkout no longer exists",
+            "Removed {} worktree projects whose checkout is missing",
             names.len()
         ),
     };
+    let mut detail = names
+        .iter()
+        .take(REMOVED_WORKTREES_LISTED)
+        .map(String::as_str)
+        .collect::<Vec<_>>()
+        .join(", ");
+    if names.len() > REMOVED_WORKTREES_LISTED {
+        detail.push_str(&format!(
+            " and {} more",
+            names.len() - REMOVED_WORKTREES_LISTED
+        ));
+    }
     Some(
         okena_state::Toast::warning(message)
-            .with_detail(names.join(", "))
+            .with_detail(detail)
             .with_ttl(REMOVED_WORKTREES_TOAST_TTL)
             .to_api(),
     )
@@ -1372,9 +1387,21 @@ mod removed_worktrees_toast_tests {
         assert_eq!(toast.level, "warning");
         assert_eq!(
             toast.message,
-            "Removed 2 worktree projects whose checkout no longer exists"
+            "Removed 2 worktree projects whose checkout is missing"
         );
         assert_eq!(toast.detail.as_deref(), Some("feature-x, fix-y"));
         assert_eq!(toast.ttl_ms, 30_000);
+    }
+
+    #[test]
+    fn a_long_list_of_removed_worktrees_is_counted_past_five() {
+        let names: Vec<String> = (1..=7).map(|i| format!("wt{i}")).collect();
+
+        let toast = removed_worktrees_toast(&names).expect("a removal is reported");
+
+        assert_eq!(
+            toast.detail.as_deref(),
+            Some("wt1, wt2, wt3, wt4, wt5 and 2 more")
+        );
     }
 }
