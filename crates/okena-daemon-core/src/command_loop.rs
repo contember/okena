@@ -6593,6 +6593,7 @@ mod tests {
                             Ok(okena_workspace::persistence::LoadedWorkspace {
                                 data: empty_workspace_data(),
                                 stale_terminal_ids: Vec::new(),
+                                removed_worktrees: Vec::new(),
                             })
                         },
                         |ws, loaded| {

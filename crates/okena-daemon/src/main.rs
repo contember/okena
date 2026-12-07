@@ -194,6 +194,7 @@ fn main() -> anyhow::Result<()> {
         persistence::LoadedWorkspace {
             data: persistence::default_workspace(),
             stale_terminal_ids: Vec::new(),
+            removed_worktrees: Vec::new(),
         }
     });
 
@@ -218,6 +219,7 @@ fn main() -> anyhow::Result<()> {
     let params = DaemonParams {
         workspace_data: loaded_workspace.data,
         stale_terminal_ids: loaded_workspace.stale_terminal_ids,
+        removed_worktrees: loaded_workspace.removed_worktrees,
         settings,
         session_backend,
         listen_addrs,
