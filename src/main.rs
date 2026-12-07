@@ -332,8 +332,10 @@ fn main() {
     };
     let (profile_log, profile_log_prev) = if log_is_headless {
         (
-            profile_paths.root.join("okena-headless.log"),
-            profile_paths.root.join("okena-headless.log.1"),
+            profile_paths.root.join(profiles::HEADLESS_LOG_FILE),
+            profile_paths
+                .root
+                .join(format!("{}.1", profiles::HEADLESS_LOG_FILE)),
         )
     } else {
         (
@@ -531,13 +533,15 @@ fn main() {
             Ok(true) => return,
             Ok(false) => {}
             Err(error) => {
-                eprintln!("Failed to complete version revert: {error:#}");
+                // Logged, not printed: a spawned daemon's stderr is null, and the
+                // desktop reads this log when the daemon exits during startup.
+                log::error!("Failed to complete version revert: {error:#}");
                 std::process::exit(1);
             }
         }
 
         if let Err(error) = run_headless(listen_addr) {
-            eprintln!("Headless daemon failed: {error:#}");
+            log::error!("Headless daemon failed: {error:#}");
             std::process::exit(1);
         }
         return;
