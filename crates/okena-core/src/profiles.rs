@@ -6,6 +6,9 @@ use std::sync::OnceLock;
 
 static PROFILE_PATHS: OnceLock<ProfilePaths> = OnceLock::new();
 
+/// Log file of a single-binary daemon (`okena --headless`) in its profile root.
+pub const HEADLESS_LOG_FILE: &str = "okena-headless.log";
+
 // ─── Path API ─────────────────────────────────────────────────────────────────
 
 /// All file paths for the active profile. Resolved once at startup via `init_profile()`.
