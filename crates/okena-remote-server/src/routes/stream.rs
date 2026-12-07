@@ -13,6 +13,7 @@ use axum::extract::ws::{Message, WebSocket};
 use axum::extract::{Extension, Query, State, WebSocketUpgrade};
 use axum::response::IntoResponse;
 use futures::{SinkExt, StreamExt};
+use okena_core::api::ApiToast;
 use okena_core::git_poll::GitPollTrigger;
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::Ordering;
@@ -312,7 +313,7 @@ async fn handle_ws(
                                     map.insert(connection_id, windows);
                                 }
                                 if is_desktop
-                                    && send_startup_toasts(&state, &out_tx).await.is_err()
+                                    && send_startup_toasts(&state.startup_toasts, &out_tx).await.is_err()
                                 {
                                     break;
                                 }
@@ -833,20 +834,27 @@ fn send_auth_lost(out_tx: &mpsc::Sender<Message>) {
 
 /// Hand the daemon's startup toasts to this connection, once per daemon: the
 /// caller has just declared windows, so it is a desktop that can show them.
+/// Toasts this connection could not take stay held for the next desktop.
 async fn send_startup_toasts(
-    state: &AppState,
+    startup_toasts: &std::sync::Mutex<Vec<ApiToast>>,
     out_tx: &mpsc::Sender<Message>,
 ) -> Result<(), mpsc::error::SendError<Message>> {
-    let held = std::mem::take(
-        &mut *state
-            .startup_toasts
+    let lock = || {
+        startup_toasts
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner),
-    );
-    for toast in held {
-        let msg = serde_json::to_string(&WsOutbound::Toast(toast))
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    };
+    let mut held = std::mem::take(&mut *lock());
+    for sent in 0..held.len() {
+        let msg = serde_json::to_string(&WsOutbound::Toast(held[sent].clone()))
             .expect("BUG: WsOutbound must serialize");
-        out_tx.send(Message::Text(msg.into())).await?;
+        if let Err(error) = out_tx.send(Message::Text(msg.into())).await {
+            let mut slot = lock();
+            let mut unsent = held.split_off(sent);
+            unsent.append(&mut slot);
+            *slot = unsent;
+            return Err(error);
+        }
     }
     Ok(())
 }
@@ -1121,6 +1129,36 @@ async fn send_snapshots_and_reconcile(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn toast(message: &str) -> ApiToast {
+        ApiToast {
+            id: message.to_string(),
+            level: "warning".to_string(),
+            message: message.to_string(),
+            detail: None,
+            ttl_ms: 30_000,
+            actions: Vec::new(),
+        }
+    }
+
+    /// A desktop whose connection is already gone cannot take the startup
+    /// toasts: they stay held, in order, for the next desktop.
+    #[tokio::test]
+    async fn startup_toasts_stay_held_when_the_connection_is_gone() {
+        let held = std::sync::Mutex::new(vec![toast("first"), toast("second")]);
+        let (out_tx, out_rx) = mpsc::channel::<Message>(4);
+        drop(out_rx);
+
+        assert!(send_startup_toasts(&held, &out_tx).await.is_err());
+
+        let kept: Vec<String> = held
+            .lock()
+            .expect("unpoisoned")
+            .iter()
+            .map(|toast| toast.message.clone())
+            .collect();
+        assert_eq!(kept, ["first", "second"]);
+    }
 
     fn resized_server_owns(
         server_owns: bool,

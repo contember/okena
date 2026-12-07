@@ -57,8 +57,9 @@ pub struct AppState {
     /// receivers are simply dropped (fire-and-forget, like git status).
     pub toast_tx: Arc<tokio::sync::broadcast::Sender<ApiToast>>,
     /// Toasts raised while the daemon started, before any client could connect.
-    /// Only a desktop shows toasts, so the first connection that declares
-    /// windows ([`WsInbound::SetWindows`]) takes them; web and mobile do not.
+    /// The desktop is the client meant to show them, so the first connection
+    /// that declares windows ([`WsInbound::SetWindows`]) takes them; web and
+    /// mobile (no toast surface) and the TUI never declare windows.
     pub startup_toasts: Arc<Mutex<Vec<ApiToast>>>,
     /// One-shot presentation requests (terminal focus, project visibility,
     /// fullscreen) produced by successful external actions and consumed by
