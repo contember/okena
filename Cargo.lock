@@ -7022,6 +7022,7 @@ dependencies = [
  "log",
  "okena-core",
  "okena-ext-updater",
+ "okena-state",
  "okena-terminal",
  "okena-transport",
  "okena-workspace",
