@@ -307,8 +307,14 @@ async fn handle_ws(
                                 }
                             }
                             Ok(WsInbound::SetWindows { windows }) => {
+                                let is_desktop = !windows.is_empty();
                                 if let Ok(mut map) = state.remote_windows.write() {
                                     map.insert(connection_id, windows);
+                                }
+                                if is_desktop
+                                    && send_startup_toasts(&state, &out_tx).await.is_err()
+                                {
+                                    break;
                                 }
                             }
                             Ok(WsInbound::SendText { terminal_id, text }) => {
@@ -823,6 +829,26 @@ fn send_auth_lost(out_tx: &mpsc::Sender<Message>) {
     })
     .expect("BUG: WsOutbound must serialize");
     let _ = out_tx.try_send(Message::Text(msg.into()));
+}
+
+/// Hand the daemon's startup toasts to this connection, once per daemon: the
+/// caller has just declared windows, so it is a desktop that can show them.
+async fn send_startup_toasts(
+    state: &AppState,
+    out_tx: &mpsc::Sender<Message>,
+) -> Result<(), mpsc::error::SendError<Message>> {
+    let held = std::mem::take(
+        &mut *state
+            .startup_toasts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner),
+    );
+    for toast in held {
+        let msg = serde_json::to_string(&WsOutbound::Toast(toast))
+            .expect("BUG: WsOutbound must serialize");
+        out_tx.send(Message::Text(msg.into())).await?;
+    }
+    Ok(())
 }
 
 /// Writer task: pumps messages from the mpsc channel to the WebSocket sink.

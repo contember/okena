@@ -20,9 +20,6 @@
 //! (fire-and-forget, mirroring the git-status broadcast). A toast produced while
 //! no client is connected is simply dropped; daemon toasts are non-critical
 //! notifications, not durable state.
-//!
-//! The exception is a toast raised at startup (`startup_toasts`): no client can
-//! be connected yet, so the loop holds those until the first one subscribes.
 
 use std::time::Duration;
 
@@ -38,50 +35,33 @@ const TOAST_POLL_INTERVAL: Duration = Duration::from_millis(200);
 /// its `LocalSet`/runtime is torn down).
 ///
 /// Each cycle drains the `HookMonitor`'s pending toasts and broadcasts each one
-/// as an [`ApiToast`]; a send with no receivers is ignored. `startup_toasts` go
-/// out once a client is subscribed. With no `HookMonitor` (hooks disabled) and
-/// nothing held there is nothing to forward, so the loop returns rather than
-/// spinning.
+/// as an [`ApiToast`]; a send with no receivers is ignored. When the daemon has
+/// no `HookMonitor` (hooks disabled) there is nothing to forward, so the loop
+/// returns immediately rather than spinning.
 pub async fn run_toast_poll(
     hook_monitor: Option<HookMonitor>,
     toast_tx: tokio::sync::broadcast::Sender<ApiToast>,
     state_version: tokio::sync::watch::Sender<u64>,
-    mut startup_toasts: Vec<ApiToast>,
 ) {
+    let Some(hook_monitor) = hook_monitor else {
+        // No hook monitor → no toast source. Nothing to do.
+        return;
+    };
+
     let mut monitor_version = 0;
     loop {
-        send_held_once_subscribed(&mut startup_toasts, &toast_tx);
-        if let Some(hook_monitor) = hook_monitor.as_ref() {
-            for toast in hook_monitor.drain_pending_toasts() {
-                // Ignore the no-receivers error: clients may come and go, and
-                // these toasts are fire-and-forget. Draining above already
-                // cleared the queue so it cannot grow unbounded regardless of
-                // delivery.
-                let _ = toast_tx.send(toast.to_api());
-            }
-            let next_version = hook_monitor.version();
-            if next_version != monitor_version {
-                monitor_version = next_version;
-                state_version.send_modify(|version| *version = version.wrapping_add(1));
-            }
-        } else if startup_toasts.is_empty() {
-            return;
+        for toast in hook_monitor.drain_pending_toasts() {
+            // Ignore the no-receivers error: clients may come and go, and these
+            // toasts are fire-and-forget. Draining above already cleared the
+            // queue so it cannot grow unbounded regardless of delivery.
+            let _ = toast_tx.send(toast.to_api());
+        }
+        let next_version = hook_monitor.version();
+        if next_version != monitor_version {
+            monitor_version = next_version;
+            state_version.send_modify(|version| *version = version.wrapping_add(1));
         }
         tokio::time::sleep(TOAST_POLL_INTERVAL).await;
-    }
-}
-
-/// Broadcast `held` and clear it, but only while some client is subscribed:
-/// a send without receivers would lose them.
-fn send_held_once_subscribed(
-    held: &mut Vec<ApiToast>,
-    toast_tx: &tokio::sync::broadcast::Sender<ApiToast>,
-) {
-    if held.is_empty() || toast_tx.receiver_count() == 0 {
-        return;
-    }
-    for toast in held.drain(..) {
-        let _ = toast_tx.send(toast);
     }
 }
 
@@ -141,35 +121,12 @@ mod tests {
         assert!(monitor.drain_pending_toasts().is_empty());
     }
 
-    /// A startup toast outlives the window in which no client is connected and
-    /// reaches the first one that subscribes, exactly once.
-    #[test]
-    fn startup_toast_waits_for_the_first_subscriber() {
-        let (tx, _) = tokio::sync::broadcast::channel::<ApiToast>(8);
-        let mut held = vec![okena_state::Toast::warning("removed").to_api()];
-
-        send_held_once_subscribed(&mut held, &tx);
-        assert_eq!(held.len(), 1, "nobody to tell yet, so it is kept");
-
-        let mut rx = tx.subscribe();
-        send_held_once_subscribed(&mut held, &tx);
-        assert_eq!(rx.try_recv().expect("delivered").message, "removed");
-        assert!(held.is_empty());
-
-        let mut late = tx.subscribe();
-        send_held_once_subscribed(&mut held, &tx);
-        assert!(
-            late.try_recv().is_err(),
-            "sent once, not to every later client"
-        );
-    }
-
     /// No hook monitor → the loop returns immediately (no panic, no spin).
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn returns_immediately_without_hook_monitor() {
         let (tx, _) = tokio::sync::broadcast::channel::<ApiToast>(8);
         let (state_tx, _) = tokio::sync::watch::channel(0);
-        run_toast_poll(None, tx, state_tx, Vec::new()).await;
+        run_toast_poll(None, tx, state_tx).await;
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -177,12 +134,7 @@ mod tests {
         let monitor = HookMonitor::new();
         let (toast_tx, _) = tokio::sync::broadcast::channel::<ApiToast>(8);
         let (state_tx, mut state_rx) = tokio::sync::watch::channel(0);
-        let task = tokio::spawn(run_toast_poll(
-            Some(monitor.clone()),
-            toast_tx,
-            state_tx,
-            Vec::new(),
-        ));
+        let task = tokio::spawn(run_toast_poll(Some(monitor.clone()), toast_tx, state_tx));
 
         let id = monitor.record_start("on_open", "true", "proj", None);
         tokio::time::timeout(Duration::from_secs(1), state_rx.changed())

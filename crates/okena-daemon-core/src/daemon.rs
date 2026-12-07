@@ -237,7 +237,7 @@ pub struct DaemonParams {
     /// Persistent sessions whose stale worktree rows were discarded on load.
     pub stale_terminal_ids: Vec<TerminalSessionTeardown>,
     /// Names of the worktree projects discarded on load because their checkout
-    /// is gone; the first client to connect is told about them.
+    /// is gone; the first desktop client to connect is told about them.
     pub removed_worktrees: Vec<String>,
     /// The app settings (font / theme / shell / session backend), loaded once at
     /// startup and shared with [`DaemonConfig`] as the settings write path.
@@ -292,9 +292,6 @@ pub struct DaemonCore {
     /// server fans them out to clients. The daemon has no surface of its own, so
     /// this is how hook-failure notifications reach the GUI.
     toast_tx: Arc<tokio::sync::broadcast::Sender<ApiToast>>,
-    /// Toasts raised before any client could connect, held by the toast loop
-    /// until one does.
-    startup_toasts: Vec<ApiToast>,
     /// Client terminal subscriptions (connection id -> subscribed terminal ids),
     /// shared with the remote server. The git poll reads it to fan out the
     /// expensive `gh` PR/CI lookups only for projects a client is viewing.
@@ -566,6 +563,7 @@ impl DaemonCore {
             params.tls_enabled,
             env!("CARGO_PKG_VERSION"),
             usage_hub.clone(),
+            startup_toasts,
         )?;
 
         // ── 7. Print pairing info to stdout ──────────────────────────────────
@@ -596,7 +594,6 @@ impl DaemonCore {
             state_version,
             git_status_tx,
             toast_tx,
-            startup_toasts,
             remote_subscribed_terminals,
             remote_visible_projects,
             git_poll_trigger_tx,
@@ -633,7 +630,6 @@ impl DaemonCore {
             state_version,
             git_status_tx,
             toast_tx,
-            startup_toasts,
             remote_subscribed_terminals,
             remote_visible_projects,
             git_poll_trigger_tx,
@@ -729,7 +725,6 @@ impl DaemonCore {
                 reactor.hook_monitor.clone(),
                 (*toast_tx).clone(),
                 reactor.state_version.clone(),
-                startup_toasts,
             ));
 
             // Materialize PTYs for every restored project's uninitialized

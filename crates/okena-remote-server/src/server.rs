@@ -53,6 +53,7 @@ impl RemoteServer {
         tls_enabled: bool,
         app_version: &'static str,
         usage: crate::usage::UsageHub,
+        startup_toasts: Vec<ApiToast>,
     ) -> anyhow::Result<Self> {
         let _slow = okena_core::timing::SlowGuard::new("RemoteServer::start");
         let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -227,6 +228,7 @@ impl RemoteServer {
                 local_bootstrap,
                 update_info,
                 usage,
+                startup_toasts,
             );
             #[cfg(unix)]
             let local_server = if let Some((path, listener)) = local_listener {
