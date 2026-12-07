@@ -26,7 +26,7 @@ logic lives in `crates/okena-remote-client/` (desktop) and `okena-transport`
 
 | File | Purpose |
 |------|---------|
-| `server.rs` | `RemoteServer` — starts tokio runtime, axum HTTP server. Port range 19100–19200 (auto-selects first available). Writes `remote.json` discovery file. |
+| `server.rs` | `RemoteServer` — starts tokio runtime, axum HTTP server. Port range 19100–19200 (auto-selects first available). Loopback/unspecified addresses must bind; another address that cannot (e.g. Tailscale down) is reported (a startup toast) and retried every 10 s on the same port. Writes `remote.json` discovery file. |
 | `serve.rs` | Server bootstrap/run loop. |
 | `local.rs` | Local-daemon toolkit: `discover()`, `running_daemon()`, `is_process_alive()`, `mint_local_token()`. |
 | `tls.rs` | TLS setup + cert generation for standalone (non-loopback) deployments. |

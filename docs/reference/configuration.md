@@ -288,7 +288,7 @@ no tabs to open a command in; there the key reaches the terminal program.
 | Key | Type | Default | Description |
 |-----|------|---------|-------------|
 | `remote_server_enabled` | bool | `false` | Enable the HTTP/WebSocket remote control server |
-| `remote_listen_address` | string | `"127.0.0.1"` | Listen address for the remote server |
+| `remote_listen_address` | string | `"127.0.0.1"` | Listen address for the remote server. Loopback is always bound too; if this address is missing at startup (e.g. Tailscale is down), the daemon starts without it, shows a warning, and retries it every 10 s |
 
 #### Integrations
 
