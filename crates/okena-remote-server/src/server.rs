@@ -697,12 +697,49 @@ mod tests {
     }
 
     /// TEST-NET-1 (RFC 5737): never assigned to a host, like a Tailscale
-    /// address while Tailscale is down.
+    /// address while Tailscale is down. Only for tests that do not bind it.
     const MISSING_ADDR: &str = "192.0.2.1";
+
+    /// An address this host cannot bind, found by trying. Documentation ranges
+    /// bind under `ip_nonlocal_bind=1`; a link-local address without a scope id
+    /// never does on Linux.
+    fn unbindable_addr() -> IpAddr {
+        ["192.0.2.1", "198.51.100.1", "2001:db8::1", "fe80::1"]
+            .into_iter()
+            .map(|addr| addr.parse::<IpAddr>().unwrap())
+            .find(|addr| std::net::TcpListener::bind((*addr, 0)).is_err())
+            .expect("this host binds every candidate address")
+    }
+
+    /// A listener on a loopback port. On Linux a bound, non-listening
+    /// `SO_REUSEADDR` socket also holds the port, so no other process can take
+    /// it between dropping the listener and the test rebinding it.
+    async fn occupied_loopback_port() -> (
+        SocketAddr,
+        tokio::net::TcpListener,
+        Option<tokio::net::TcpSocket>,
+    ) {
+        #[cfg(target_os = "linux")]
+        {
+            let hold = tokio::net::TcpSocket::new_v4().unwrap();
+            hold.set_reuseaddr(true).unwrap();
+            hold.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+            let addr = hold.local_addr().unwrap();
+            let occupant = tokio::net::TcpSocket::new_v4().unwrap();
+            occupant.set_reuseaddr(true).unwrap();
+            occupant.bind(addr).unwrap();
+            (addr, occupant.listen(1024).unwrap(), Some(hold))
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let occupant = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            (occupant.local_addr().unwrap(), occupant, None)
+        }
+    }
 
     #[tokio::test]
     async fn missing_remote_address_does_not_stop_the_local_listener() {
-        let missing: IpAddr = MISSING_ADDR.parse().unwrap();
+        let missing = unbindable_addr();
         let addrs = normalize_bind_addrs(vec![IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), missing]);
 
         let bound = bind_listeners(&addrs).await.expect("local bind succeeds");
@@ -750,8 +787,7 @@ mod tests {
 
     #[tokio::test]
     async fn unbound_address_binds_once_it_becomes_available() {
-        let occupant = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = occupant.local_addr().unwrap();
+        let (addr, occupant, _hold) = occupied_loopback_port().await;
         let mut pending = vec![PendingAddr {
             addr: addr.ip(),
             last_error: std::io::ErrorKind::AddrNotAvailable,
@@ -769,8 +805,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn retry_serves_a_recovered_address_and_stops_on_shutdown() {
-        let occupant = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = occupant.local_addr().unwrap();
+        let (addr, occupant, _hold) = occupied_loopback_port().await;
         let app = axum::Router::new().route("/health", axum::routing::get(|| async { "ok" }));
         let (toast_tx, mut toasts) = tokio::sync::broadcast::channel(4);
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
@@ -809,7 +844,7 @@ mod tests {
     async fn retry_stops_on_shutdown_while_an_address_is_still_missing() {
         let (toast_tx, _toasts) = tokio::sync::broadcast::channel(4);
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
-        let missing: IpAddr = MISSING_ADDR.parse().unwrap();
+        let missing = unbindable_addr();
         let retry = tokio::spawn(retry_unbound(
             vec![(
                 missing,
