@@ -30,7 +30,7 @@ use rust_embed::RustEmbed;
 use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicBool, AtomicU64};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::Instant;
 
 // The web client is built into `<repo>/web/dist`. This crate's manifest dir is
@@ -56,6 +56,11 @@ pub struct AppState {
     /// receiver and forwards [`WsOutbound::Toast`] frames; events sent with no
     /// receivers are simply dropped (fire-and-forget, like git status).
     pub toast_tx: Arc<tokio::sync::broadcast::Sender<ApiToast>>,
+    /// Toasts raised while the daemon started, before any client could connect.
+    /// The desktop is the client meant to show them, so the first connection
+    /// that declares windows ([`WsInbound::SetWindows`]) takes them; web and
+    /// mobile (no toast surface) and the TUI never declare windows.
+    pub startup_toasts: Arc<Mutex<Vec<ApiToast>>>,
     /// One-shot presentation requests (terminal focus, project visibility,
     /// fullscreen) produced by successful external actions and consumed by
     /// connected desktop clients. Never stored in state snapshots.
@@ -163,6 +168,7 @@ pub fn build_router(
     local_bootstrap: bool,
     update_info: okena_ext_updater::UpdateInfo,
     usage: crate::usage::UsageHub,
+    startup_toasts: Vec<ApiToast>,
 ) -> Router {
     let state = AppState {
         bridge_tx,
@@ -173,6 +179,7 @@ pub fn build_router(
         start_time,
         git_status,
         toast_tx,
+        startup_toasts: Arc::new(Mutex::new(startup_toasts)),
         presentation_tx,
         remote_subscribed_terminals,
         remote_visible_projects,
@@ -509,6 +516,15 @@ mod tests {
         local_bootstrap: bool,
         usage: crate::usage::UsageHub,
     ) -> Router {
+        router_with(auth_store, local_bootstrap, usage, Vec::new())
+    }
+
+    fn router_with(
+        auth_store: Arc<AuthStore>,
+        local_bootstrap: bool,
+        usage: crate::usage::UsageHub,
+        startup_toasts: Vec<ApiToast>,
+    ) -> Router {
         // Dropping the bridge receiver makes authorized calls fail at the
         // bridge instead of hanging on a reply that never comes.
         let (bridge_tx, _) = crate::bridge::bridge_channel();
@@ -537,6 +553,7 @@ mod tests {
             local_bootstrap,
             okena_ext_updater::UpdateInfo::new("0.0.0-test".to_string()),
             usage,
+            startup_toasts,
         )
     }
 
@@ -986,7 +1003,10 @@ mod tests {
     type TestFrameError = tokio_tungstenite::tungstenite::Error;
 
     async fn spawn_stream_server(auth_store: Arc<AuthStore>) -> SocketAddr {
-        let router = test_router(auth_store);
+        serve_router(test_router(auth_store)).await
+    }
+
+    async fn serve_router(router: Router) -> SocketAddr {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
             .expect("bind a loopback listener");
@@ -1213,6 +1233,122 @@ mod tests {
                 .await
                 .is_none(),
             "the daemon must close the revoked stream"
+        );
+    }
+
+    /// Connect over loopback TCP with a fresh token and read up to `auth_ok`.
+    async fn authed_stream(
+        addr: SocketAddr,
+        store: &AuthStore,
+    ) -> impl futures::Stream<Item = Result<TestFrame, TestFrameError>>
+    + futures::Sink<TestFrame, Error = TestFrameError>
+    + Unpin {
+        let token = paired_token(store);
+        let mut socket = connect_stream(addr).await;
+        send_frame(
+            &mut socket,
+            serde_json::json!({ "type": "auth", "token": token }),
+        )
+        .await;
+        assert_eq!(
+            next_frame_type(&mut socket).await.as_deref(),
+            Some("auth_ok")
+        );
+        socket
+    }
+
+    /// Frame types up to the `pong` answering a ping sent now. Frames are
+    /// handled in order, so these include every reply to earlier frames.
+    async fn frames_until_pong<S>(socket: &mut S) -> Vec<String>
+    where
+        S: futures::Stream<Item = Result<TestFrame, TestFrameError>>
+            + futures::Sink<TestFrame, Error = TestFrameError>
+            + Unpin,
+    {
+        send_frame(socket, serde_json::json!({ "type": "ping" })).await;
+        let mut seen = Vec::new();
+        loop {
+            match next_frame_type_skipping_periodic(socket).await {
+                Some(frame_type) if frame_type == "pong" => return seen,
+                Some(frame_type) => seen.push(frame_type),
+                None => panic!("stream ended before the pong"),
+            }
+        }
+    }
+
+    fn set_windows_frame() -> serde_json::Value {
+        serde_json::json!({
+            "type": "set_windows",
+            "windows": [{ "id": "main", "kind": "main", "active": true }],
+        })
+    }
+
+    /// The startup notice waits for a desktop: a web or mobile client that
+    /// connects first (it never declares windows) does not consume it, the
+    /// first desktop gets it, and a second desktop does not get it again.
+    #[tokio::test]
+    async fn the_startup_toast_skips_clients_without_windows_and_reaches_one_desktop() {
+        let store = Arc::new(AuthStore::with_secret(vec![7u8; 32]));
+        let startup = ApiToast {
+            id: "startup".to_string(),
+            level: "warning".to_string(),
+            message: "Removed a worktree project".to_string(),
+            detail: None,
+            ttl_ms: 30_000,
+            actions: Vec::new(),
+        };
+        let addr = serve_router(router_with(
+            store.clone(),
+            true,
+            crate::usage::UsageHub::detached(),
+            vec![startup],
+        ))
+        .await;
+
+        let mut web = authed_stream(addr, &store).await;
+        assert!(
+            !frames_until_pong(&mut web)
+                .await
+                .contains(&"toast".to_string()),
+            "a client without windows cannot show the notice"
+        );
+        send_frame(
+            &mut web,
+            serde_json::json!({ "type": "set_windows", "windows": [] }),
+        )
+        .await;
+        assert!(
+            !frames_until_pong(&mut web)
+                .await
+                .contains(&"toast".to_string()),
+            "an empty window list is not a desktop"
+        );
+
+        let mut desktop = authed_stream(addr, &store).await;
+        send_frame(&mut desktop, set_windows_frame()).await;
+        assert_eq!(
+            frames_until_pong(&mut desktop)
+                .await
+                .iter()
+                .filter(|frame_type| *frame_type == "toast")
+                .count(),
+            1,
+            "the first desktop gets the notice once"
+        );
+
+        let mut second = authed_stream(addr, &store).await;
+        send_frame(&mut second, set_windows_frame()).await;
+        assert!(
+            !frames_until_pong(&mut second)
+                .await
+                .contains(&"toast".to_string()),
+            "the notice goes out once per daemon start"
+        );
+        assert!(
+            !frames_until_pong(&mut web)
+                .await
+                .contains(&"toast".to_string()),
+            "and not to the client without windows either"
         );
     }
 
