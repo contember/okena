@@ -704,7 +704,7 @@ mod tests {
     /// bind under `ip_nonlocal_bind=1`; a link-local address without a scope id
     /// never does on Linux.
     fn unbindable_addr() -> IpAddr {
-        ["192.0.2.1", "198.51.100.1", "2001:db8::1", "fe80::1"]
+        ["192.0.2.1", "2001:db8::1", "fe80::1"]
             .into_iter()
             .map(|addr| addr.parse::<IpAddr>().unwrap())
             .find(|addr| std::net::TcpListener::bind((*addr, 0)).is_err())
@@ -712,8 +712,8 @@ mod tests {
     }
 
     /// A listener on a loopback port. On Linux a bound, non-listening
-    /// `SO_REUSEADDR` socket also holds the port, so no other process can take
-    /// it between dropping the listener and the test rebinding it.
+    /// `SO_REUSEADDR` socket also holds the port against ephemeral binds and
+    /// connects; the rebind beside it works because tokio sets `SO_REUSEADDR`.
     async fn occupied_loopback_port() -> (
         SocketAddr,
         tokio::net::TcpListener,
