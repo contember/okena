@@ -194,9 +194,12 @@ impl Sidebar {
                     .map_or(&[], |c| c.as_slice());
                 let statuses: Vec<Option<&str>> =
                     children.iter().map(|c| c.status.as_deref()).collect();
-                for row in
-                    super::status_groups::family_rows(project.status.as_deref(), &statuses, cx)
-                {
+                for row in super::status_groups::family_rows(
+                    project.connection_id.as_deref(),
+                    project.status.as_deref(),
+                    &statuses,
+                    cx,
+                ) {
                     let member = match row.member {
                         super::status_groups::FamilyMember::Main => project,
                         super::status_groups::FamilyMember::Worktree(i) => children[i],

@@ -19,33 +19,62 @@ static COLUMNS: LazyLock<Vec<BoardColumn>> = LazyLock::new(|| {
     ]
 });
 
-fn board_on(_: &App) -> StatusBoard<'_> {
+/// Another daemon's board: its own ids, a column this app does not have.
+static REMOTE_COLUMNS: LazyLock<Vec<BoardColumn>> = LazyLock::new(|| {
+    vec![
+        BoardColumn::new("r-done", "Done"),
+        BoardColumn::new("r-qa", "QA"),
+    ]
+});
+
+fn board_on<'a>(_: &'a App, _: Option<&str>) -> StatusBoard<'a> {
     StatusBoard {
         enabled: true,
         columns: &COLUMNS,
         no_status_color: okena_core::theme::FolderColor::Default,
         no_status_at: usize::MAX,
+        foreign: false,
     }
 }
 
-fn board_off(_: &App) -> StatusBoard<'_> {
+fn board_off<'a>(_: &'a App, _: Option<&str>) -> StatusBoard<'a> {
     StatusBoard {
         enabled: false,
         columns: &COLUMNS,
         no_status_color: okena_core::theme::FolderColor::Default,
         no_status_at: usize::MAX,
+        foreign: false,
     }
 }
 
-/// A parent (status `parent_status`) with worktrees `a` (done), `b` (none)
-/// and `c` (todo), in that data order.
-fn family(parent_status: Option<&str>) -> WorkspaceData {
+/// The board on, with the `remote` connection's projects resolving against
+/// [`REMOTE_COLUMNS`].
+fn board_on_with_remote<'a>(cx: &'a App, connection_id: Option<&str>) -> StatusBoard<'a> {
+    match connection_id {
+        Some("remote") => StatusBoard {
+            columns: &REMOTE_COLUMNS,
+            foreign: true,
+            ..board_on(cx, None)
+        },
+        _ => board_on(cx, None),
+    }
+}
+
+/// A parent (status `parent_status`) with worktrees `a`, `b` and `c`, in that
+/// data order, with the statuses given, all from `connection` (`None` = no
+/// connection).
+fn family_with(
+    connection: Option<&str>,
+    parent_status: Option<&str>,
+    [a, b, c]: [Option<&str>; 3],
+) -> WorkspaceData {
     let worktree = |id: &str, status: Option<&str>| {
         serde_json::json!({
             "id": id,
             "name": id,
             "path": format!("/tmp/{id}"),
             "status": status,
+            "connection_id": connection,
             "worktree_info": { "parent_project_id": "parent" },
         })
     };
@@ -57,20 +86,30 @@ fn family(parent_status: Option<&str>) -> WorkspaceData {
                 "name": "parent",
                 "path": "/tmp/parent",
                 "status": parent_status,
+                "connection_id": connection,
                 "worktree_ids": ["a", "b", "c"],
             },
-            worktree("a", Some("done")),
-            worktree("b", None),
-            worktree("c", Some("todo")),
+            worktree("a", a),
+            worktree("b", b),
+            worktree("c", c),
         ],
         "project_order": ["parent"],
     }))
     .unwrap()
 }
 
+/// [`family_with`] on no connection: `a` done, `b` none, `c` todo.
+fn family(parent_status: Option<&str>) -> WorkspaceData {
+    family_with(None, parent_status, [Some("done"), None, Some("todo")])
+}
+
 fn new_sidebar(parent_status: Option<&str>, cx: &mut TestAppContext) -> Entity<Sidebar> {
+    sidebar_over(family(parent_status), cx)
+}
+
+fn sidebar_over(data: WorkspaceData, cx: &mut TestAppContext) -> Entity<Sidebar> {
     cx.update(|cx| {
-        let workspace = cx.new(|_| Workspace::new(family(parent_status)));
+        let workspace = cx.new(|_| Workspace::new(data));
         let focus_manager = cx.new(|_| FocusManager::new());
         let request_broker = cx.new(|_| RequestBroker::new());
         cx.new(|cx| {
@@ -128,5 +167,19 @@ fn board_on_cursor_puts_the_main_checkout_in_its_status_group(cx: &mut TestAppCo
     assert_eq!(
         worktree_cursor_order(&sidebar, cx),
         vec!["c", "parent", "a", "b"]
+    );
+}
+
+#[gpui::test]
+fn a_remote_family_groups_by_its_own_daemons_columns(cx: &mut TestAppContext) {
+    cx.update(|cx| cx.set_global(GlobalStatusBoard(board_on_with_remote)));
+    // The ids are the remote daemon's; against this app's columns none of
+    // them resolves and the family would stay flat.
+    let data = family_with(Some("remote"), None, [Some("r-qa"), None, Some("r-done")]);
+    let sidebar = sidebar_over(data, cx);
+    // Done (c), QA (a), then No status: the main checkout, then b.
+    assert_eq!(
+        worktree_cursor_order(&sidebar, cx),
+        vec!["c", "a", "parent", "b"]
     );
 }

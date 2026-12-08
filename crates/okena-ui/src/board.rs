@@ -4,6 +4,11 @@
 //! does not depend on. The host registers a reader at startup, the way it
 //! does for the status bar style in [`crate::metrics`]; unregistered (tests,
 //! headless) reads as switched off with the built-in default columns.
+//!
+//! A status id belongs to the daemon that set it, so it resolves against
+//! that daemon's columns: [`status_board_for`] takes the connection a
+//! project comes from (`ProjectData::connection_id`). The master switch is
+//! always the viewer's own.
 
 use gpui::*;
 use okena_core::theme::FolderColor;
@@ -21,6 +26,9 @@ pub struct StatusBoard<'a> {
     /// The number of columns before the "No status" group in the board
     /// order (`columns.len()` = last).
     pub no_status_at: usize,
+    /// The columns come from another daemon's snapshot, so this app's
+    /// settings editor cannot change them.
+    pub foreign: bool,
 }
 
 impl StatusBoard<'_> {
@@ -47,35 +55,51 @@ impl StatusBoard<'_> {
     }
 }
 
-/// Global function pointer that borrows the board from the host app's
-/// settings.
-pub struct GlobalStatusBoard(pub for<'a> fn(&'a App) -> StatusBoard<'a>);
+/// Global function pointer that borrows a board from the host app: the
+/// viewer's own for `None`, else the board of the daemon behind that
+/// connection id (the viewer's own when the host knows no other).
+pub struct GlobalStatusBoard(pub for<'a> fn(&'a App, Option<&str>) -> StatusBoard<'a>);
 
 impl Global for GlobalStatusBoard {}
 
 static DEFAULT_COLUMNS: LazyLock<Vec<BoardColumn>> = LazyLock::new(default_board_columns);
 
+/// The viewer's own board: the one its settings hold.
 pub fn status_board(cx: &App) -> StatusBoard<'_> {
+    status_board_for(None, cx)
+}
+
+/// The board a project's status resolves against: that of the daemon behind
+/// `connection_id` (the project's `connection_id`), with the viewer's master
+/// switch.
+pub fn status_board_for<'a>(connection_id: Option<&str>, cx: &'a App) -> StatusBoard<'a> {
     match cx.try_global::<GlobalStatusBoard>() {
-        Some(reader) => (reader.0)(cx),
+        Some(reader) => (reader.0)(cx, connection_id),
         None => StatusBoard {
             enabled: false,
             columns: &DEFAULT_COLUMNS,
             no_status_color: FolderColor::Default,
             no_status_at: DEFAULT_COLUMNS.len(),
+            foreign: false,
         },
     }
 }
 
+/// The viewer's master switch.
 pub fn status_board_enabled(cx: &App) -> bool {
     status_board(cx).enabled
 }
 
-pub fn board_columns(cx: &App) -> &[BoardColumn] {
-    status_board(cx).columns
+/// The columns a project from `connection_id` can be sorted into.
+pub fn board_columns_for<'a>(connection_id: Option<&str>, cx: &'a App) -> &'a [BoardColumn] {
+    status_board_for(connection_id, cx).columns
 }
 
-/// See [`StatusBoard::status_color`].
-pub fn status_color(status: Option<&str>, cx: &App) -> Option<FolderColor> {
-    status_board(cx).status_color(status)
+/// See [`StatusBoard::status_color`]; `connection_id` is the project's.
+pub fn status_color(
+    connection_id: Option<&str>,
+    status: Option<&str>,
+    cx: &App,
+) -> Option<FolderColor> {
+    status_board_for(connection_id, cx).status_color(status)
 }

@@ -34,15 +34,6 @@ impl Lane {
     }
 }
 
-/// Whether any of `statuses` resolves to one of `columns`. When false,
-/// callers render the flat list exactly as before statuses existed.
-pub fn has_status_groups(statuses: &[Option<&str>], columns: &[BoardColumn]) -> bool {
-    statuses
-        .iter()
-        .flatten()
-        .any(|status| columns.iter().any(|c| &c.id == status))
-}
-
 /// Group the items whose statuses are `statuses` by column: columns in
 /// settings order with the unassigned bucket after the first `no_status_at`
 /// of them, empty groups skipped. Returns `None` when nothing resolves to a
@@ -52,19 +43,51 @@ pub fn lanes(
     columns: &[BoardColumn],
     no_status_at: usize,
 ) -> Option<Vec<Lane>> {
-    if !has_status_groups(statuses, columns) {
+    let items: Vec<(Option<&str>, &[BoardColumn])> =
+        statuses.iter().map(|status| (*status, columns)).collect();
+    lanes_across(&items, columns, no_status_at)
+}
+
+/// [`lanes`] for items that may come from different daemons: each item is
+/// its status and the columns of the daemon that owns it, which the status
+/// id refers to. The lanes follow `board` (the view's columns) and its
+/// "No status" place. A column of another daemon joins the lane of the same
+/// name (case and surrounding whitespace ignored), since ids differ between
+/// daemons for any column added by hand; a name `board` lacks gets a lane of
+/// its own after `board`'s columns, in the order first met. "No status" set
+/// last in `board` stays last.
+pub fn lanes_across(
+    items: &[(Option<&str>, &[BoardColumn])],
+    board: &[BoardColumn],
+    no_status_at: usize,
+) -> Option<Vec<Lane>> {
+    let mut columns: Vec<BoardColumn> = board.to_vec();
+    let slots: Vec<Option<usize>> = items
+        .iter()
+        .map(|(status, own)| {
+            let status = (*status)?;
+            let column = own.iter().find(|c| c.id == status)?;
+            Some(lane_slot(&mut columns, column))
+        })
+        .collect();
+    if slots.iter().all(Option::is_none) {
         return None;
     }
+    let no_status_at = if no_status_at >= board.len() {
+        columns.len()
+    } else {
+        no_status_at
+    };
     let mut lanes: Vec<Lane> = columns
-        .iter()
+        .into_iter()
         .map(|column| Lane {
-            column: Some(column.clone()),
+            column: Some(column),
             indices: Vec::new(),
         })
         .collect();
     let mut unassigned = Vec::new();
-    for (index, status) in statuses.iter().enumerate() {
-        match status.and_then(|s| columns.iter().position(|c| c.id == s)) {
+    for (index, slot) in slots.into_iter().enumerate() {
+        match slot {
             Some(slot) => lanes[slot].indices.push(index),
             None => unassigned.push(index),
         }
@@ -78,6 +101,28 @@ pub fn lanes(
     );
     lanes.retain(|lane| !lane.indices.is_empty());
     Some(lanes)
+}
+
+/// The lane `column` sorts into among `columns`: the column itself (same id
+/// and name, so a board's own items never merge two of its columns that
+/// share a name), else the first of the same name, else a new lane.
+fn lane_slot(columns: &mut Vec<BoardColumn>, column: &BoardColumn) -> usize {
+    let key = name_key(&column.name);
+    if let Some(slot) = columns
+        .iter()
+        .position(|c| c.id == column.id && name_key(&c.name) == key)
+    {
+        return slot;
+    }
+    if let Some(slot) = columns.iter().position(|c| name_key(&c.name) == key) {
+        return slot;
+    }
+    columns.push(column.clone());
+    columns.len() - 1
+}
+
+fn name_key(name: &str) -> String {
+    name.trim().to_lowercase()
 }
 
 /// [`lanes`] flattened into rows, each group's first row carrying the
@@ -190,6 +235,69 @@ mod tests {
         let rows = grouped_rows(&statuses, &columns(), 1).unwrap();
         let order: Vec<usize> = rows.iter().map(|r| r.index).collect();
         assert_eq!(order, vec![1, 0]);
+    }
+
+    #[test]
+    fn lanes_across_daemons_merge_columns_by_name() {
+        let local = columns();
+        // Another daemon: "review" renamed to "QA" (same id, other name),
+        // a hand-added "To Do" with a random id, and a column of its own.
+        let remote = vec![
+            BoardColumn::new("8f0c", " to do "),
+            BoardColumn::new("review", "QA"),
+            BoardColumn::new("a1b2", "Deployed"),
+        ];
+        let items: Vec<(Option<&str>, &[BoardColumn])> = vec![
+            (Some("done"), &local),
+            (Some("8f0c"), &remote),
+            (Some("review"), &remote),
+            (Some("todo"), &local),
+            (Some("a1b2"), &remote),
+            (None, &remote),
+            (Some("gone"), &remote),
+        ];
+        let lanes = lanes_across(&items, &local, local.len()).unwrap();
+        let shape: Vec<(Option<&str>, Vec<usize>)> = lanes
+            .iter()
+            .map(|l| {
+                (
+                    l.column.as_ref().map(|c| c.name.as_str()),
+                    l.indices.clone(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            shape,
+            vec![
+                (Some("To do"), vec![1, 3]),
+                (Some("Done"), vec![0]),
+                (Some("QA"), vec![2]),
+                (Some("Deployed"), vec![4]),
+                (None, vec![5, 6]),
+            ],
+            "a same-id column of another name is not this board's column"
+        );
+    }
+
+    #[test]
+    fn lanes_across_keep_a_set_no_status_place_among_the_board_columns() {
+        let local = columns();
+        let remote = vec![BoardColumn::new("x", "Deployed")];
+        let items: Vec<(Option<&str>, &[BoardColumn])> =
+            vec![(Some("x"), &remote), (None, &local), (Some("todo"), &local)];
+        let lanes = lanes_across(&items, &local, 0).unwrap();
+        let labels: Vec<&str> = lanes.iter().map(Lane::label).collect();
+        assert_eq!(labels, vec!["No status", "To do", "Deployed"]);
+    }
+
+    #[test]
+    fn lanes_across_stay_flat_when_no_status_resolves() {
+        let local = columns();
+        let remote = vec![BoardColumn::new("x", "Deployed")];
+        // "todo" is not a column of the remote daemon that owns the item.
+        let items: Vec<(Option<&str>, &[BoardColumn])> =
+            vec![(Some("todo"), &remote), (None, &local)];
+        assert!(lanes_across(&items, &local, 3).is_none());
     }
 
     #[test]

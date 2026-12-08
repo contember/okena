@@ -1085,6 +1085,7 @@ impl Render for Sidebar {
                             // The main checkout and its worktrees, grouped by
                             // status the way the lanes group them.
                             for row in super::status_groups::family_rows(
+                                project.connection_id.as_deref(),
                                 project.status.as_deref(),
                                 &worktree_children
                                     .iter()
@@ -1319,6 +1320,7 @@ impl Render for Sidebar {
                                     let wt_children: &[_] =
                                         fp_wt_children.map_or(&[], |c| c.as_slice());
                                     for row in super::status_groups::family_rows(
+                                        fp.connection_id.as_deref(),
                                         fp.status.as_deref(),
                                         &wt_children
                                             .iter()

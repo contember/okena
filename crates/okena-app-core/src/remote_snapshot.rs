@@ -223,5 +223,6 @@ pub fn build_state_response(
         claude_pr_links: Default::default(),
         live_terminal_ids: Vec::new(),
         terminal_attention: Default::default(),
+        status_board: None,
     }
 }

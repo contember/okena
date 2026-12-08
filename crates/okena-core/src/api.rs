@@ -86,6 +86,34 @@ pub struct StateResponse {
     /// new events by a timestamp that moved, never by comparing clocks.
     #[serde(default, skip_serializing_if = "std::collections::HashMap::is_empty")]
     pub terminal_attention: std::collections::HashMap<String, ApiTerminalAttention>,
+    /// The daemon's status board: the columns every `ApiProject::status` in
+    /// this snapshot refers to. A status id means nothing without the board
+    /// of the daemon that set it, so it travels with the projects. `None`
+    /// from a daemon older than this field; a client then falls back to its
+    /// own columns.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status_board: Option<ApiStatusBoard>,
+}
+
+/// A daemon's status board as its settings hold it (`status_board` in its
+/// `settings.json`), see [`StateResponse::status_board`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApiStatusBoard {
+    /// The daemon's own master switch. A desktop viewing this daemon's
+    /// projects keeps to its own switch; a client without one (web, mobile)
+    /// can follow this.
+    #[serde(default)]
+    pub enabled: bool,
+    /// Ordered columns: `id` is what `ApiProject::status` holds.
+    #[serde(default)]
+    pub columns: Vec<crate::types::BoardColumn>,
+    /// Colour of the "No status" group; `Default` draws it grey.
+    #[serde(default)]
+    pub no_status_color: FolderColor,
+    /// The number of columns before the "No status" group in the board
+    /// order, within `0..=columns.len()` (`columns.len()` = last).
+    #[serde(default)]
+    pub no_status_at: usize,
 }
 
 /// Unix-millis timestamps of a terminal's last bell and last desktop
@@ -1955,6 +1983,7 @@ mod tests {
             claude_pr_links: Default::default(),
             live_terminal_ids: Vec::new(),
             terminal_attention: Default::default(),
+            status_board: None,
         };
         let json = serde_json::to_string(&resp).unwrap();
         let parsed: StateResponse = serde_json::from_str(&json).unwrap();
@@ -2023,6 +2052,38 @@ mod tests {
             parsed.projects[0].folder_color,
             FolderColor::Default
         ));
+        // A daemon from before the board travelled sends none.
+        assert!(parsed.status_board.is_none());
+    }
+
+    #[test]
+    fn status_board_round_trips_and_is_omitted_when_absent() {
+        let state: StateResponse = serde_json::from_value(serde_json::json!({
+            "state_version": 1,
+            "projects": [],
+            "focused_project_id": null,
+            "fullscreen_terminal": null,
+            "status_board": {
+                "enabled": true,
+                "columns": [{"id": "x1", "name": "QA", "color": "red"}],
+                "no_status_color": "blue",
+                "no_status_at": 0,
+            },
+        }))
+        .unwrap();
+        let board = state.status_board.clone().unwrap();
+        assert!(board.enabled);
+        assert_eq!(board.columns[0].id, "x1");
+        assert_eq!(board.columns[0].color, FolderColor::Red);
+        assert_eq!(board.no_status_color, FolderColor::Blue);
+        assert_eq!(board.no_status_at, 0);
+
+        let without = StateResponse {
+            status_board: None,
+            ..state
+        };
+        let json = serde_json::to_value(&without).unwrap();
+        assert!(json.get("status_board").is_none());
     }
 
     #[test]

@@ -2,7 +2,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use okena_core::api::{ApiFullscreen, ApiGitStatus, ApiServiceInfo};
+use okena_core::api::{ApiFullscreen, ApiGitStatus, ApiServiceInfo, ApiStatusBoard};
 use okena_layout::LayoutNode;
 use okena_state::WindowId;
 
@@ -64,6 +64,10 @@ pub struct RemoteSyncState {
     /// Client-owned layouts waiting for their daemon projects to materialize,
     /// or retained across a temporary disconnect.
     preserved_project_layouts: HashMap<String, LayoutNode>,
+    /// Each daemon's status board from its latest snapshot, keyed by
+    /// connection id: the columns its projects' status ids refer to. Absent
+    /// for a daemon that predates the field.
+    status_boards: HashMap<String, ApiStatusBoard>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -425,6 +429,38 @@ impl RemoteSyncState {
         removed
     }
 
+    // === status boards ===
+
+    /// The status board of the daemon behind `connection_id`, if its latest
+    /// snapshot carried one.
+    pub fn status_board(&self, connection_id: &str) -> Option<&ApiStatusBoard> {
+        self.status_boards.get(connection_id)
+    }
+
+    /// Every known daemon's status board, keyed by connection id.
+    pub fn status_boards(&self) -> &HashMap<String, ApiStatusBoard> {
+        &self.status_boards
+    }
+
+    /// Record the board a connection's snapshot carried (`None` from an older
+    /// daemon forgets any earlier one).
+    pub(crate) fn set_status_board(&mut self, connection_id: &str, board: Option<ApiStatusBoard>) {
+        match board {
+            Some(board) => {
+                self.status_boards.insert(connection_id.to_owned(), board);
+            }
+            None => {
+                self.status_boards.remove(connection_id);
+            }
+        }
+    }
+
+    /// Forget the boards of connections that no longer exist.
+    pub(crate) fn retain_status_boards(&mut self, active_conn_ids: &HashSet<String>) {
+        self.status_boards
+            .retain(|connection_id, _| active_conn_ids.contains(connection_id));
+    }
+
     /// Remove all cached remote state whose project ID starts with the prefix.
     pub fn retain_not_starting_with(&mut self, prefix: &str) -> Vec<String> {
         self.requested_terminal_focus
@@ -451,6 +487,7 @@ impl RemoteSyncState {
         {
             self.pending_project_visibility
                 .retain(|pending| pending.connection_id != connection_id);
+            self.status_boards.remove(connection_id);
         }
 
         let mut removed: Vec<String> = removed.into_iter().collect();

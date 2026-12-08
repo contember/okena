@@ -783,14 +783,32 @@ fn main() {
         }));
 
         // Status board, read by the sidebar, the column headers, the lanes and
-        // the pane tint.
-        cx.set_global(okena_ui::board::GlobalStatusBoard(|cx| {
+        // the pane tint. A remote project's status ids are its daemon's, so
+        // they resolve against the columns that daemon's snapshot carried;
+        // the master switch stays this app's.
+        cx.set_global(okena_ui::board::GlobalStatusBoard(|cx, connection_id| {
             let board = &settings::settings_entity(cx).read(cx).settings.status_board;
-            okena_ui::board::StatusBoard {
-                enabled: board.enabled,
-                columns: &board.columns,
-                no_status_color: board.no_status_color,
-                no_status_at: board.no_status_index(),
+            let remote = connection_id.and_then(|connection_id| {
+                cx.try_global::<okena_workspace::state::GlobalWorkspace>()?
+                    .0
+                    .read(cx)
+                    .connection_status_board(connection_id)
+            });
+            match remote {
+                Some(remote) => okena_ui::board::StatusBoard {
+                    enabled: board.enabled,
+                    columns: &remote.columns,
+                    no_status_color: remote.no_status_color,
+                    no_status_at: remote.no_status_at.min(remote.columns.len()),
+                    foreign: true,
+                },
+                None => okena_ui::board::StatusBoard {
+                    enabled: board.enabled,
+                    columns: &board.columns,
+                    no_status_color: board.no_status_color,
+                    no_status_at: board.no_status_index(),
+                    foreign: false,
+                },
             }
         }));
 

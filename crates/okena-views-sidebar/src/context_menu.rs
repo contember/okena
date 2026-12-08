@@ -404,7 +404,11 @@ impl Render for ContextMenu {
 
         // Status board column: the current one ticked, "No status" last and
         // ticked when the project has none (or a column that no longer exists).
-        let board_columns = okena_ui::board::board_columns(cx);
+        // The columns are those of the daemon the project comes from.
+        let board_columns = okena_ui::board::board_columns_for(
+            project.and_then(|p| p.connection_id.as_deref()),
+            cx,
+        );
         let known = current_status
             .as_deref()
             .is_some_and(|s| board_columns.iter().any(|c| c.id == s));

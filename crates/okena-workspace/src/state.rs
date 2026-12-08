@@ -1991,6 +1991,21 @@ impl Workspace {
         self.remote_sync.snapshot(project_id)
     }
 
+    /// The status board a project's status ids refer to when the project
+    /// comes from the daemon behind `connection_id`, as that daemon's latest
+    /// snapshot carried it. `None` for the desktop's own daemon (its board is
+    /// the local settings, edited in place) and for a daemon that does not
+    /// send one; the caller then uses the local board.
+    pub fn connection_status_board(
+        &self,
+        connection_id: &str,
+    ) -> Option<&okena_core::api::ApiStatusBoard> {
+        if connection_id == okena_transport::client::LOCAL_DAEMON_CONNECTION_ID {
+            return None;
+        }
+        self.remote_sync.status_board(connection_id)
+    }
+
     /// Update the saved service terminal IDs for a project.
     /// Called by the ServiceManager observer to persist terminal IDs across restarts.
     pub fn sync_service_terminals(
@@ -2606,6 +2621,9 @@ impl Workspace {
 
         let before = self.project_layouts();
         let presentation_before = self.project_presentation();
+        // A daemon's board recolours or renames what its statuses draw as,
+        // so a change repaints the cached panes like a status change does.
+        let boards_before = self.remote_sync.status_boards().clone();
         let fullscreen_before = focus_manager
             .fullscreen_state()
             .map(|(project, pane)| (project.to_owned(), pane.to_owned()));
@@ -2697,7 +2715,10 @@ impl Workspace {
             != fullscreen_before
                 .as_ref()
                 .map(|(project, pane)| (project.as_str(), pane.as_str()));
-        if fullscreen_changed || self.project_presentation() != presentation_before {
+        if fullscreen_changed
+            || self.project_presentation() != presentation_before
+            || self.remote_sync.status_boards() != &boards_before
+        {
             cx.refresh_views();
         }
     }
@@ -3083,6 +3104,7 @@ mod workspace_tests {
                 claude_pr_links: Default::default(),
                 live_terminal_ids: Vec::new(),
                 terminal_attention: Default::default(),
+                status_board: None,
             }),
         }
     }
@@ -3170,6 +3192,75 @@ mod workspace_tests {
             &mut cx,
         );
         assert_eq!(cx.refreshes, after_first + 2);
+    }
+
+    fn snapshot_with_board_colour(color: FolderColor) -> crate::remote_apply::RemoteSnapshot {
+        let mut snapshot = snapshot_with_status(Some("qa"));
+        if let Some(state) = snapshot.state.as_mut() {
+            state.status_board = Some(okena_core::api::ApiStatusBoard {
+                enabled: true,
+                columns: vec![okena_core::types::BoardColumn::new("qa", "QA").with_color(color)],
+                no_status_color: FolderColor::Default,
+                no_status_at: 1,
+            });
+        }
+        snapshot
+    }
+
+    #[test]
+    fn snapshot_that_recolours_a_daemons_column_refreshes_cached_views() {
+        let mut ws = Workspace::new(make_workspace_data(vec![], vec![]));
+        let mut fm = crate::focus::FocusManager::new();
+        let mut cx = RecordingCx::default();
+
+        ws.apply_remote_snapshot(
+            &[snapshot_with_board_colour(FolderColor::Blue)],
+            WindowId::Main,
+            &mut fm,
+            &mut cx,
+        );
+        assert_eq!(
+            ws.connection_status_board("c1").map(|b| b.columns[0].color),
+            Some(FolderColor::Blue)
+        );
+        let after_first = cx.refreshes;
+
+        ws.apply_remote_snapshot(
+            &[snapshot_with_board_colour(FolderColor::Blue)],
+            WindowId::Main,
+            &mut fm,
+            &mut cx,
+        );
+        assert_eq!(
+            cx.refreshes, after_first,
+            "unchanged board must not refresh"
+        );
+
+        // The column's colour tints the pane of a project in it.
+        ws.apply_remote_snapshot(
+            &[snapshot_with_board_colour(FolderColor::Red)],
+            WindowId::Main,
+            &mut fm,
+            &mut cx,
+        );
+        assert_eq!(cx.refreshes, after_first + 1);
+    }
+
+    #[test]
+    fn the_local_daemons_board_is_the_local_settings() {
+        let mut ws = Workspace::new(make_workspace_data(vec![], vec![]));
+        let mut fm = crate::focus::FocusManager::new();
+        let mut cx = RecordingCx::default();
+        let mut snapshot = snapshot_with_board_colour(FolderColor::Blue);
+        snapshot.config.id = okena_transport::client::LOCAL_DAEMON_CONNECTION_ID.to_string();
+
+        ws.apply_remote_snapshot(&[snapshot], WindowId::Main, &mut fm, &mut cx);
+        // The settings editor edits the local board in place; the snapshot
+        // only catches up with it.
+        assert!(
+            ws.connection_status_board(okena_transport::client::LOCAL_DAEMON_CONNECTION_ID)
+                .is_none()
+        );
     }
 
     #[test]
@@ -4857,6 +4948,7 @@ mod gpui_tests {
                 claude_pr_links: Default::default(),
                 live_terminal_ids: Vec::new(),
                 terminal_attention: Default::default(),
+                status_board: None,
             }),
         }
     }
