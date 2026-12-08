@@ -90,6 +90,14 @@ session's pull requests) are runtime-only too; see
 the daemon's registry, sorted (layout panes, panes no project layout lists any
 more, service and hook terminals); the CLI resolves a bare id against it.
 
+`status` on a project is a column id of **this daemon's** status board, and
+`status_board` carries that board (`enabled`, `columns` with `id` / `name` /
+`color`, `no_status_color`, and `no_status_at`, the number of columns before
+*No status*) so a client can name and colour the status. It follows
+`status_board` in the daemon's `settings.json`; an edit there bumps
+`state_version`. A daemon from before the field omits it (see
+[status-board.md](status-board.md#remote-projects)).
+
 ```json
 {
   "state_version": 42,
@@ -113,7 +121,16 @@ more, service and hook terminals); the CLI resolves a bare id against it.
     }
   ],
   "focused_project_id": "uuid",
-  "fullscreen_terminal": null
+  "fullscreen_terminal": null,
+  "status_board": {
+    "enabled": true,
+    "columns": [
+      { "id": "todo", "name": "To do", "color": "default" },
+      { "id": "review", "name": "Review", "color": "purple" }
+    ],
+    "no_status_color": "default",
+    "no_status_at": 2
+  }
 }
 ```
 

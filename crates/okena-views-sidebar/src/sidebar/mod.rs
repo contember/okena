@@ -1055,6 +1055,9 @@ pub struct SidebarProjectInfo {
     pub terminal_names: HashMap<String, String>,
     /// User-set board status of this project (a column id).
     pub status: Option<String>,
+    /// The connection of the daemon the project comes from, whose columns
+    /// `status` refers to.
+    pub connection_id: Option<String>,
     /// Terminal IDs that are behind a non-active tab (not currently visible)
     pub inactive_tab_terminals: HashSet<String>,
     /// Terminal IDs that belong to a tab group (Tabs node with 2+ children)
@@ -1147,6 +1150,7 @@ impl SidebarProjectInfo {
                 .unwrap_or_default(),
             terminal_names: project.terminal_names.clone(),
             status: project.status.clone(),
+            connection_id: project.connection_id.clone(),
             is_orphan: false,
             worktree_count: 0,
             parent_project_id: project

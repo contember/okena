@@ -104,10 +104,12 @@ indicators.
 The daemon owns the status: `status` on the project in `workspace.json` (a
 column id), omitted when unset. Clients set it through the
 `set_project_status` action and read it from `status` on each project in
-`GET /v1/state` ([remote.md](remote.md)); web and mobile receive the field
-but have no UI for it yet. A status set from another client repaints the
-cached terminal panes like a rename or recolour does (it is part of
-`Workspace::project_presentation`). The lanes view is client presentation,
+`GET /v1/state` ([remote.md](remote.md)), next to the daemon's columns in
+`status_board`; web and mobile receive both but have no UI for them yet. A
+status set from another client repaints the cached terminal panes like a
+rename or recolour does (it is part of `Workspace::project_presentation`),
+and so does a change to another daemon's columns. The lanes view is client
+presentation,
 per window: `status_lanes_projects` (the parent ids with lanes on) and
 `status_lanes_overview` (omitted when off) on each window in
 `window-layout.json`, like the sort mode. An API client switches a family's
@@ -140,14 +142,32 @@ too.
 
 ## Remote projects
 
-- **Columns are per daemon.** `status_board` lives in each daemon's
-  `settings.json`, and a client resolves every status, a remote project's
-  included, against its own daemon's columns. The default ids (`todo`,
-  `in-progress`, `review`, `done`) match on every install; a column added
-  on another machine has its own random id and shows as *No status* here.
-  Setting a status on a remote project sends this client's column id to
-  that project's daemon.
-- **Older daemons.** A daemon from before the status board does not know
+- **Columns are per daemon, and a status reads by its own daemon's.**
+  `status_board` lives in each daemon's `settings.json`, and every state
+  snapshot carries it (`status_board` in `GET /v1/state`). A client
+  resolves a project's status against the columns of the daemon the
+  project comes from: a remote project's caption, pill, tint and status
+  menu show that machine's columns, and setting a status sends that
+  machine's column id. Nothing is copied between machines: this app's
+  `settings.json` and the other machine's stay as they are, and the other
+  machine's columns are held in memory only, replaced by each snapshot and
+  dropped with the connection. The master switch
+  is always this app's own.
+- **Editing another machine's columns** happens on that machine (its
+  settings, or `okena status column …` there). *Edit columns…* is left out
+  of a remote project's status picker, since this app's settings editor
+  only reaches its own columns.
+- **Mixed lanes.** A family always lives on one machine, so its sidebar
+  groups and lanes follow that machine's board. Lanes that mix projects of
+  several machines (the overview) follow this app's board; another
+  machine's column joins the lane of the same name (case and surrounding
+  spaces ignored), and a name this app does not have gets a lane of its own
+  after this app's columns. When every visible column comes from one other
+  machine, the lanes follow that machine's board.
+- **Older daemons.** A daemon whose snapshot carries no `status_board`
+  has its statuses resolved against this app's columns, as before the
+  board travelled: the default ids match, a hand-added column shows as
+  *No status*. A daemon from before the status board does not know
   `set_project_status` and rejects it; the status stays as it was. Clients
   do not learn a remote daemon's version, so the pill and the menu entry
   still show for its projects.

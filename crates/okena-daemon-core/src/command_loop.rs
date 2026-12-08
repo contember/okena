@@ -4467,6 +4467,9 @@ pub async fn daemon_command_loop(
                         )
                     })
                     .unwrap_or_default();
+                // The board the snapshot's status ids refer to. Read and
+                // released before the state locks below.
+                let status_board = settings.lock().status_board.to_api();
                 // Lock order: workspace first, then service manager (kept
                 // consistent across the loop). The whole arm is synchronous, so
                 // both guards drop before the next `recv().await`.
@@ -4570,6 +4573,7 @@ pub async fn daemon_command_loop(
                 resp.claude_sessions = claude_sessions;
                 resp.claude_pr_links = claude_pr_links;
                 resp.live_terminal_ids = live_terminal_ids;
+                resp.status_board = Some(status_board);
                 resp.terminal_attention = {
                     let registry = terminals.lock();
                     registry
@@ -6787,6 +6791,47 @@ mod tests {
                 assert!(resp.windows[0].active);
 
                 // Drop the sender so `recv` errors and the loop task joins.
+                drop(bridge_tx);
+                handle.await.expect("loop task joins");
+            })
+            .await;
+    }
+
+    /// `GetState` carries the daemon's status board, so a client resolves
+    /// this daemon's status ids against this daemon's columns.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn get_state_carries_the_status_board() {
+        let h = harness();
+        let qa = {
+            let mut settings = h.settings.lock();
+            settings.status_board.enabled = true;
+            settings.status_board.set_no_status_index(0);
+            settings.status_board.add_column("QA")
+        };
+        let (bridge_tx, bridge_rx) = bridge_channel();
+
+        let local = tokio::task::LocalSet::new();
+        local
+            .run_until(async move {
+                let handle = h.spawn_loop(bridge_rx);
+                let result = request(&bridge_tx, RemoteCommand::GetState, "GetState").await;
+                let value = match result {
+                    CommandResult::Ok(Some(v)) => v,
+                    other => panic!("expected Ok(Some), got {other:?}"),
+                };
+                let resp: StateResponse =
+                    serde_json::from_value(value).expect("deserialize StateResponse");
+                let board = resp.status_board.expect("the daemon sends its board");
+                assert!(board.enabled);
+                assert_eq!(
+                    board
+                        .columns
+                        .last()
+                        .map(|c| (c.id.as_str(), c.name.as_str())),
+                    Some((qa.as_str(), "QA"))
+                );
+                assert_eq!(board.no_status_at, 0);
+
                 drop(bridge_tx);
                 handle.await.expect("loop task joins");
             })

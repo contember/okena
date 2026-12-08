@@ -2,6 +2,7 @@
 //! Shared by the grid render and the scroll-to-focused math so both agree on
 //! where every column sits. GPUI-free.
 
+use okena_core::theme::FolderColor;
 use okena_core::types::BoardColumn;
 use okena_workspace::status_board::Lane;
 use std::ops::Range;
@@ -28,6 +29,8 @@ pub(super) struct GridLayout {
     /// Visible project ids in render order (lane by lane when lanes are on).
     pub order: Vec<String>,
     pub spans: Vec<GridSpan>,
+    /// Colour of the "No status" lane, from the board the lanes follow.
+    pub no_status_color: FolderColor,
 }
 
 impl GridLayout {
@@ -40,11 +43,12 @@ impl GridLayout {
                 caption: None,
                 range,
             }],
+            no_status_color: FolderColor::Default,
         }
     }
 
     /// `visible` regrouped lane by lane; `lanes` index into `visible`.
-    pub fn with_lanes(visible: &[String], lanes: Vec<Lane>) -> Self {
+    pub fn with_lanes(visible: &[String], lanes: Vec<Lane>, no_status_color: FolderColor) -> Self {
         let mut order = Vec::with_capacity(visible.len());
         let mut spans = Vec::with_capacity(lanes.len());
         for lane in lanes {
@@ -55,7 +59,11 @@ impl GridLayout {
                 range: start..order.len(),
             });
         }
-        Self { order, spans }
+        Self {
+            order,
+            spans,
+            no_status_color,
+        }
     }
 
     /// Everything along the grid axis that is not a column: dividers inside
@@ -130,6 +138,7 @@ mod tests {
                     indices: vec![1],
                 },
             ],
+            FolderColor::Default,
         )
     }
 

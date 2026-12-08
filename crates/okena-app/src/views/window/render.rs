@@ -114,13 +114,34 @@ impl WindowView {
         if !lanes_on {
             return GridLayout::flat(visible);
         }
-        let statuses: Vec<Option<&str>> = visible
+        // Each status resolves against the columns of the daemon its project
+        // comes from. The lanes follow that daemon's board when every column
+        // shares one (a family always does), else this app's, with the other
+        // daemons' columns merged in by name.
+        let projects: Vec<(Option<&str>, Option<&str>)> = visible
             .iter()
-            .map(|id| workspace.project(id).and_then(|p| p.status.as_deref()))
+            .map(|id| {
+                let project = workspace.project(id);
+                (
+                    project.and_then(|p| p.status.as_deref()),
+                    project.and_then(|p| p.connection_id.as_deref()),
+                )
+            })
             .collect();
-        let board = okena_ui::board::status_board(cx);
-        match okena_workspace::status_board::lanes(&statuses, board.columns, board.no_status_at) {
-            Some(lanes) => GridLayout::with_lanes(&visible, lanes),
+        let view_connection = match projects.split_first() {
+            Some(((_, first), rest)) if rest.iter().all(|(_, c)| c == first) => *first,
+            _ => None,
+        };
+        let board = okena_ui::board::status_board_for(view_connection, cx);
+        let items: Vec<(Option<&str>, &[okena_core::types::BoardColumn])> = projects
+            .iter()
+            .map(|(status, connection)| {
+                (*status, okena_ui::board::board_columns_for(*connection, cx))
+            })
+            .collect();
+        match okena_workspace::status_board::lanes_across(&items, board.columns, board.no_status_at)
+        {
+            Some(lanes) => GridLayout::with_lanes(&visible, lanes, board.no_status_color),
             None => GridLayout::flat(visible),
         }
     }
@@ -382,6 +403,7 @@ impl WindowView {
         let GridLayout {
             order: visible_projects,
             spans,
+            no_status_color,
         } = layout;
 
         let num_projects = visible_projects.len();
@@ -583,11 +605,10 @@ impl WindowView {
                     None => elements.extend(inner),
                     Some(column) => {
                         let lane_t = theme(cx);
-                        let accent =
-                            match okena_ui::board::status_board(cx).group_color(column.as_ref()) {
-                                okena_core::theme::FolderColor::Default => None,
-                                color => Some(lane_t.get_folder_color(color)),
-                            };
+                        let accent = match column.as_ref().map_or(no_status_color, |c| c.color) {
+                            okena_core::theme::FolderColor::Default => None,
+                            color => Some(lane_t.get_folder_color(color)),
+                        };
                         let edge = accent.unwrap_or(lane_t.text_muted);
                         let label =
                             okena_workspace::status_board::caption_label(&column).to_uppercase();

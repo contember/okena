@@ -401,6 +401,17 @@ impl Default for StatusBoardSettings {
 }
 
 impl StatusBoardSettings {
+    /// The board as the state snapshot carries it, so a client resolves this
+    /// daemon's status ids against this daemon's columns.
+    pub fn to_api(&self) -> okena_core::api::ApiStatusBoard {
+        okena_core::api::ApiStatusBoard {
+            enabled: self.enabled,
+            columns: self.columns.clone(),
+            no_status_color: self.no_status_color,
+            no_status_at: self.no_status_index(),
+        }
+    }
+
     /// The column a status id refers to, if it still exists.
     pub fn column(&self, id: &str) -> Option<&BoardColumn> {
         self.columns.iter().find(|c| c.id == id)

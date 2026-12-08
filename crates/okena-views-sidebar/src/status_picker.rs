@@ -72,12 +72,19 @@ impl Render for StatusPickerPopover {
             window.focus(&self.focus_handle, cx);
         }
 
-        let current = self
+        let (current, connection_id) = self
             .workspace
             .read(cx)
             .project(&self.project_id)
-            .and_then(|p| p.status.clone());
-        let columns = okena_ui::board::board_columns(cx).to_vec();
+            .map(|p| (p.status.clone(), p.connection_id.clone()))
+            .unwrap_or_default();
+        // The columns of the daemon the project comes from: the id picked
+        // here is the one that daemon stores and resolves.
+        let board = okena_ui::board::status_board_for(connection_id.as_deref(), cx);
+        let columns = board.columns.to_vec();
+        // Another daemon's columns live in its settings, out of reach of
+        // this app's settings editor.
+        let editable = !board.foreign;
         let known = current
             .as_deref()
             .is_some_and(|s| columns.iter().any(|c| c.id == s));
@@ -172,8 +179,9 @@ impl Render for StatusPickerPopover {
                     MouseButton::Left,
                     cx.listener(|this, _, _window, cx| this.pick(None, cx)),
                 ),
-            )
-            .child(
+            );
+        if editable {
+            panel = panel.child(
                 row(
                     "status-pick-edit".to_string(),
                     None,
@@ -190,6 +198,7 @@ impl Render for StatusPickerPopover {
                     }),
                 ),
             );
+        }
 
         let position = self.position;
         div()

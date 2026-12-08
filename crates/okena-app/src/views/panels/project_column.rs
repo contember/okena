@@ -658,7 +658,7 @@ impl ProjectColumn {
             return None;
         }
         let t = theme(cx);
-        let columns = okena_ui::board::board_columns(cx);
+        let columns = okena_ui::board::board_columns_for(project.connection_id.as_deref(), cx);
         let column = project
             .status
             .as_deref()
@@ -1368,8 +1368,12 @@ impl Render for ProjectColumn {
 
                 // Soft tinted background based on folder color (when enabled)
                 let bg_color = if crate::settings::settings(cx).color_tinted_background {
-                    let color = okena_ui::board::status_color(project.status.as_deref(), cx)
-                        .unwrap_or_else(|| workspace.effective_folder_color(&project));
+                    let color = okena_ui::board::status_color(
+                        project.connection_id.as_deref(),
+                        project.status.as_deref(),
+                        cx,
+                    )
+                    .unwrap_or_else(|| workspace.effective_folder_color(&project));
                     if color != crate::theme::FolderColor::Default {
                         rgb(crate::ui::tint_color(
                             t.bg_primary,

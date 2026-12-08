@@ -56,7 +56,11 @@ pub(crate) struct FamilyRow {
 /// checkout among them, when any status resolves to a column; main first
 /// and worktrees as given otherwise. The render and the keyboard cursor
 /// both walk this order.
+///
+/// `connection_id` is the family's: a family lives on one daemon (worktrees
+/// sit beside their parent's checkout), and its statuses are that daemon's.
 pub(crate) fn family_rows(
+    connection_id: Option<&str>,
     main_status: Option<&str>,
     worktree_statuses: &[Option<&str>],
     cx: &App,
@@ -64,7 +68,7 @@ pub(crate) fn family_rows(
     group_family_rows(
         main_status,
         worktree_statuses,
-        okena_ui::board::status_board(cx),
+        okena_ui::board::status_board_for(connection_id, cx),
     )
 }
 
@@ -158,16 +162,15 @@ pub(crate) fn family_drop_plan(
             },
         ),
     };
-    let dragged_status = workspace
-        .read(cx)
-        .project(&drag.worktree_id)
-        .and_then(|p| p.status.as_deref());
+    let dragged = workspace.read(cx).project(&drag.worktree_id);
+    let dragged_status = dragged.and_then(|p| p.status.as_deref());
+    let connection_id = dragged.and_then(|p| p.connection_id.as_deref());
     plan_family_drop(
         dragged_status,
         drag.main_checkout,
         onto_itself,
         target,
-        okena_ui::board::status_board(cx),
+        okena_ui::board::status_board_for(connection_id, cx),
     )
 }
 
@@ -424,6 +427,7 @@ mod tests {
             columns: &columns,
             no_status_color: FolderColor::Default,
             no_status_at: usize::MAX,
+            foreign: false,
         };
         let rows = group_family_rows(Some("todo"), &[Some("done"), None, Some("todo")], board);
         assert_eq!(
@@ -445,6 +449,7 @@ mod tests {
             columns: &columns,
             no_status_color: FolderColor::Default,
             no_status_at: usize::MAX,
+            foreign: false,
         };
         let rows = group_family_rows(Some("done"), &[Some("done"), None, Some("todo")], board);
         assert_eq!(
@@ -466,6 +471,7 @@ mod tests {
             columns: &columns,
             no_status_color: FolderColor::Default,
             no_status_at: usize::MAX,
+            foreign: false,
         };
         let rows = group_family_rows(Some("todo"), &[None, None], board);
         assert_eq!(
@@ -486,6 +492,7 @@ mod tests {
             columns: &columns,
             no_status_color: FolderColor::Default,
             no_status_at: usize::MAX,
+            foreign: false,
         };
         let rows = group_family_rows(None, &[None, Some("gone")], board);
         assert_eq!(
@@ -502,6 +509,7 @@ mod tests {
             columns: &columns,
             no_status_color: FolderColor::Blue,
             no_status_at: usize::MAX,
+            foreign: false,
         };
         let rows = group_family_rows(Some("todo"), &[None], board);
         let captions: Vec<FolderColor> = rows
@@ -520,6 +528,7 @@ mod tests {
             columns: &columns,
             no_status_color: FolderColor::Default,
             no_status_at: usize::MAX,
+            foreign: false,
         };
         assert_eq!(status_group(Some("todo"), on), Some("todo"));
         assert_eq!(status_group(Some("gone"), on), None);
@@ -529,6 +538,7 @@ mod tests {
             columns: &columns,
             no_status_color: FolderColor::Default,
             no_status_at: usize::MAX,
+            foreign: false,
         };
         assert_eq!(status_group(Some("todo"), off), None);
     }
@@ -540,6 +550,7 @@ mod tests {
             columns: &COLUMNS,
             no_status_color: FolderColor::Default,
             no_status_at: usize::MAX,
+            foreign: false,
         }
     }
 
@@ -631,6 +642,7 @@ mod tests {
             columns: &columns,
             no_status_color: FolderColor::Default,
             no_status_at: usize::MAX,
+            foreign: false,
         };
         assert_eq!(
             plan_family_drop(Some("todo"), false, false, row(Some("done"), Some(2)), off),

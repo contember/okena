@@ -166,10 +166,12 @@ impl Sidebar {
                     is_orphan, marker, ..
                 } => {
                     let base_color = match marker {
-                        WorktreeMarker::Status => {
-                            okena_ui::board::status_color(project.status.as_deref(), cx)
-                                .unwrap_or(project.folder_color)
-                        }
+                        WorktreeMarker::Status => okena_ui::board::status_color(
+                            project.connection_id.as_deref(),
+                            project.status.as_deref(),
+                            cx,
+                        )
+                        .unwrap_or(project.folder_color),
                         _ => project.folder_color,
                     };
                     let folder_color = t.get_folder_color(base_color);
