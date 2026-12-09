@@ -31,7 +31,17 @@ pub(super) fn report(
             terminal.report_agent_session(session);
             terminal.agent_session()
         }
-        None => Some(session),
+        // Same rule as the OSC sidecar: a repeat report without a path keeps the known one.
+        None => {
+            let mut session = session;
+            if session.transcript_path.is_none()
+                && let Some(stored) = ws.agent_session(&project_id, terminal_id)
+                && stored.is_same_session(&session)
+            {
+                session.transcript_path = stored.transcript_path;
+            }
+            Some(session)
+        }
     };
     if let Some(current) = current {
         ws.set_agent_session(&project_id, terminal_id, current, cx);
@@ -162,17 +172,16 @@ mod tests {
             ActionResult::Err(_)
         ));
         assert!(ws.data().agent_session_history.is_empty());
-        assert!(matches!(
-            report(
-                &mut ws,
-                &terminals,
-                "terminal",
-                "codex",
-                &event,
-                &mut TestCx
-            ),
-            ActionResult::Ok(None)
-        ));
+        let with_path = serde_json::json!({
+            "hook_event_name":"SessionStart", "session_id":FIRST,
+            "transcript_path":"/t/first.jsonl"
+        });
+        for event in [&with_path, &event] {
+            assert!(matches!(
+                report(&mut ws, &terminals, "terminal", "codex", event, &mut TestCx),
+                ActionResult::Ok(None)
+            ));
+        }
         assert!(terminals.lock().is_empty(), "reporting attaches nothing");
         let ActionResult::Ok(Some(info)) =
             show(&ws, &terminals, "terminal", &AppSettings::default())
@@ -181,6 +190,10 @@ mod tests {
         };
         assert_eq!(info["attached"], false);
         assert_eq!(info["session"]["session_id"], FIRST);
+        assert_eq!(
+            info["session"]["transcript_path"], "/t/first.jsonl",
+            "a repeat report without a path keeps the known one"
+        );
         assert!(terminals.lock().is_empty());
     }
 }

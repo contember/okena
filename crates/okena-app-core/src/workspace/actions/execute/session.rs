@@ -1619,7 +1619,7 @@ mod tests {
     }
 
     #[test]
-    fn opening_a_saved_workspace_never_resumes_its_agents() {
+    fn opening_a_saved_workspace_never_resumes_persisted_terminals() {
         use super::super::agent_resume_tests::stub_registry;
         use super::super::reconnect_shell_tests::{RecordingBackend, TestCx};
         stub_registry();

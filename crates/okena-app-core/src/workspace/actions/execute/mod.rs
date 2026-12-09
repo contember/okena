@@ -2419,52 +2419,54 @@ mod agent_resume_tests {
                 path: executable.into(),
                 args: new_args.into_iter().map(str::to_string).collect(),
             };
-            // The direct launch is the leaf's own shell or the inherited project default.
-            for (persisted_id, inherited) in [
-                (None, false),
-                (None, true),
-                (Some("persisted"), false),
-                (Some("persisted"), true),
-            ] {
-                let (leaf, project_default) = if inherited {
-                    (ShellType::Default, Some(original.clone()))
-                } else {
-                    (original.clone(), None)
-                };
-                let mut ws = workspace_with_terminal(
-                    leaf,
-                    project_default,
-                    persisted_id,
-                    persisted_id.is_none().then(|| current.clone()),
-                );
-                let terminals: TerminalsRegistry = Arc::new(Default::default());
-                let backend = RecordingBackend::default();
-                if let Some(id) = persisted_id {
-                    ws.set_agent_session("project", id, current.clone(), &mut TestCx);
-                    assert!(
-                        super::ensure_terminal(id, &terminals, &backend, &ws, &settings(true))
-                            .is_some()
+            // The direct launch is the leaf's own shell or an inherited project
+            // or global default.
+            for persisted_id in [None, Some("persisted")] {
+                for inherited in ["leaf", "project", "global"] {
+                    let (leaf, project_default) = match inherited {
+                        "leaf" => (original.clone(), None),
+                        "project" => (ShellType::Default, Some(original.clone())),
+                        _ => (ShellType::Default, None),
+                    };
+                    let mut settings = settings(true);
+                    if inherited == "global" {
+                        settings.default_shell = original.clone();
+                    }
+                    let mut ws = workspace_with_terminal(
+                        leaf,
+                        project_default,
+                        persisted_id,
+                        persisted_id.is_none().then(|| current.clone()),
                     );
-                } else {
-                    assert!(matches!(
-                        spawn_uninitialized_terminals(
-                            &mut ws,
-                            "project",
-                            &backend,
-                            &terminals,
-                            &settings(true),
-                            None,
-                            &mut TestCx
-                        ),
-                        super::ActionResult::Ok(_)
-                    ));
+                    let terminals: TerminalsRegistry = Arc::new(Default::default());
+                    let backend = RecordingBackend::default();
+                    if let Some(id) = persisted_id {
+                        ws.set_agent_session("project", id, current.clone(), &mut TestCx);
+                        assert!(
+                            super::ensure_terminal(id, &terminals, &backend, &ws, &settings)
+                                .is_some()
+                        );
+                    } else {
+                        assert!(matches!(
+                            spawn_uninitialized_terminals(
+                                &mut ws,
+                                "project",
+                                &backend,
+                                &terminals,
+                                &settings,
+                                None,
+                                &mut TestCx
+                            ),
+                            super::ActionResult::Ok(_)
+                        ));
+                    }
+                    let plans = backend.plans.lock().unwrap();
+                    assert_eq!(plans[0].route, expected, "inherited default: {inherited}");
+                    assert!(
+                        plans[0].initial_command.is_none(),
+                        "direct agents must not receive shell flags"
+                    );
                 }
-                let plans = backend.plans.lock().unwrap();
-                assert_eq!(plans[0].route, expected, "inherited default: {inherited}");
-                assert!(
-                    plans[0].initial_command.is_none(),
-                    "direct agents must not receive shell flags"
-                );
             }
         }
     }
