@@ -40,7 +40,7 @@ if [[ "$mode" == automatic ]]; then
 fi
 
 # Source comparison handles automatic deduplication. Reuse the release gate
-# solely for immutable tag collisions, including draft/incomplete releases.
+# solely for immutable tag collisions, including incomplete releases.
 # shellcheck disable=SC2016
 jq -r --arg suffix "-${sha:0:7}" \
   'select(.tag_name | startswith("nightly-") and endswith($suffix)) | .tag_name' \

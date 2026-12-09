@@ -16,6 +16,8 @@ on:
         type: boolean
         default: false
 
+# GitHub keeps one pending run per group: a newer dispatch (e.g. a release
+# catch-up) cancels a queued one, including a queued manual forced rebuild.
 concurrency:
   group: nightly
   cancel-in-progress: false
