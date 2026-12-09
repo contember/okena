@@ -1,21 +1,23 @@
 name: Nightly
 
-# Builds the commit the run starts on (main HEAD) and publishes it as a GitHub
-# prerelease tagged `nightly-YYYYMMDD-<sha7>`, but only when that commit's
-# Build run on main completed green; otherwise the night is skipped. An older
-# commit is never built: its tag would need the `workflows` permission the
-# workflow token cannot hold. A scheduled run also skips a commit that already
-# has a nightly, so a night without new commits on main costs nothing; a
-# manual dispatch builds and publishes it again under today's tag, and fails
-# early when that tag is already published. The desktop updater offers these
-# builds to users on the Nightly channel. Install scripts and the Homebrew cask
-# use stable releases.
+# Builds the exact run-start main HEAD only after its push Build run is green.
+# Scheduled and post-stable-release runs skip unchanged application inputs since
+# the latest complete nightly. Manual dispatch can force a rebuild on another
+# day; immutable same-day tags still fail before packaging. The updater's Nightly
+# channel continues to offer main nightlies only.
 
 on:
   schedule:
     - cron: '17 2 * * *'
   workflow_dispatch:
+    inputs:
+      catch_up:
+        description: Skip unchanged application inputs (used after stable releases)
+        type: boolean
+        default: false
 
+# GitHub keeps one pending run per group: a newer dispatch (e.g. a release
+# catch-up) cancels a queued one, including a queued manual forced rebuild.
 concurrency:
   group: nightly
   cancel-in-progress: false
@@ -41,6 +43,8 @@ jobs:
           sparse-checkout: |
             /scripts/nightly-gate.sh
             /scripts/nightly-release-gate.sh
+            /scripts/nightly-resolve.sh
+            /scripts/nightly-source-gate.py
             /Cargo.toml
           sparse-checkout-cone-mode: false
 
@@ -51,37 +55,8 @@ jobs:
           REPO: ${{ github.repository }}
           REF: ${{ github.ref }}
           SHA: ${{ github.sha }}
-          EVENT: ${{ github.event_name }}
-        run: |
-          set -euo pipefail
-          gh api "repos/$REPO/actions/workflows/build.yml/runs?head_sha=$SHA&per_page=100" > runs.json
-          decision=$(scripts/nightly-gate.sh "$REF" "$SHA" < runs.json)
-          if [[ "$decision" != build ]]; then
-            echo "::notice::No nightly tonight, ${decision#skip: }"
-            echo "skip=true" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-
-          tag="nightly-$(date -u +%Y%m%d)-${SHA:0:7}"
-          gh api --paginate "repos/$REPO/releases?per_page=100" \
-            --jq ".[] | select(.tag_name | startswith(\"nightly-\") and endswith(\"-${SHA:0:7}\")) | .tag_name" \
-            > existing.txt
-          decision=$(scripts/nightly-release-gate.sh "$EVENT" "$tag" < existing.txt)
-          case "$decision" in
-            build)
-              echo "skip=false" >> "$GITHUB_OUTPUT"
-              echo "tag=$tag" >> "$GITHUB_OUTPUT"
-              ;;
-            skip:*)
-              echo "::notice::No nightly tonight, ${decision#skip: }"
-              echo "skip=true" >> "$GITHUB_OUTPUT"
-              ;;
-            *)
-              # Fail before the build, not at publish after it.
-              echo "::error::${decision#taken: }"
-              exit 1
-              ;;
-          esac
+          MODE: ${{ (github.event_name == 'schedule' || inputs.catch_up) && 'automatic' || 'manual' }}
+        run: bash scripts/nightly-resolve.sh "$REF" "$SHA" "$MODE"
 
       - name: Identify the nightly build
         id: identity

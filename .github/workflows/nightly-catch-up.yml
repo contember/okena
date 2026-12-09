@@ -1,0 +1,38 @@
+name: Nightly catch-up
+
+# workflow_run uses the default branch's workflow, so releases from older
+# version branches need no backport of this hook. Never check out release/PR
+# code or consume its artifacts in this privileged dispatcher.
+on:
+  workflow_run:
+    workflows: [Build]
+    types: [completed]
+
+permissions:
+  contents: read
+
+jobs:
+  catch-up:
+    if: >-
+      github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.event == 'push' &&
+      github.event.workflow_run.head_repository.full_name == github.repository &&
+      startsWith(github.event.workflow_run.head_branch, 'v')
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          sparse-checkout: /scripts/nightly-catch-up.sh
+          sparse-checkout-cone-mode: false
+
+      - name: Check the published stable release and dispatch main
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ github.event.workflow_run.head_branch }}
+        run: bash scripts/nightly-catch-up.sh "$RELEASE_TAG"

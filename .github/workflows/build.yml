@@ -83,7 +83,9 @@ jobs:
         run: cargo check -p okena-daemon
 
       - name: Nightly gate tests
-        run: scripts/nightly-gate-test.sh
+        run: |
+          scripts/nightly-gate-test.sh
+          python3 scripts/nightly-source-gate-test.py
 
       - name: Daemon/client split gates
         run: |
