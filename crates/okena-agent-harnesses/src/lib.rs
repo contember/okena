@@ -41,6 +41,17 @@ impl AgentHarness for ClaudeHarness {
         "claude-code"
     }
 
+    fn can_rewrite_resume_args(&self, args: &[String]) -> bool {
+        match args {
+            [] => true,
+            [flag, id] => {
+                matches!(flag.as_str(), "--resume" | "-r")
+                    && okena_core::agent_session::is_uuid_like(id)
+            }
+            _ => false,
+        }
+    }
+
     fn resume_command(&self, session_id: &str, _cwd: &Path) -> Option<Vec<String>> {
         // `claude --resume <id>` resumes a specific conversation. Claude scopes
         // session lookup to the cwd it runs in, which is exactly the pane's
@@ -53,14 +64,18 @@ impl AgentHarness for ClaudeHarness {
             session_id.to_string(),
         ])
     }
+
+    fn session_from_hook(
+        &self,
+        event: &serde_json::Value,
+    ) -> Option<okena_core::agent_session::AgentSession> {
+        session_start(self.id(), event)
+    }
 }
 
 /// Codex (`codex` CLI). Agent id `"codex"` — matches the extension id.
 ///
-/// Registration-only for now: the resume invocation is unconfirmed, so this
-/// declines rather than guessing. `okena-ext-codex` already parses
-/// `~/.codex/sessions/**.jsonl`, which is where `transcript_stats` would come
-/// from once there is a view that consumes it.
+/// Resumes an explicit conversation, never the last session in a directory.
 pub struct CodexHarness;
 
 impl AgentHarness for CodexHarness {
@@ -68,12 +83,64 @@ impl AgentHarness for CodexHarness {
         "codex"
     }
 
-    fn resume_command(&self, _session_id: &str, _cwd: &Path) -> Option<Vec<String>> {
-        // TODO: confirm Codex's resume CLI invocation before enabling
-        // auto-resume for Codex. `None` = no auto-resume yet (graceful — the
-        // session is still captured, persisted, and shown).
-        None
+    fn can_rewrite_resume_args(&self, args: &[String]) -> bool {
+        match args {
+            [] => true,
+            [flag] => flag == "--no-daemon",
+            [command, id] => command == "resume" && okena_core::agent_session::is_uuid_like(id),
+            [first, second, id] => {
+                ((first == "resume" && second == "--no-daemon")
+                    || (first == "--no-daemon" && second == "resume"))
+                    && okena_core::agent_session::is_uuid_like(id)
+            }
+            _ => false,
+        }
     }
+
+    fn resume_command(&self, session_id: &str, _cwd: &Path) -> Option<Vec<String>> {
+        // Hooks in a shared Codex app-server inherit the first client's pane
+        // environment. Keep resumed sessions in their own process so /new
+        // continues reporting to the pane that owns this conversation.
+        Some(vec![
+            "codex".into(),
+            "resume".into(),
+            "--no-daemon".into(),
+            session_id.into(),
+        ])
+    }
+
+    fn session_from_hook(
+        &self,
+        event: &serde_json::Value,
+    ) -> Option<okena_core::agent_session::AgentSession> {
+        session_start(self.id(), event)
+    }
+}
+
+/// Both agents report a root SessionStart when starting/resuming a conversation
+/// or after /new or /clear. Only this event can switch the attachment: a late
+/// SessionEnd from the previous conversation must not switch it back. Claude
+/// tool hooks can run in subagents carrying the parent's terminal environment.
+fn session_start(
+    agent: &str,
+    event: &serde_json::Value,
+) -> Option<okena_core::agent_session::AgentSession> {
+    if event.get("hook_event_name")?.as_str()? != "SessionStart"
+        || event.get("agent_id").is_some_and(|id| !id.is_null())
+    {
+        return None;
+    }
+    let mut labels = std::collections::BTreeMap::from([
+        ("agent".into(), agent.into()),
+        (
+            "session_id".into(),
+            event.get("session_id")?.as_str()?.into(),
+        ),
+    ]);
+    if let Some(path) = event.get("transcript_path").and_then(|path| path.as_str()) {
+        labels.insert("transcript_path".into(), path.into());
+    }
+    okena_core::agent_session::AgentSession::from_labels(&labels)
 }
 
 /// Build the registry of built-in harnesses.
@@ -115,9 +182,62 @@ mod tests {
     }
 
     #[test]
-    fn codex_declines_until_its_invocation_is_confirmed() {
+    fn codex_resumes_the_exact_conversation() {
         assert_eq!(CodexHarness.id(), "codex");
-        assert_eq!(CodexHarness.resume_command(UUID, Path::new("/proj")), None);
+        assert_eq!(
+            CodexHarness.resume_command(UUID, Path::new("/proj")),
+            Some(vec![
+                "codex".into(),
+                "resume".into(),
+                "--no-daemon".into(),
+                UUID.into()
+            ])
+        );
+    }
+
+    #[test]
+    fn root_session_start_supersedes_the_original_resume_id() {
+        let next = "11111111-2222-3333-4444-555555555555";
+        for harness in [
+            &ClaudeHarness as &dyn AgentHarness,
+            &CodexHarness as &dyn AgentHarness,
+        ] {
+            for source in ["startup", "resume", "clear", "compact", "fork"] {
+                let event = serde_json::json!({
+                    "hook_event_name": "SessionStart", "source": source,
+                    "session_id": next, "transcript_path": null
+                });
+                let session = harness.session_from_hook(&event).expect("root session");
+                assert_eq!(session.agent, harness.id());
+                assert_eq!(session.session_id, next);
+                let argv = harness
+                    .resume_command(&session.session_id, Path::new("/proj"))
+                    .unwrap();
+                assert!(argv.iter().any(|arg| arg == next));
+                assert!(!argv.iter().any(|arg| arg == UUID));
+            }
+        }
+    }
+
+    #[test]
+    fn stale_end_events_subagents_and_invalid_ids_do_not_replace_the_session() {
+        for harness in [
+            &ClaudeHarness as &dyn AgentHarness,
+            &CodexHarness as &dyn AgentHarness,
+        ] {
+            for event in [
+                serde_json::json!({"hook_event_name":"SessionEnd", "session_id": UUID}),
+                serde_json::json!({"hook_event_name":"SubagentStart", "session_id": UUID}),
+                serde_json::json!({"hook_event_name":"SessionStart", "session_id": UUID, "agent_id":"child"}),
+                serde_json::json!({"hook_event_name":"SessionStart", "session_id":"--last"}),
+                serde_json::json!({"hook_event_name":"SessionStart", "tool_input":{"session_id":UUID}}),
+            ] {
+                assert!(
+                    harness.session_from_hook(&event).is_none(),
+                    "accepted {event}"
+                );
+            }
+        }
     }
 
     #[test]

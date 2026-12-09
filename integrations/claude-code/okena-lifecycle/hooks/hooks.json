@@ -5,6 +5,12 @@
         "hooks": [
           {
             "type": "command",
+            "statusMessage": "Okena session recovery",
+            "command": "if [ -n \"$OKENA_TERMINAL_ID\" ]; then for helper in okena-cli okena; do if command -v \"$helper\" >/dev/null 2>&1 && \"$helper\" --help 2>/dev/null | grep -q \"^  agent \"; then \"$helper\" agent report claude-code >/dev/null 2>&1 || true; break; fi; done; fi",
+            "timeout": 5
+          },
+          {
+            "type": "command",
             "command": "OKENA_AGENT=claude-code \"${CLAUDE_PLUGIN_ROOT}\"/scripts/okena-agent-status.sh clear"
           }
         ]

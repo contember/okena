@@ -714,6 +714,18 @@ fn export_file_stem(connection_id: &str, terminal_id: &str) -> String {
 fn strip_remote_ids(action: ActionRequest, connection_id: &str) -> ActionRequest {
     let s = |id: &str| strip_prefix(id, connection_id);
     match action {
+        ActionRequest::ReportAgentSession {
+            terminal_id,
+            agent,
+            event,
+        } => ActionRequest::ReportAgentSession {
+            terminal_id: s(&terminal_id),
+            agent,
+            event,
+        },
+        ActionRequest::GetAgentSession { terminal_id } => ActionRequest::GetAgentSession {
+            terminal_id: s(&terminal_id),
+        },
         ActionRequest::SendText { terminal_id, text } => ActionRequest::SendText {
             terminal_id: s(&terminal_id),
             text,

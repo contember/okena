@@ -101,6 +101,10 @@ impl OscSidecar {
         self.parser.advance(&mut self.perform, bytes);
         self.perform.content_activity
     }
+
+    pub(super) fn report_agent_session(&self, session: AgentSession) {
+        self.perform.record_agent_session(session);
+    }
 }
 
 struct SidecarPerform {

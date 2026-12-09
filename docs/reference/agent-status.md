@@ -11,16 +11,14 @@ Code does once Okena answers its support probe. Okena's private
 [`OSC 9001`](#the-wire-format-osc-9001) carries the rest, plus the session
 identity used for resume.
 
-Claude Code is supported out of the box via a [bundled plugin](#claude-code-integration).
-The protocol is agent-agnostic and the resume logic is per-harness, so adding
-another agent is additive — but today Claude Code is the only one that ships
-working glue. Codex has a registered harness that declines to resume, and no
-capture hooks yet.
+Claude Code ships a [bundled plugin](#claude-code-integration). Codex has a
+[SessionStart hook](../../integrations/codex/README.md) and an exact-ID resume
+adapter. The native `okena agent report <agent>` transport captures conversation
+identity on Windows, macOS and Linux; it does not depend on a Unix slave PTY.
 
-> **Unix only.** The hook script is `#!/bin/sh` and depends on `/dev/tty`,
-> `base64` and `sed`, and `$OKENA_TTY` is exported only on Unix. On Windows this
-> works inside WSL panes; native `cmd`/PowerShell panes cannot report agent
-> status, and the setup below is a silent no-op there.
+> The bundled **status** script still requires a POSIX shell and a writable
+> terminal device. Native Windows session identity uses the CLI hook instead;
+> installing that hook alone does not add OSC lifecycle indicators.
 
 The model is **push-based and open**: the agent reports its own state by writing
 a small escape sequence to its terminal. Okena never scrapes the agent's output
@@ -276,9 +274,12 @@ restart:
 The queued entry is consumed only after a successful terminal spawn. A failed
 spawn retains it across saves and restarts; a pane respawned after success does
 not re-resume. New sibling panes do not inherit another leaf's pending session.
-Because resume hangs off the *spawn*
-path, a pane that re-attaches to a live backend session (tmux/dtach — where the
-agent is still running) is never touched.
+Persistent backends also receive the resume command as their **create-only**
+fallback. If the tmux/psmux session still exists, the backend attaches to its
+existing process and ignores that command. If the backend session was lost,
+it creates the shell with the captured conversation's resume command. Okena
+never types a resume command into a potentially live agent. Repeated reads of
+an already attached pane do not relaunch it.
 
 Opening a saved session or importing a workspace also re-keys each pane's
 session onto its new terminal id, so the identity survives — but nothing is
@@ -471,15 +472,49 @@ whole path observable from both ends:
   (changed=…, notify=…)`), including ignored/unknown/clear cases, so you can see
   what Okena received and decided. Raise the log filter to `debug` to see them.
 
-### Other agents
+### Native conversation capture and other agents
 
-The script is agent-agnostic: anything that can run a command (Codex, a
-Makefile, your own tooling) can call
-`okena-lifecycle/scripts/okena-agent-status.sh <state> [message]` to report into
-Okena. Set `OKENA_AGENT` to your harness id if you also want session capture.
+Install the [Codex hook](../../integrations/codex/README.md) or update the
+Claude lifecycle plugin. Their root `SessionStart` events invoke
+`okena agent report codex` or `okena agent report claude-code`. The helper
+reads bounded JSON from stdin, forwards only identity fields through the
+existing authenticated API and always exits successfully. Outside an
+Okena pane it does nothing, without creating or changing profiles. The daemon
+requires the pane's existing owner; reporting cannot create a closed pane or
+select the focused project. A pane no client has attached since a daemon restart
+still records the reported identity without being attached.
 
-Resuming a captured session needs a harness registered in
-`okena-agent-harnesses`, which maps an `agent` id to the argv that resumes it.
-Claude Code is implemented; Codex is registered but declines to resume until its
-CLI invocation is confirmed, so a Codex session is captured and shown but not
-auto-resumed.
+Both built-in adapters accept only root `SessionStart`, including resume,
+clear/new and fork sources. A late `SessionEnd` or a subagent's event cannot
+replace the current attachment. Codex may deliver a new conversation's start
+only with its first prompt. Use `codex --no-daemon` with these hooks: a shared
+Codex server can otherwise run hooks with another client's pane environment.
+Automatic Codex recovery uses `codex resume --no-daemon <uuid>`. Claude uses
+`claude --resume <uuid>`. A direct program with no arguments or a recognized
+bare resume selector uses the latest reported ID. Direct programs with other
+options or prompts, and arbitrary wrapper scripts, keep their configured
+launch: recovery must not discard sandbox, permission, model or plugin flags.
+Install hooks persistently so a new resumed process captures later changes.
+
+Inspect an attachment without starting a process:
+
+```text
+okena agent show <terminal>
+```
+
+The JSON response contains `session`, `resumable`, `auto_resume`, and `attached`.
+Any authenticated client may call it, paired remote devices included; the state
+snapshot itself carries no session identity.
+`attached` means a terminal model is attached to the daemon; it is not proof
+that an agent is currently running. A remembered identity means the last
+reported conversation, including an agent that subsequently exited.
+`resumable` means its adapter can construct a safe resume command; a configured
+direct launch with additional options is still preserved as described above.
+
+For another adapter, implement `AgentHarness::session_from_hook` and
+`resume_command` in the GPUI-free `okena-agent-harnesses` crate, register it in
+`build_registry`, and have its root lifecycle hook call `okena agent report
+<adapter-id>`. Reject child-session reports and preserve the exact session ID.
+Override `can_rewrite_resume_args` to recognize replaceable bare session selectors;
+its default permits only an argument-free direct launch.
+The existing OSC 9001 protocol remains available for status and other senders.

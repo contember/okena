@@ -44,6 +44,7 @@ percent-encoding = "2"
 # gpui (verified: zero `Compiling gpui`); the dependency only appears in the
 # `cargo tree` metadata graph, not in any compiled artifact.
 [dev-dependencies]
+okena-agent-harnesses = { path = "../okena-agent-harnesses" }
 gpui = { workspace = true, features = ["test-support"] }
 anyhow = "1.0"
 tempfile = "3"

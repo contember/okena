@@ -6571,6 +6571,7 @@ version = "0.47.2"
 dependencies = [
  "log",
  "okena-core",
+ "serde_json",
 ]
 
 [[package]]
@@ -6673,6 +6674,7 @@ dependencies = [
  "base64",
  "gpui-fast",
  "log",
+ "okena-agent-harnesses",
  "okena-core",
  "okena-files",
  "okena-git",

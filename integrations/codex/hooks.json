@@ -1,0 +1,17 @@
+{
+  "hooks": {
+    "SessionStart": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "statusMessage": "Okena session recovery",
+            "command": "if [ -n \"$OKENA_TERMINAL_ID\" ]; then for helper in okena-cli okena; do if command -v \"$helper\" >/dev/null 2>&1 && \"$helper\" --help 2>/dev/null | grep -q \"^  agent \"; then \"$helper\" agent report codex >/dev/null 2>&1 || true; break; fi; done; fi",
+            "commandWindows": "if ($env:OKENA_TERMINAL_ID) { foreach ($name in @('okena-cli','okena')) { $helper = Get-Command $name -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1; if ($helper -and ((& $helper.Source --help 2>$null) -match '^  agent ')) { & $helper.Source agent report codex >$null 2>&1; break } } }; exit 0",
+            "timeout": 5
+          }
+        ]
+      }
+    ]
+  }
+}

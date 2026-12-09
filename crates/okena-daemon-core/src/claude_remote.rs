@@ -106,7 +106,9 @@ impl PaneEnv {
             self.okena_bin.as_deref(),
             std::env::var("BUN_OPTIONS").ok().as_deref(),
         ));
-        if let (Some(_), Some(profile_id)) = (&preload, &self.profile_id) {
+        // All pane hooks must reach this profile, including native Windows
+        // hooks and panes created by a multiplexer server with an older env.
+        if let Some(profile_id) = &self.profile_id {
             env.push(("OKENA_PROFILE".to_string(), Some(profile_id.clone())));
         }
         crate::ai_proxy::launch_environment(settings, env, &self.ai_proxy)
@@ -733,7 +735,7 @@ mod tests {
     }
 
     #[test]
-    fn claude_remote_off_removes_the_variables() {
+    fn claude_remote_off_removes_the_variables_but_exports_the_profile() {
         let root = temp_dir("off");
         let pane_env = PaneEnv {
             okena_bin: Some(PathBuf::from("/opt/okena/okena")),
@@ -753,6 +755,7 @@ mod tests {
             None,
             std::env::var("BUN_OPTIONS").ok().as_deref(),
         ));
+        expected.push(("OKENA_PROFILE".to_string(), Some("work".to_string())));
         assert_eq!(env, expected);
         assert!(env.contains(&("OKENA_BIN".to_string(), None)));
         assert!(!root.join(PRELOAD_DIR).exists());

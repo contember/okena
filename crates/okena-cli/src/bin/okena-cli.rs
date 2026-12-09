@@ -10,6 +10,9 @@
 use okena_core::profiles;
 
 fn main() {
+    if let Some(code) = okena_cli::agent::try_handle_report() {
+        std::process::exit(code);
+    }
     if let Some(code) = okena_cli::reject_unparsable_args() {
         std::process::exit(code);
     }

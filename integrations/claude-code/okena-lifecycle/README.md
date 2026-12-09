@@ -6,6 +6,29 @@ what the agent is doing. It does this by emitting Okena's agent-status escape
 sequence (`OSC 9001`) to the terminal on lifecycle events — no network, no
 config files written, works only inside an Okena pane (a silent no-op elsewhere).
 
+Session identity is also reported through `okena agent report claude-code` on
+`SessionStart`, including resume and `/clear`. Put a matching `okena` or `okena-cli` executable on the pane's `PATH`.
+The guarded native hook checks `--help` for the `agent` command before reporting
+and stays silent outside Okena or when neither compatible helper is available. This transport works on Windows without `/dev/tty`.
+Only the root conversation updates the saved identity; subagent tool events
+and a late `SessionEnd` cannot replace it. The OSC fallback captures identity
+on Unix; ordinary lifecycle indicators still use OSC on all existing hooks.
+
+`okena agent show <terminal>` inspects the remembered identity without launching
+an agent. Turn on `auto_resume_agent_sessions` to resume it automatically when
+the backend process is gone; a surviving psmux/tmux session is simply attached.
+
+The recovery handler has the spinner label **Okena session recovery**.
+Claude Code's `/hooks` browser identifies it by the `okena-lifecycle` plugin
+and shows its command. Once the plugin is installed and enabled for the
+workspace, its hooks run on subsequent starts and resumes without a separate
+per-hook approval. Workspace trust and organization policy still apply.
+`SessionStart` reports the conversation on startup, resume, and `/clear`;
+Okena restores the latest reported ID with `claude --resume SESSION_ID` in the
+saved working directory. Install the plugin persistently so it also loads in
+the resumed process. See the [Claude hook reference](https://code.claude.com/docs/en/hooks)
+and [plugin trust documentation](https://code.claude.com/docs/en/plugins/security).
+
 ## Install
 
 From a clone of the okena repo (the `integrations/claude-code` dir is the
