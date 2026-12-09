@@ -53,6 +53,24 @@ pub trait AgentHarness: Send + Sync {
     /// should ship its own launcher script instead.
     fn resume_command(&self, session_id: &str, cwd: &Path) -> Option<Vec<String>>;
 
+    /// Whether a direct program's arguments contain only a replaceable session
+    /// selector. Keep configured options and prompts intact unless the adapter
+    /// recognizes the entire launch; in particular, never drop safety flags.
+    fn can_rewrite_resume_args(&self, args: &[String]) -> bool {
+        args.is_empty()
+    }
+
+    /// Extract an authoritative conversation identity from a lifecycle hook.
+    /// Implementations must reject subagents and stale session-end events.
+    /// Unknown harnesses do not capture identities through this transport.
+    fn session_from_hook(
+        &self,
+        event: &serde_json::Value,
+    ) -> Option<crate::agent_session::AgentSession> {
+        let _ = event;
+        None
+    }
+
     /// Parse a transcript file into [`TranscriptStats`], or `None` when the path
     /// is unreadable / unsupported. Best-effort — partial stats are fine.
     fn transcript_stats(&self, transcript_path: &Path) -> Option<TranscriptStats> {
@@ -122,7 +140,7 @@ fn is_shell_neutral(arg: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b"-_./=:@+,".contains(&b))
 }
 
-/// Build the shell line that resumes `session`, or `None` when it can't be
+/// Build the validated argv that resumes `session`, or `None` when it can't be
 /// resumed safely.
 ///
 /// Returns `None` when the session is malformed, no harness is registered for
@@ -130,10 +148,10 @@ fn is_shell_neutral(arg: &str) -> bool {
 /// [shell-neutral](is_shell_neutral). Refusing beats quoting: the caller splices
 /// this into a shell command line, and a resume that silently doesn't happen is
 /// strictly better than one that mis-parses.
-pub fn resume_command_line(
+pub fn resume_command_argv(
     session: &crate::agent_session::AgentSession,
     cwd: &Path,
-) -> Option<String> {
+) -> Option<Vec<String>> {
     if !session.is_valid() {
         log::warn!(
             "agent-resume: refusing malformed session for agent {:?}",
@@ -159,7 +177,15 @@ pub fn resume_command_line(
         );
         return None;
     }
-    Some(argv.join(" "))
+    Some(argv)
+}
+
+/// Compose the validated resume argv for an interactive shell.
+pub fn resume_command_line(
+    session: &crate::agent_session::AgentSession,
+    cwd: &Path,
+) -> Option<String> {
+    resume_command_argv(session, cwd).map(|argv| argv.join(" "))
 }
 
 #[cfg(test)]

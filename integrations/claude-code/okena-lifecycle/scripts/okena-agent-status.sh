@@ -123,6 +123,17 @@ simple_json_str() {
 session_id=$(simple_json_str session_id | grep -E '^[[:xdigit:]]{8}-[[:xdigit:]]{4}-[[:xdigit:]]{4}-[[:xdigit:]]{4}-[[:xdigit:]]{12}$')
 transcript_path=$(simple_json_str transcript_path)
 
+# Only a root SessionStart may switch the saved conversation. Tool hooks also
+# run inside subagents, and SessionEnd from the old conversation may arrive
+# after /clear has already started the new one. Legacy callers without an
+# event name retain their explicit session-reporting behavior.
+event_name=$(simple_json_str hook_event_name)
+if { [ -n "$event_name" ] && [ "$event_name" != SessionStart ]; } ||
+    printf '%s' "$event" | grep -qE '"agent_id"[[:space:]]*:'; then
+    session_id=""
+    transcript_path=""
+fi
+
 # A failed turn says why: StopFailure carries the API error text and its code.
 # Strings that need JSON unescaping are skipped, falling back to the code.
 if [ "$state" = error ] && [ -z "$message" ]; then

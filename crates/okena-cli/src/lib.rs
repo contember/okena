@@ -1,3 +1,4 @@
+pub mod agent;
 pub mod claude;
 pub mod claude_remote;
 pub mod commands;
@@ -11,9 +12,9 @@ use okena_core::process::is_process_alive;
 use okena_transport::client::{LocalEndpoint, RemoteConnectionConfig};
 use okena_workspace::persistence::config_dir;
 use parser::{
-    AiCmd, ClaudeCmd, ClaudeHookCmd, ClaudeRemoteCmd, Cli, Command, FolderCmd, PaletteCmd,
-    ProjectCmd, ServiceCmd, SettingsCmd, SkillCmd, StatusCmd, StatusColumnCmd, TermCmd, ThemeCmd,
-    UpdateCmd, WindowCmd, WorktreeCmd,
+    AgentCmd, AiCmd, ClaudeCmd, ClaudeHookCmd, ClaudeRemoteCmd, Cli, Command, FolderCmd,
+    PaletteCmd, ProjectCmd, ServiceCmd, SettingsCmd, SkillCmd, StatusCmd, StatusColumnCmd, TermCmd,
+    ThemeCmd, UpdateCmd, WindowCmd, WorktreeCmd,
 };
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
@@ -214,6 +215,10 @@ fn dispatch(cli: Cli) -> i32 {
         );
     }
     match cli.command {
+        Command::Agent { cmd } => match cmd {
+            AgentCmd::Report { agent } => agent::cli_report(&agent),
+            AgentCmd::Show { terminal } => agent::cli_show(&terminal),
+        },
         Command::Pair => commands::cli_pair(),
         Command::Health { json } => commands::cli_health(json),
         Command::State => commands::cli_state(),

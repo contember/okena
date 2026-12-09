@@ -201,6 +201,9 @@ fn run_headless(listen_addr: Option<IpAddr>) -> anyhow::Result<()> {
 }
 
 fn main() {
+    if let Some(code) = okena_cli::agent::try_handle_report() {
+        std::process::exit(code);
+    }
     if let Err(error) = okena_remote_server::local::remember_current_executable() {
         eprintln!("Warning: failed to remember executable path: {error}");
     }

@@ -650,8 +650,11 @@ fn replace_workspace_with(
     let mut materialization_errors = Vec::new();
     let mut incoming_ordinary_ids: Vec<String> = incoming_ordinary_ids.into_iter().collect();
     incoming_ordinary_ids.sort();
+    // Opening a saved workspace does not request automatic agent execution.
+    let mut reconnect_settings = settings.clone();
+    reconnect_settings.auto_resume_agent_sessions = false;
     for terminal_id in incoming_ordinary_ids {
-        if ensure_terminal(&terminal_id, terminals, backend, ws, settings).is_none() {
+        if ensure_terminal(&terminal_id, terminals, backend, ws, &reconnect_settings).is_none() {
             materialization_errors.push(format!(
                 "failed to reconnect persisted terminal {terminal_id}"
             ));

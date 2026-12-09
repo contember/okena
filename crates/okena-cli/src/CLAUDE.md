@@ -13,11 +13,18 @@ never filtered. `okena --profile work ls` runs `ls` in that profile. `main.rs` c
 leaves `claude-remote` alone, it must exit 0) before it resolves the profile, so
 a rejected command writes nothing to it.
 
+`agent report` is also handled before startup bookkeeping. Outside a pane it
+exits silently; inside one it resolves an existing profile without updating
+`last_used`, reads a bounded identity event and reports through the existing
+authenticated API. It always exits 0 and prints no stdout. `agent show` uses
+the normal read-only CLI path to inspect the remembered conversation.
+
 ## Files
 
 | File | Purpose |
 |------|---------|
 | `lib.rs` | The gate + `dispatch(Cli)`. HTTP/token infra: `discover_server`, `ensure_token`, `api_get`/`api_post_json`/`api_action`, `CliConfig` load/save. |
+| `agent.rs` | Native root-session hook reporting and read-only identity diagnostics; early fail-open hook gate. |
 | `parser.rs` | clap `Cli` parser + `Command`/`*Cmd` subcommand enums. The gate needs no list of subcommand names; `cli_args` and `GUI_FLAGS` live in `lib.rs`. |
 | `resolve.rs` | Pure, unit-tested resolvers over a parsed `StateResponse`. No I/O. |
 | `commands.rs` | Command implementations — build an `ActionRequest` JSON body, POST it, render the result. |

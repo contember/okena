@@ -262,7 +262,7 @@ fn terminal_id() -> Option<String> {
 /// Send a request to a pane-side route. The Unix socket is authorized by the
 /// transport itself. Loopback TCP sends the cached CLI token unvalidated, since
 /// hooks run on every tool call; it registers a new token only on a 401.
-fn send_to_daemon(
+pub(crate) fn send_to_daemon(
     path: &str,
     build: impl Fn(&reqwest::blocking::Client, &str) -> reqwest::blocking::RequestBuilder,
 ) -> Result<reqwest::blocking::Response, String> {

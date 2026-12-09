@@ -901,6 +901,16 @@ pub struct StartPage {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ActionRequest {
+    /// Capture a root lifecycle hook without relying on a Unix terminal device.
+    ReportAgentSession {
+        terminal_id: String,
+        agent: String,
+        event: serde_json::Value,
+    },
+    /// Inspect remembered identity without materializing a terminal.
+    GetAgentSession {
+        terminal_id: String,
+    },
     SendText {
         terminal_id: String,
         text: String,

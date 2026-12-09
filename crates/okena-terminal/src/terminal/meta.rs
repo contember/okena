@@ -131,6 +131,14 @@ impl Terminal {
         self.agent_session.lock().clone()
     }
 
+    /// Native hook transport shares the OSC capture/merge rules. The caller
+    /// persists immediately because an HTTP report need not produce PTY data.
+    pub fn report_agent_session(&self, session: okena_core::agent_session::AgentSession) {
+        if session.is_valid() {
+            self.osc_sidecar.lock().report_agent_session(session);
+        }
+    }
+
     /// Drain every identity update, including successive sessions in a single PTY batch.
     pub fn take_pending_agent_sessions(&self) -> Vec<okena_core::agent_session::AgentSession> {
         std::mem::take(&mut *self.pending_agent_sessions.lock())

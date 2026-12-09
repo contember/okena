@@ -7,6 +7,14 @@
 
 use clap::{Parser, Subcommand};
 
+#[derive(Subcommand)]
+pub enum AgentCmd {
+    /// Report a root SessionStart hook from stdin; always exits successfully
+    Report { agent: String },
+    /// Inspect remembered identity without launching a process
+    Show { terminal: String },
+}
+
 /// Okena CLI — control a running Okena instance over its remote HTTP API.
 #[derive(Parser)]
 #[command(
@@ -30,6 +38,11 @@ pub struct Cli {
 
 #[derive(Subcommand)]
 pub enum Command {
+    /// Capture and inspect the conversation attached to a terminal
+    Agent {
+        #[command(subcommand)]
+        cmd: AgentCmd,
+    },
     // ── KEPT (reimplemented under clap) ──────────────────────────────────────
     /// Generate a pairing code for remote clients
     Pair,

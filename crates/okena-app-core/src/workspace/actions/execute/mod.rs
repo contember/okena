@@ -9,6 +9,7 @@
 // unreachable for well-formed types, and callers cannot recover anyway.
 #![allow(clippy::expect_used)]
 
+mod agent;
 mod files;
 mod git;
 mod project;
@@ -91,6 +92,14 @@ pub fn execute_action(
     cx: &mut impl WorkspaceCx,
 ) -> ActionResult {
     match action {
+        ActionRequest::ReportAgentSession {
+            terminal_id,
+            agent,
+            event,
+        } => agent::report(ws, terminals, &terminal_id, &agent, &event, cx),
+        ActionRequest::GetAgentSession { terminal_id } => {
+            agent::show(ws, terminals, &terminal_id, settings)
+        }
         // ── Terminal ops ─────────────────────────────────────────────
         ActionRequest::LaunchStartPage {
             project_id,
@@ -819,7 +828,23 @@ pub fn ensure_terminal(
             let shell = shell_type
                 .clone()
                 .resolve_default(project.default_shell.as_ref(), &settings.default_shell);
-            let plan = TerminalLaunchPlan::for_shell(shell).for_project(project.root_project_id());
+            // The persistent backend atomically attaches if the session exists
+            // and uses initial_command only when creating it. Never send a
+            // resume command as input to a possibly live agent.
+            let session = ws
+                .agent_session(&project.id, terminal_id)
+                .filter(|_| settings.auto_resume_agent_sessions);
+            let (shell, resume) = agent_resume_launch(shell, session.as_ref(), &project.path);
+            let plan = effective_terminal_launch(
+                shell,
+                None,
+                &settings.default_shell,
+                None,
+                None,
+                resume.as_deref(),
+                &HashMap::new(),
+            )
+            .for_project(project.root_project_id());
             reconnect = Some((project.path.clone(), plan));
             break;
         }
@@ -833,6 +858,11 @@ pub fn ensure_terminal(
         backend.transport(),
         cwd.clone(),
     ));
+    if let Some(project_id) = ws.find_project_id_owning_terminal(terminal_id)
+        && let Some(session) = ws.agent_session(&project_id, terminal_id)
+    {
+        terminal.report_agent_session(session);
+    }
     terminals
         .lock()
         .insert(terminal_id.to_string(), terminal.clone());
@@ -848,6 +878,53 @@ pub fn ensure_terminal(
             None
         }
     }
+}
+
+/// Replace a direct agent's obsolete argv rather than appending a command to
+/// it. Shell launches get a create-only startup command. Arbitrary wrapper
+/// programs are left alone: they cannot safely be interpreted as agent argv.
+fn agent_resume_launch(
+    shell: ShellType,
+    session: Option<&okena_core::agent_session::AgentSession>,
+    cwd: &str,
+) -> (ShellType, Option<String>) {
+    let Some(argv) = session.and_then(|session| {
+        okena_core::agent_harness::resume_command_argv(session, std::path::Path::new(cwd))
+    }) else {
+        return (shell, None);
+    };
+    if let ShellType::Program { path, args } = &shell {
+        let name = std::path::Path::new(path)
+            .file_stem()
+            .and_then(|name| name.to_str());
+        let expected = std::path::Path::new(&argv[0])
+            .file_stem()
+            .and_then(|name| name.to_str());
+        let matches_agent = name.zip(expected).is_some_and(|(name, expected)| {
+            if cfg!(windows) {
+                name.eq_ignore_ascii_case(expected)
+            } else {
+                name == expected
+            }
+        });
+        let replaceable = session
+            .and_then(|session| okena_core::agent_harness::for_agent(&session.agent))
+            .is_some_and(|harness| harness.can_rewrite_resume_args(args));
+        if matches_agent && replaceable {
+            return (
+                ShellType::Program {
+                    path: path.clone(),
+                    args: argv[1..].to_vec(),
+                },
+                None,
+            );
+        }
+        log::warn!(
+            "agent-resume: keeping configured direct launch; executable or options are not a bare agent resume"
+        );
+        return (shell, None);
+    }
+    (shell, Some(argv.join(" ")))
 }
 
 fn effective_terminal_launch(
@@ -1136,15 +1213,13 @@ fn spawn_terminals(
             .and_then(|layout| layout.get_at_path(&path))
             .and_then(LayoutNode::pending_agent_resume)
             .cloned();
-        let resume_command = pending_session
-            .as_ref()
-            .filter(|_| auto_resume && !matches!(shell_type, ShellType::Program { .. }))
-            .and_then(|session| {
-                okena_core::agent_harness::resume_command_line(
-                    session,
-                    std::path::Path::new(&spawn_cwd),
-                )
-            });
+        let (shell_type, resume_command) = agent_resume_launch(
+            shell_type,
+            pending_session
+                .as_ref()
+                .filter(|_| auto_resume && selection.is_none()),
+            &spawn_cwd,
+        );
         if let Some(ref command) = resume_command {
             log::info!("agent-resume: project={project_id} path={path:?} command={command}");
         }
@@ -2171,7 +2246,7 @@ mod reconnect_shell_tests {
 mod agent_resume_tests {
     use super::reconnect_shell_tests::{RecordingBackend, TestCx, workspace_with_terminal};
     use super::{AppSettings, spawn_uninitialized_terminals};
-    use okena_core::agent_harness::{AgentHarness, AgentHarnessRegistry};
+    use okena_core::agent_harness::AgentHarness;
     use okena_core::agent_session::AgentSession;
     use okena_terminal::TerminalsRegistry;
     use okena_terminal::shell_config::ShellType;
@@ -2197,10 +2272,10 @@ mod agent_resume_tests {
 
     /// The harness registry is a process-wide `OnceLock` (first write wins), so
     /// every test in this binary shares this one stub.
-    fn stub_registry() {
+    pub(super) fn stub_registry() {
         static ONCE: std::sync::Once = std::sync::Once::new();
         ONCE.call_once(|| {
-            let mut registry = AgentHarnessRegistry::new();
+            let mut registry = okena_agent_harnesses::build_registry();
             registry.register(Arc::new(StubHarness));
             okena_core::agent_harness::init(registry);
         });
@@ -2265,6 +2340,156 @@ mod agent_resume_tests {
             args.iter().any(|a| a.contains(handoff)),
             "startup command must hand off to a shell: {args:?}"
         );
+    }
+
+    #[test]
+    fn reconnect_carries_resume_only_as_the_backend_create_fallback() {
+        stub_registry();
+        let mut ws = workspace_with_terminal(ShellType::Default, None, Some("persisted"), None);
+        let latest = AgentSession {
+            session_id: "11111111-2222-3333-4444-555555555555".into(),
+            ..session("test-agent")
+        };
+        ws.set_agent_session("project", "persisted", session("test-agent"), &mut TestCx);
+        ws.set_agent_session("project", "persisted", latest.clone(), &mut TestCx);
+        let terminals: TerminalsRegistry = Arc::new(Default::default());
+        let backend = RecordingBackend::default();
+        for _ in 0..2 {
+            assert!(
+                super::ensure_terminal("persisted", &terminals, &backend, &ws, &settings(true))
+                    .is_some()
+            );
+        }
+        let plans = backend.plans.lock().unwrap();
+        assert_eq!(
+            plans.len(),
+            1,
+            "an already attached terminal is never relaunched"
+        );
+        let args = &plans[0]
+            .initial_command
+            .as_ref()
+            .expect("fallback resume")
+            .args;
+        assert!(args.iter().any(|arg| arg.contains(&latest.session_id)));
+        assert!(
+            !args.iter().any(|arg| arg.contains(UUID)),
+            "must not replay the old resume id"
+        );
+    }
+
+    #[test]
+    fn direct_agent_launch_replaces_original_resume_id_on_spawn_and_reconnect() {
+        stub_registry();
+        let next = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
+        for (agent, executable, old_args, new_args) in [
+            (
+                "claude-code",
+                "claude",
+                vec!["--resume", UUID],
+                vec!["--resume", next],
+            ),
+            (
+                "codex",
+                "codex",
+                vec!["resume", UUID],
+                vec!["resume", "--no-daemon", next],
+            ),
+        ] {
+            let original = ShellType::Program {
+                path: executable.into(),
+                args: old_args.into_iter().map(str::to_string).collect(),
+            };
+            let current = AgentSession {
+                agent: agent.into(),
+                session_id: next.into(),
+                transcript_path: None,
+            };
+            let expected = ShellType::Program {
+                path: executable.into(),
+                args: new_args.into_iter().map(str::to_string).collect(),
+            };
+            for persisted_id in [None, Some("persisted")] {
+                let mut ws = workspace_with_terminal(
+                    original.clone(),
+                    None,
+                    persisted_id,
+                    persisted_id.is_none().then(|| current.clone()),
+                );
+                let terminals: TerminalsRegistry = Arc::new(Default::default());
+                let backend = RecordingBackend::default();
+                if let Some(id) = persisted_id {
+                    ws.set_agent_session("project", id, current.clone(), &mut TestCx);
+                    assert!(
+                        super::ensure_terminal(id, &terminals, &backend, &ws, &settings(true))
+                            .is_some()
+                    );
+                } else {
+                    assert!(matches!(
+                        spawn_uninitialized_terminals(
+                            &mut ws,
+                            "project",
+                            &backend,
+                            &terminals,
+                            &settings(true),
+                            None,
+                            &mut TestCx
+                        ),
+                        super::ActionResult::Ok(_)
+                    ));
+                }
+                let plans = backend.plans.lock().unwrap();
+                assert_eq!(plans[0].route, expected);
+                assert!(
+                    plans[0].initial_command.is_none(),
+                    "direct agents must not receive shell flags"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn recovery_review_direct_options_and_unknown_wrappers_are_preserved() {
+        stub_registry();
+        for (agent, executable, args) in [
+            (
+                "claude-code",
+                "claude",
+                vec!["--permission-mode", "plan", "--resume", UUID],
+            ),
+            (
+                "codex",
+                "codex",
+                vec!["resume", "--sandbox", "read-only", UUID],
+            ),
+            ("claude-code", "pwsh", vec!["-File", "start-claude.ps1"]),
+        ] {
+            let original = ShellType::Program {
+                path: executable.into(),
+                args: args.into_iter().map(str::to_string).collect(),
+            };
+            let (actual, command) =
+                super::agent_resume_launch(original.clone(), Some(&session(agent)), "/project");
+            assert_eq!(
+                actual, original,
+                "must preserve configured options for {agent}"
+            );
+            assert!(command.is_none());
+        }
+    }
+
+    #[test]
+    fn reconnect_with_auto_resume_off_does_not_run_the_stored_agent() {
+        stub_registry();
+        let mut ws = workspace_with_terminal(ShellType::Default, None, Some("persisted"), None);
+        ws.set_agent_session("project", "persisted", session("test-agent"), &mut TestCx);
+        let terminals: TerminalsRegistry = Arc::new(Default::default());
+        let backend = RecordingBackend::default();
+        assert!(
+            super::ensure_terminal("persisted", &terminals, &backend, &ws, &settings(false))
+                .is_some()
+        );
+        assert!(backend.plans.lock().unwrap()[0].initial_command.is_none());
     }
 
     #[test]
