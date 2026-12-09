@@ -83,7 +83,9 @@ jobs:
         run: cargo check -p okena-daemon
 
       - name: Nightly gate tests
-        run: scripts/nightly-gate-test.sh
+        run: |
+          scripts/nightly-gate-test.sh
+          python3 scripts/nightly-source-gate-test.py
 
       - name: Daemon/client split gates
         run: |
@@ -246,6 +248,8 @@ jobs:
     timeout-minutes: 10
     permissions:
       contents: write
+    outputs:
+      prerelease: ${{ steps.meta.outputs.prerelease }}
 
     steps:
       - name: Checkout
@@ -322,3 +326,19 @@ jobs:
             *.apk
             SHA256SUMS
           generate_release_notes: true
+
+  # GITHUB_TOKEN can trigger workflow_dispatch. Keep this permission separate
+  # from packaging and publishing, and never dispatch a tag or release branch.
+  nightly-catch-up:
+    needs: [release]
+    if: needs.release.outputs.prerelease == 'false'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: write
+    steps:
+      - name: Check whether main needs a nightly
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: gh workflow run nightly.yml --repo "$REPO" --ref main -f catch_up=true

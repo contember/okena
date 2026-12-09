@@ -118,6 +118,76 @@ else
   echo "ok   release gate without a tag rejected"
 fi
 
+# Exercise the real resolver with the GitHub API and source-comparison command
+# replaced at their process boundaries. Source comparisons have separate real-Git
+# CLI tests; these cases verify that the entry point uses their decisions safely.
+resolver="$(cd "$(dirname "$0")" && pwd)/nightly-resolve.sh"
+scratch=$(mktemp -d)
+trap 'rm -rf -- "$scratch"' EXIT
+mkdir "$scratch/bin"
+cat > "$scratch/bin/gh" <<'MOCK'
+#!/usr/bin/env bash
+case "$*" in
+  *'/runs?'*) cat "$TEST_RUNS" ;;
+  *'/releases?'*) cat "$TEST_RELEASES" ;;
+  *) echo "unexpected gh invocation: $*" >&2; exit 1 ;;
+esac
+MOCK
+cat > "$scratch/bin/python3" <<'MOCK'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >> "$TEST_SOURCE_CALLS"
+echo "${TEST_SOURCE_DECISION:-build}"
+exit "${TEST_SOURCE_STATUS:-0}"
+MOCK
+chmod +x "$scratch/bin/gh" "$scratch/bin/python3"
+export TEST_RUNS="$scratch/gh-runs.json" TEST_RELEASES="$scratch/gh-releases.jsonl"
+export TEST_SOURCE_CALLS="$scratch/source-calls.txt"
+export TEST_SOURCE_DECISION=build TEST_SOURCE_STATUS=0
+export REPO=example/okena GITHUB_OUTPUT="$scratch/output"
+run 1 "$sha" main push completed success | runs > "$TEST_RUNS"
+printf '' > "$TEST_RELEASES"
+
+resolve() {
+  local name=$1 mode=$2 want_status=$3 want_output=$4 want_calls=$5 status got calls
+  : > "$GITHUB_OUTPUT"
+  : > "$TEST_SOURCE_CALLS"
+  (cd "$scratch" && PATH="$scratch/bin:$PATH" bash "$resolver" "$main" "$sha" "$mode") > "$scratch/log" 2>&1
+  status=$?
+  got=$(cat "$GITHUB_OUTPUT")
+  if [[ "$want_output" == skip=false ]]; then
+    want_output="skip=false"$'\n'"tag=nightly-$(date -u +%Y%m%d)-${sha:0:7}"
+  fi
+  calls=$(wc -l < "$TEST_SOURCE_CALLS")
+  if [[ "$status" -eq "$want_status" && "$got" == "$want_output" && "$calls" -eq "$want_calls" ]]; then
+    echo "ok   $name"
+  else
+    echo "FAIL $name: status=$status output='$got' source_calls=$calls"
+    cat "$scratch/log"
+    failures=$((failures + 1))
+  fi
+}
+resolve 'catch-up, changed main builds' automatic 0 'skip=false' 1
+resolve 'manual force bypasses source gate' manual 0 'skip=false' 0
+TEST_SOURCE_DECISION='skip: main has no application changes since latest nightly'
+resolve 'automatic unchanged main skips' automatic 0 'skip=true' 1
+resolve 'manual unchanged main still builds' manual 0 'skip=false' 0
+TEST_SOURCE_STATUS=1
+resolve 'source error fails instead of skipping' automatic 1 '' 1
+TEST_SOURCE_STATUS=0
+TEST_SOURCE_DECISION=unexpected
+resolve 'unknown source result fails' automatic 1 '' 1
+TEST_SOURCE_DECISION=build
+printf '{"tag_name":"nightly-%s-aaaaaaa"}\n' "$(date -u +%Y%m%d)" > "$TEST_RELEASES"
+resolve 'same-day collision fails before packaging' automatic 1 '' 1
+resolve 'manual same-day collision also fails' manual 1 '' 0
+printf '' > "$TEST_RELEASES"
+run 2 "$sha" main push in_progress '' | runs > "$TEST_RUNS"
+resolve 'catch-up waits for green exact main' automatic 0 'skip=true' 0
+run 2 "$sha" main push completed failure | runs > "$TEST_RUNS"
+resolve 'catch-up never builds failed main' automatic 0 'skip=true' 0
+run 2 "$other" main push completed success | runs > "$TEST_RUNS"
+resolve 'green release or older main cannot authorize another SHA' automatic 0 'skip=true' 0
+
 if [[ $failures -ne 0 ]]; then
   echo "$failures failed"
   exit 1
