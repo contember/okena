@@ -480,8 +480,9 @@ Claude lifecycle plugin. Their root `SessionStart` events invoke
 reads bounded JSON from stdin, forwards only identity fields through the
 existing authenticated API and always exits successfully. Outside an
 Okena pane it does nothing, without creating or changing profiles. The daemon
-requires the exact live pane and its existing owner; reporting cannot create a
-closed pane or select the focused project.
+requires the pane's existing owner; reporting cannot create a closed pane or
+select the focused project. A pane no client has attached since a daemon restart
+still records the reported identity without being attached.
 
 Both built-in adapters accept only root `SessionStart`, including resume,
 clear/new and fork sources. A late `SessionEnd` or a subagent's event cannot
@@ -502,6 +503,8 @@ okena agent show <terminal>
 ```
 
 The JSON response contains `session`, `resumable`, `auto_resume`, and `attached`.
+Any authenticated client may call it, paired remote devices included; the state
+snapshot itself carries no session identity.
 `attached` means a terminal model is attached to the daemon; it is not proof
 that an agent is currently running. A remembered identity means the last
 reported conversation, including an agent that subsequently exited.

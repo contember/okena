@@ -911,6 +911,10 @@ fn agent_resume_launch(
             .and_then(|session| okena_core::agent_harness::for_agent(&session.agent))
             .is_some_and(|harness| harness.can_rewrite_resume_args(args));
         if matches_agent && replaceable {
+            log::info!(
+                "agent-resume: direct launch {path} resumes {}",
+                argv[1..].join(" ")
+            );
             return (
                 ShellType::Program {
                     path: path.clone(),
@@ -1213,6 +1217,12 @@ fn spawn_terminals(
             .and_then(|layout| layout.get_at_path(&path))
             .and_then(LayoutNode::pending_agent_resume)
             .cloned();
+        // Resolve inherited defaults first: a project or global default that is a
+        // direct agent launch needs its resume selector replaced as well.
+        let shell_type = shell_type.resolve_default(
+            launch.project_default_shell.as_ref(),
+            &settings.default_shell,
+        );
         let (shell_type, resume_command) = agent_resume_launch(
             shell_type,
             pending_session
@@ -2409,10 +2419,21 @@ mod agent_resume_tests {
                 path: executable.into(),
                 args: new_args.into_iter().map(str::to_string).collect(),
             };
-            for persisted_id in [None, Some("persisted")] {
+            // The direct launch is the leaf's own shell or the inherited project default.
+            for (persisted_id, inherited) in [
+                (None, false),
+                (None, true),
+                (Some("persisted"), false),
+                (Some("persisted"), true),
+            ] {
+                let (leaf, project_default) = if inherited {
+                    (ShellType::Default, Some(original.clone()))
+                } else {
+                    (original.clone(), None)
+                };
                 let mut ws = workspace_with_terminal(
-                    original.clone(),
-                    None,
+                    leaf,
+                    project_default,
                     persisted_id,
                     persisted_id.is_none().then(|| current.clone()),
                 );
@@ -2439,7 +2460,7 @@ mod agent_resume_tests {
                     ));
                 }
                 let plans = backend.plans.lock().unwrap();
-                assert_eq!(plans[0].route, expected);
+                assert_eq!(plans[0].route, expected, "inherited default: {inherited}");
                 assert!(
                     plans[0].initial_command.is_none(),
                     "direct agents must not receive shell flags"
@@ -2449,7 +2470,7 @@ mod agent_resume_tests {
     }
 
     #[test]
-    fn recovery_review_direct_options_and_unknown_wrappers_are_preserved() {
+    fn direct_options_and_unknown_wrappers_are_preserved() {
         stub_registry();
         for (agent, executable, args) in [
             (

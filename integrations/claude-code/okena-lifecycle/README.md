@@ -21,8 +21,8 @@ the backend process is gone; a surviving psmux/tmux session is simply attached.
 The recovery handler has the spinner label **Okena session recovery**.
 Claude Code's `/hooks` browser identifies it by the `okena-lifecycle` plugin
 and shows its command. Once the plugin is installed and enabled for the
-workspace, its hooks run on subsequent starts and resumes without Codex's
-per-handler hash review. Workspace trust and organization policy still apply.
+workspace, its hooks run on subsequent starts and resumes without a separate
+per-hook approval. Workspace trust and organization policy still apply.
 `SessionStart` reports the conversation on startup, resume, and `/clear`;
 Okena restores the latest reported ID with `claude --resume SESSION_ID` in the
 saved working directory. Install the plugin persistently so it also loads in

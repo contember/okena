@@ -19,16 +19,22 @@ pub(super) fn report(
         return ActionResult::Ok(None);
     };
     // A hook must never materialize a closed pane or attribute a session to a
-    // focused project. Require the exact existing owner and live terminal.
+    // focused project. Require the exact existing owner of the terminal.
     let Some(project_id) = ws.find_project_id_owning_terminal(terminal_id) else {
         return ActionResult::Err(format!("terminal not found: {terminal_id}"));
     };
-    let Some(terminal) = terminals.lock().get(terminal_id).cloned() else {
-        return ActionResult::Err(format!("terminal not attached: {terminal_id}"));
+    // Attachment is lazy after a daemon restart: a pane no client has opened
+    // yet still records its identity, which `ensure_terminal` loads later.
+    let terminal = terminals.lock().get(terminal_id).cloned();
+    let current = match terminal {
+        Some(terminal) => {
+            terminal.report_agent_session(session);
+            terminal.agent_session()
+        }
+        None => Some(session),
     };
-    terminal.report_agent_session(session);
-    if let Some(merged) = terminal.agent_session() {
-        ws.set_agent_session(&project_id, terminal_id, merged, cx);
+    if let Some(current) = current {
+        ws.set_agent_session(&project_id, terminal_id, current, cx);
     }
     ActionResult::Ok(None)
 }
@@ -144,31 +150,37 @@ mod tests {
     }
 
     #[test]
-    fn reporting_to_a_closed_pane_does_not_create_it_and_inspection_is_read_only() {
+    fn reporting_to_an_unattached_pane_records_identity_without_creating_it() {
         stub_registry();
         let mut ws = workspace_with_terminal(ShellType::Default, None, Some("terminal"), None);
         let terminals: TerminalsRegistry = Arc::new(Default::default());
+        let event = serde_json::json!({
+            "hook_event_name":"SessionStart", "session_id":FIRST
+        });
+        assert!(matches!(
+            report(&mut ws, &terminals, "closed", "codex", &event, &mut TestCx),
+            ActionResult::Err(_)
+        ));
+        assert!(ws.data().agent_session_history.is_empty());
         assert!(matches!(
             report(
                 &mut ws,
                 &terminals,
                 "terminal",
                 "codex",
-                &serde_json::json!({
-                    "hook_event_name":"SessionStart", "session_id":FIRST
-                }),
+                &event,
                 &mut TestCx
             ),
-            ActionResult::Err(_)
+            ActionResult::Ok(None)
         ));
-        assert!(ws.data().agent_session_history.is_empty());
+        assert!(terminals.lock().is_empty(), "reporting attaches nothing");
         let ActionResult::Ok(Some(info)) =
             show(&ws, &terminals, "terminal", &AppSettings::default())
         else {
             panic!("expected diagnostics");
         };
         assert_eq!(info["attached"], false);
-        assert!(info["session"].is_null());
+        assert_eq!(info["session"]["session_id"], FIRST);
         assert!(terminals.lock().is_empty());
     }
 }

@@ -14,7 +14,9 @@ on the pane's `PATH`. The command syntax was checked against Codex CLI 0.175.0.
    exists, append the example's matcher group to your existing
    `hooks.SessionStart` array, creating the array if needed. Keep the existing
    entries and other events.
-3. In an Okena pane, run `codex --no-daemon`. Open `/hooks` in Codex and
+3. In an Okena pane, run `codex --no-daemon`. Without `--no-daemon`, panes
+   share one Codex server whose hooks carry the first pane's environment, so a
+   conversation started in one pane is saved on another. Open `/hooks` in Codex and
    approve the **Okena session recovery** hook. The embedded Codex server
    keeps the pane's environment available to the hook. [Codex hook setup and
    trust](https://learn.chatgpt.com/docs/hooks), [Codex daemon environment in

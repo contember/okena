@@ -735,7 +735,7 @@ mod tests {
     }
 
     #[test]
-    fn recovery_review_profile_is_exported_without_claude_remote() {
+    fn claude_remote_off_removes_the_variables_but_exports_the_profile() {
         let root = temp_dir("off");
         let pane_env = PaneEnv {
             okena_bin: Some(PathBuf::from("/opt/okena/okena")),

@@ -1617,4 +1617,61 @@ mod tests {
         ));
         assert_eq!(loader_calls.load(Ordering::Relaxed), 0);
     }
+
+    #[test]
+    fn opening_a_saved_workspace_never_resumes_its_agents() {
+        use super::super::agent_resume_tests::stub_registry;
+        use super::super::reconnect_shell_tests::{RecordingBackend, TestCx};
+        stub_registry();
+        let mut incoming = project("new", "incoming-hook", None);
+        incoming.hook_terminals.clear();
+        incoming.layout = Some(LayoutNode::Terminal {
+            terminal_id: Some("persisted".to_string()),
+            start_page: None,
+            pending_agent_resume: None,
+            shell_type: ShellType::Default,
+            minimized: false,
+            detached: false,
+            zoom_level: 1.0,
+        });
+        incoming.agent_sessions.insert(
+            "persisted".to_string(),
+            okena_core::agent_session::AgentSession {
+                agent: "claude-code".to_string(),
+                session_id: "11111111-2222-3333-4444-555555555555".to_string(),
+                transcript_path: None,
+            },
+        );
+        let mut settings = AppSettings::default();
+        settings.auto_resume_agent_sessions = true;
+
+        // Control: the same pane reconnected outside a workspace replacement
+        // gets the resume command as its create-only fallback.
+        let control = Workspace::new(data(incoming.clone()));
+        let backend = RecordingBackend::default();
+        let terminals: TerminalsRegistry = Arc::new(Default::default());
+        assert!(
+            super::ensure_terminal("persisted", &terminals, &backend, &control, &settings)
+                .is_some()
+        );
+        assert!(backend.plans.lock().unwrap()[0].initial_command.is_some());
+
+        let mut workspace = Workspace::new(data(project("old", "outgoing-hook", None)));
+        let backend = RecordingBackend::default();
+        let terminals: TerminalsRegistry = Arc::new(Default::default());
+        let result = replace_workspace_with(
+            &mut workspace,
+            &mut FocusManager::default(),
+            data(incoming),
+            &backend,
+            &terminals,
+            &settings,
+            &[],
+            &mut TestCx,
+        );
+        assert!(matches!(result, ActionResult::Ok(_)));
+        let plans = backend.plans.lock().unwrap();
+        assert_eq!(plans.len(), 1);
+        assert!(plans[0].initial_command.is_none());
+    }
 }
