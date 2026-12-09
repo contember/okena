@@ -154,6 +154,7 @@ class SourceGateTest(unittest.TestCase):
             ".github/workflows/android.yml", ".github/workflows/ios.yml",
             "scripts/nightly-gate.sh", "scripts/nightly-release-gate.sh", "scripts/nightly-gate-test.sh",
             "scripts/nightly-resolve.sh", "scripts/nightly-source-gate.py", "scripts/nightly-source-gate-test.py",
+            "scripts/nightly-catch-up.sh", ".github/workflows/nightly-catch-up.yml",
             "scripts/audit-daemon-client-gaps.sh",
         ):
             self.write(path, "validation change\n")

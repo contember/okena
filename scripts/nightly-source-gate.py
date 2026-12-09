@@ -24,6 +24,8 @@ IGNORED_FILES = {
     b"scripts/nightly-gate.sh",
     b"scripts/nightly-release-gate.sh",
     b"scripts/nightly-resolve.sh",
+    b"scripts/nightly-catch-up.sh",
+    b".github/workflows/nightly-catch-up.yml",
     b"scripts/nightly-gate-test.sh",
     b"scripts/nightly-source-gate.py",
     b"scripts/nightly-source-gate-test.py",
