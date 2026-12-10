@@ -200,9 +200,29 @@ daemon restart only after its next hook event.
 
 | `delivery` | When |
 |---|---|
-| `channel` | The channel server is polling and the prompt is not a slash command. Claude queues the prompt after a running turn. The TUI shows it as `← okena-remote: …`. |
-| `pty` | No channel or a slash command, Claude is idle: the text is pasted into the pane and submitted. |
-| `queued` | No channel or a slash command, Claude is in a turn: the prompt is typed in when the turn ends (see [Turns and liveness](#turns-and-liveness)). |
+| `channel` | The channel server is polling, the prompt is not a slash command, and `claude` acts on the channel (below). Claude queues the prompt after a running turn. The TUI shows it as `← okena-remote: …`. |
+| `pty` | No working channel or a slash command, Claude is idle: the text is pasted into the pane and submitted. |
+| `queued` | No working channel or a slash command, Claude is in a turn: the prompt is typed in when the turn ends (see [Turns and liveness](#turns-and-liveness)). |
+
+A polling channel server does not prove that `claude` acts on what it hands
+over: one without a claude.ai login, or one started without
+`--dangerously-load-development-channels`, takes the prompt and drops it. So
+the first channel prompt of a session goes to an idle `claude` only, and the
+request waits up to 5 s for the `UserPromptSubmit` hook of that prompt (Claude
+submits it as `<channel source="okena-remote">…</channel>`). If it comes, the
+answer is `channel` and the channel is used for the rest of the session, busy
+or not. If not, the prompt is taken back when no poll took it yet, typed into
+the pane (`pty`, or `queued`), and the channel is skipped until the next
+`SessionStart`. A session that ends, or another that takes the pane, while
+the request waits ends it with `409`; nothing is typed, though a `claude` that
+already took the prompt from the channel may still run it. Until the channel
+has confirmed a prompt, a busy `claude` gets `queued`, or the channel when
+nothing can be typed into the pane (see Limitations); after a daemon restart,
+before the first hook, a `claude` the daemon sees busy gets `409`. The prompt
+can arrive twice when its hook comes after the daemon has started typing it
+(the daemon logs the fallback), or reports other text than was sent. Before the first hook of a pane, the
+check cannot tell a delayed submit of an ended session from a resumed one, and
+takes it.
 
 `400` means an empty prompt or one over 64 KiB. `409` means the prompt cannot
 be delivered: no `claude` runs in the pane, Claude is busy and no `Stop` hook
@@ -292,10 +312,11 @@ subagent's transcript; an id that is not ASCII letters, digits, `-` or `_` is a
 - A `claude` that dies without a `SessionEnd` hook stays listed as connected
   until a session read finds the pane's shell running nothing (see
   [Turns and liveness](#turns-and-liveness)). Until its channel stops polling,
-  a prompt is still accepted for the channel and lost.
+  a prompt is still accepted for a channel that worked and lost.
 - A prompt is typed into the pane only when the pane's foreground process is
   named `claude`. One started with `exec` or through a wrapper gets prompts
-  only through the channel.
+  only through the channel; when it does not act on the channel, a prompt to it
+  idle fails with `409` after the 5 s check.
 - Hook events run asynchronously. Events from an ended session, and events
   from another session than the current one before its `SessionStart`, are
   ignored.

@@ -909,7 +909,7 @@ fn content_text(content: &Content<UserBlock>) -> String {
 }
 
 /// `<channel source="okena-remote" ...>\n…\n</channel>` → `…`.
-fn strip_channel_wrapper(content: &str) -> &str {
+pub(super) fn strip_channel_wrapper(content: &str) -> &str {
     let inner = content
         .trim()
         .strip_prefix("<channel")

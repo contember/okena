@@ -16,6 +16,29 @@ pub(super) struct ChannelState {
     /// The outstanding poll, if any. A newer poll finishes an older one.
     waiter: Option<ChannelWaiter>,
     last_poll_end: Option<Instant>,
+    delivery: Delivery,
+    /// The prompt pushed to learn [`Delivery`], until `claude` submits it or
+    /// the hub gives up on it.
+    check: Option<DeliveryCheck>,
+}
+
+/// Whether the `claude` behind the channel acts on what it is handed. One
+/// without a claude.ai login, or without the development-channels flag, takes
+/// the prompts and drops them.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum Delivery {
+    #[default]
+    Unverified,
+    Confirmed,
+    Ignored,
+}
+
+struct DeliveryCheck {
+    generation: u64,
+    prompt: String,
+    /// The session the prompt was sent to; `None` before any was known.
+    session: Option<String>,
+    confirmed: oneshot::Sender<()>,
 }
 
 struct ChannelWaiter {
@@ -84,13 +107,134 @@ impl ChannelState {
         self.last_poll_end = None;
     }
 
+    /// Drop the queued prompts, except a running check's own.
     pub fn clear_prompts(&mut self) {
-        self.prompts.clear();
+        let checked = self.check.as_ref().map(|check| check.prompt.as_str());
+        self.prompts
+            .retain(|prompt| Some(prompt.as_str()) == checked);
+    }
+
+    pub fn delivery(&self) -> Delivery {
+        self.delivery
+    }
+
+    /// A check is waiting for `claude` to submit its prompt.
+    pub fn checking(&self) -> bool {
+        self.check.is_some()
+    }
+
+    /// [`push`](Self::push) `prompt`, sent to `session`, to learn whether
+    /// `claude` acts on the channel. The receiver gets `()` when `claude`
+    /// submits that prompt ([`submitted`](Self::submitted)), and closes when
+    /// [`cancel_check`](Self::cancel_check) ends the check.
+    pub fn push_checked(
+        &mut self,
+        prompt: String,
+        generation: u64,
+        session: Option<String>,
+        now: Instant,
+    ) -> oneshot::Receiver<()> {
+        let (confirmed, receive) = oneshot::channel();
+        self.check = Some(DeliveryCheck {
+            generation,
+            prompt: prompt.clone(),
+            session,
+            confirmed,
+        });
+        self.push(prompt, now);
+        receive
+    }
+
+    /// `claude` submitted `text`, which it got through the channel, in
+    /// `session`. Ends the check of that prompt sent to that session, or to
+    /// none known yet (a resumed session submits before its `SessionStart`).
+    pub fn submitted(&mut self, text: &str, session: Option<&str>) {
+        if self.check.as_ref().is_some_and(|check| {
+            is_submit_of(text, &check.prompt)
+                && (check.session.is_none() || check.session.as_deref() == session)
+        }) && let Some(check) = self.check.take()
+        {
+            self.delivery = Delivery::Confirmed;
+            let _ = check.confirmed.send(());
+        }
+    }
+
+    /// The pane's own `claude` submitted a channel prompt: the channel works.
+    pub fn mark_working(&mut self) {
+        self.delivery = Delivery::Confirmed;
+    }
+
+    /// The check `generation` ran out: the channel is ignored, and its prompt
+    /// is taken back if no poll took it yet. Returns the session the prompt
+    /// was for; `None` when the check is no longer this one's.
+    pub fn give_up(&mut self, generation: u64) -> Option<Option<String>> {
+        if !self
+            .check
+            .as_ref()
+            .is_some_and(|check| check.generation == generation)
+        {
+            return None;
+        }
+        let check = self.check.take()?;
+        self.delivery = Delivery::Ignored;
+        if let Some(index) = self
+            .prompts
+            .iter()
+            .position(|queued| *queued == check.prompt)
+        {
+            self.prompts.remove(index);
+        }
+        Some(check.session)
+    }
+
+    /// Another `claude` may run behind the channel now.
+    pub fn forget_delivery(&mut self) {
+        self.delivery = Delivery::Unverified;
+    }
+
+    /// The pane's `claude` reported `session`: a check sent before any session
+    /// was known is that session's.
+    pub fn bind_check(&mut self, session: &str) {
+        if let Some(check) = self.check.as_mut()
+            && check.session.is_none()
+        {
+            check.session = Some(session.to_string());
+        }
+    }
+
+    /// The session the check's prompt was for ended, or `starting` took the
+    /// pane: its prompt is not delivered to another one. A check sent before
+    /// any session was known belongs to the first one to start.
+    pub fn cancel_check(&mut self, starting: Option<&str>) {
+        let Some(check) = self.check.as_mut() else {
+            return;
+        };
+        match (starting, check.session.as_deref()) {
+            (Some(started), None) => check.session = Some(started.to_string()),
+            (Some(started), Some(session)) if started == session => {}
+            _ => self.check = None,
+        }
     }
 
     pub fn queued(&self) -> usize {
         self.prompts.len()
     }
+}
+
+/// Whether `submitted` (the wrapper's content) is `prompt`. Claude may
+/// escape the content as XML text, which is not documented either way.
+fn is_submit_of(submitted: &str, prompt: &str) -> bool {
+    let prompt = prompt.trim();
+    submitted == prompt || unescape_xml(submitted) == prompt
+}
+
+fn unescape_xml(text: &str) -> String {
+    text.replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&apos;", "'")
+        .replace("&#39;", "'")
+        .replace("&amp;", "&")
 }
 
 #[cfg(test)]
@@ -174,6 +318,94 @@ mod tests {
         channel.end_poll(1, now);
         channel.push("x".into(), now);
         assert_eq!(newer.try_recv().expect("woken"), vec!["x".to_string()]);
+    }
+
+    #[test]
+    fn only_its_own_prompt_ends_a_check() {
+        let now = Instant::now();
+        let mut channel = ChannelState::default();
+        let mut confirmed = channel.push_checked("hello\n".into(), 1, None, now);
+        assert!(channel.checking());
+
+        channel.submitted("another prompt", None);
+        assert!(channel.checking());
+        assert_eq!(channel.delivery(), Delivery::Unverified);
+
+        // Bound to s2: the same text submitted in s1 is s1's own prompt.
+        channel.bind_check("s2");
+        channel.bind_check("s3");
+        channel.submitted("hello", Some("s1"));
+        assert!(channel.checking());
+
+        channel.submitted("hello", Some("s2"));
+        assert_eq!(confirmed.try_recv(), Ok(()));
+        assert!(!channel.checking());
+        assert_eq!(channel.delivery(), Delivery::Confirmed);
+        // Confirmed already: giving up no longer applies.
+        assert_eq!(channel.give_up(1), None);
+        assert_eq!(channel.delivery(), Delivery::Confirmed);
+    }
+
+    #[test]
+    fn a_submit_matches_its_prompt_escaped_or_not() {
+        let prompt = "fix <T> & \"it\"\n";
+        assert!(is_submit_of("fix <T> & \"it\"", prompt));
+        assert!(is_submit_of("fix &lt;T&gt; &amp; &quot;it&quot;", prompt));
+        assert!(!is_submit_of("fix <U>", prompt));
+        // Text that reads as an entity matches as typed.
+        assert!(is_submit_of("&lt;", "&lt;"));
+    }
+
+    #[test]
+    fn giving_up_takes_back_an_unpolled_prompt() {
+        let now = Instant::now();
+        let mut channel = ChannelState::default();
+        channel.push("earlier".into(), now);
+        let _confirmed = channel.push_checked("hello".into(), 7, Some("s1".into()), now);
+
+        assert_eq!(channel.give_up(6), None);
+        assert_eq!(channel.give_up(7), Some(Some("s1".to_string())));
+
+        assert_eq!(channel.delivery(), Delivery::Ignored);
+        assert!(!channel.checking());
+        let PollStart::Ready(prompts) = channel.begin_poll(1, now) else {
+            panic!("the earlier prompt is still queued");
+        };
+        assert_eq!(prompts, vec!["earlier".to_string()]);
+
+        channel.forget_delivery();
+        assert_eq!(channel.delivery(), Delivery::Unverified);
+        channel.mark_working();
+        assert_eq!(channel.delivery(), Delivery::Confirmed);
+    }
+
+    #[test]
+    fn a_check_ends_with_its_session() {
+        let now = Instant::now();
+        let mut channel = ChannelState::default();
+
+        // Sent before any session was known: the first one to start owns
+        // it, from then on like any other.
+        let mut early = channel.push_checked("a".into(), 1, None, now);
+        channel.cancel_check(Some("s1"));
+        assert!(channel.checking());
+        channel.cancel_check(Some("s1"));
+        assert!(channel.checking());
+        channel.cancel_check(Some("s2"));
+        assert!(!channel.checking());
+        assert!(matches!(
+            early.try_recv(),
+            Err(oneshot::error::TryRecvError::Closed)
+        ));
+
+        // The session ended.
+        let mut ended = channel.push_checked("b".into(), 2, Some("s2".into()), now);
+        channel.cancel_check(None);
+        assert!(!channel.checking());
+        assert!(matches!(
+            ended.try_recv(),
+            Err(oneshot::error::TryRecvError::Closed)
+        ));
     }
 
     #[test]

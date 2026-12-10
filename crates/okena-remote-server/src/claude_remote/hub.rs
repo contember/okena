@@ -16,7 +16,7 @@ use parking_lot::Mutex;
 use tokio::sync::{oneshot, watch};
 
 use super::ClaudeRemoteError;
-use super::channel::{ChannelState, PollStart};
+use super::channel::{ChannelState, Delivery, PollStart};
 use super::decision::{cancelled_output, decided_output};
 use super::hook_input::{HookEvent, HookInput, is_valid_agent_id};
 use super::transcript::{
@@ -35,6 +35,10 @@ const ENTER_DELAY: Duration = Duration::from_millis(150);
 /// `UserPromptSubmit` confirms it. A slash command, a swallowed paste or a
 /// killed `claude` never confirms, and must not keep the pane busy for good.
 const TYPED_PROMPT_GRACE: Duration = Duration::from_secs(5);
+/// How long a prompt pushed to a channel not yet known to work may take to
+/// show up as a `UserPromptSubmit` before it is typed instead. Well below the
+/// CLI's 10 s request timeout.
+const CHANNEL_CHECK_TIMEOUT: Duration = Duration::from_secs(5);
 /// How often a session read may probe whether a hooked `claude` without a
 /// polling channel still runs.
 const LIVENESS_PROBE_INTERVAL: Duration = Duration::from_secs(5);
@@ -97,6 +101,30 @@ struct TerminalState {
     stopped_subagents: VecDeque<String>,
     /// Pull requests of the transcript last read for this pane.
     scan: TranscriptScan,
+}
+
+enum PtyRoute {
+    /// The pane is claimed for typing this.
+    Type(String),
+    Queued,
+}
+
+/// Where [`ClaudeRemoteHub::send_prompt`] goes on once the terminal is
+/// unlocked.
+enum PromptStep {
+    /// Wait for `claude` to confirm the channel push of `text`.
+    Check {
+        confirmed: oneshot::Receiver<()>,
+        text: String,
+    },
+    Pty(PtyRoute),
+}
+
+enum ChannelRoute {
+    Push,
+    /// Push, and wait for `claude` to confirm the channel works.
+    Check,
+    Skip,
 }
 
 struct TypedPrompt {
@@ -167,6 +195,9 @@ impl TerminalState {
             self.transcript_path = input.transcript_path.clone();
             self.session_ended = false;
         }
+        if let Some(session) = &self.session_id {
+            self.channel.bind_check(session);
+        }
     }
 
     /// A connected `claude`: hooks reported, or the channel server is polling.
@@ -196,7 +227,7 @@ impl TerminalState {
         self.turn_started_ms = None;
         self.turn_ended_by_transcript = false;
         self.running_subagents.clear();
-        self.drop_undelivered_prompts();
+        self.drop_undelivered_prompts(false);
         self.take_all_dialogs()
     }
 
@@ -251,7 +282,7 @@ impl TerminalState {
 
     /// Hook state first, the daemon's `lifecycle` when no hook has reported.
     fn busy(&self, now: Instant, lifecycle: Option<AgentLifecycle>) -> Option<bool> {
-        if self.typed_prompt_pending(now) {
+        if self.typed_prompt_pending(now) || self.channel.checking() {
             return Some(true);
         }
         if self.gone {
@@ -260,11 +291,69 @@ impl TerminalState {
         self.busy.or(lifecycle.map(lifecycle_is_busy))
     }
 
-    /// Prompts for a session that has ended are not delivered to the next one.
-    fn drop_undelivered_prompts(&mut self) {
+    /// Prompts for a session that has ended are not delivered to the next one,
+    /// and whether the channel works is learned again for it. `starting`: a
+    /// session started (already recorded), else one ended.
+    fn drop_undelivered_prompts(&mut self, starting: bool) {
+        let started = self.session_id.as_deref().filter(|_| starting);
+        self.channel.cancel_check(started);
         self.pty_queue.clear();
         self.channel.clear_prompts();
+        self.channel.forget_delivery();
         self.typed_prompt = None;
+    }
+
+    /// Whether `text` goes through the channel. A channel not yet known to
+    /// work is tried on an idle `claude` only, where the prompt is submitted
+    /// at once and its `UserPromptSubmit` can confirm it. A busy one gets the
+    /// prompt queued for the pane, unless nothing can be typed into it (a
+    /// `claude` started through a wrapper): the channel is its only way in.
+    fn channel_route(&self, text: &str, now: Instant, info: &ClaudeTerminalInfo) -> ChannelRoute {
+        if !self.channel.is_attached(now) || is_slash_command(text) {
+            return ChannelRoute::Skip;
+        }
+        match self.channel.delivery() {
+            Delivery::Confirmed => ChannelRoute::Push,
+            Delivery::Ignored => ChannelRoute::Skip,
+            Delivery::Unverified if self.busy(now, info.lifecycle) != Some(true) => {
+                ChannelRoute::Check
+            }
+            // One untried prompt at a time.
+            Delivery::Unverified if runs_claude(info) || self.channel.checking() => {
+                ChannelRoute::Skip
+            }
+            Delivery::Unverified => ChannelRoute::Push,
+        }
+    }
+
+    /// Claim the idle pane for typing `text`, or queue it for the next `Stop`.
+    fn route_to_pty(
+        &mut self,
+        info: &ClaudeTerminalInfo,
+        text: String,
+        generation: u64,
+        now: Instant,
+    ) -> Result<PtyRoute, ClaudeRemoteError> {
+        // Typing into a pane without Claude would run the prompt in a shell.
+        // Hooks outlive a `claude` that crashed, so the foreground decides.
+        if !runs_claude(info) || (!self.hooks_live() && info.lifecycle.is_none()) {
+            return Err(ClaudeRemoteError::NoClaudeSession);
+        }
+        if self.busy(now, info.lifecycle) == Some(true) {
+            if !self.hooks_live() {
+                return Err(ClaudeRemoteError::Busy);
+            }
+            if self.pty_queue.len() >= MAX_QUEUED_PROMPTS {
+                return Err(ClaudeRemoteError::QueueFull);
+            }
+            self.pty_queue.push_back(text);
+            return Ok(PtyRoute::Queued);
+        }
+        self.typed_prompt = Some(TypedPrompt {
+            generation,
+            at: now,
+        });
+        Ok(PtyRoute::Type(text))
     }
 
     fn take_all_dialogs(&mut self) -> Vec<OpenDialog> {
@@ -487,8 +576,24 @@ impl ClaudeRemoteHub {
         {
             let mut terminals = self.terminals.lock();
             let terminal = terminals.entry(request.terminal_id.clone()).or_default();
+            // Ends the check of this very prompt, whichever session submits
+            // it: a resumed session's may come before its `SessionStart`.
+            if let Some(text) = &input.okena_channel_prompt {
+                if terminal.channel.delivery() == Delivery::Ignored {
+                    log::warn!(
+                        "claude remote: {} submitted a channel prompt after it was typed instead",
+                        request.terminal_id
+                    );
+                }
+                terminal
+                    .channel
+                    .submitted(text, input.session_id.as_deref());
+            }
             if !terminal.accepts(&input) {
                 return Ok(());
+            }
+            if input.okena_channel_prompt.is_some() {
+                terminal.channel.mark_working();
             }
             let had_session = terminal.has_session(Instant::now());
             terminal.record_hook(&input);
@@ -500,7 +605,7 @@ impl ClaudeRemoteHub {
                     terminal.turn_started_ms = None;
                     terminal.turn_ended_by_transcript = false;
                     terminal.running_subagents.clear();
-                    terminal.drop_undelivered_prompts();
+                    terminal.drop_undelivered_prompts(true);
                     cancelled = terminal.take_all_dialogs();
                 }
                 HookEvent::UserPromptSubmit => {
@@ -525,7 +630,7 @@ impl ClaudeRemoteHub {
                     terminal.session_ended = true;
                     terminal.running_subagents.clear();
                     terminal.channel.detach();
-                    terminal.drop_undelivered_prompts();
+                    terminal.drop_undelivered_prompts(false);
                     cancelled = terminal.take_all_dialogs();
                 }
                 HookEvent::SubagentStart => terminal.start_subagent(&input),
@@ -887,9 +992,11 @@ impl ClaudeRemoteHub {
     }
 
     /// Deliver a prompt from a remote client: through the channel when it is
-    /// attached, else typed into an idle terminal, else queued for the next
-    /// `Stop` hook. Slash commands skip the channel, which Claude does not
-    /// parse for them.
+    /// attached and `claude` acts on it, else typed into an idle terminal,
+    /// else queued for the next `Stop` hook. Slash commands skip the channel,
+    /// which Claude does not parse for them. The first channel prompt to an
+    /// idle `claude` waits for its `UserPromptSubmit`; without one it is typed
+    /// instead, and the channel is skipped until the next session.
     pub(crate) async fn send_prompt(
         self: &Arc<Self>,
         terminal_id: &str,
@@ -913,7 +1020,7 @@ impl ClaudeRemoteHub {
         }
 
         let generation = self.next_id();
-        {
+        let step = {
             let mut terminals = self.terminals.lock();
             let terminal = terminals.entry(terminal_id.to_string()).or_default();
             if let Some(expected) = expect_session_id {
@@ -926,34 +1033,104 @@ impl ClaudeRemoteHub {
                 }
             }
             let now = Instant::now();
-            if terminal.channel.is_attached(now) && !is_slash_command(&text) {
-                if terminal.channel.queued() >= MAX_QUEUED_PROMPTS {
-                    return Err(ClaudeRemoteError::QueueFull);
-                }
-                terminal.channel.push(text, now);
-                return Ok(ApiClaudePromptDelivery::Channel);
+            let route = terminal.channel_route(&text, now, &info);
+            if !matches!(route, ChannelRoute::Skip)
+                && terminal.channel.queued() >= MAX_QUEUED_PROMPTS
+            {
+                return Err(ClaudeRemoteError::QueueFull);
             }
-            // Typing into a pane without Claude would run the prompt in a shell.
-            // Hooks outlive a `claude` that crashed, so the foreground decides.
-            if !runs_claude(&info) || (!terminal.hooks_live() && info.lifecycle.is_none()) {
+            match route {
+                ChannelRoute::Push => {
+                    terminal.channel.push(text, now);
+                    return Ok(ApiClaudePromptDelivery::Channel);
+                }
+                ChannelRoute::Check => PromptStep::Check {
+                    confirmed: terminal.channel.push_checked(
+                        text.clone(),
+                        generation,
+                        live_session_id(Some(terminal), &info).map(str::to_string),
+                        now,
+                    ),
+                    text,
+                },
+                ChannelRoute::Skip => {
+                    PromptStep::Pty(terminal.route_to_pty(&info, text, generation, now)?)
+                }
+            }
+        };
+        let (confirmed, text) = match step {
+            PromptStep::Check { confirmed, text } => (confirmed, text),
+            PromptStep::Pty(route) => {
+                return self.deliver_by_pty(terminal_id, route, generation).await;
+            }
+        };
+
+        // A dropped request must not leave the check, which keeps the pane
+        // busy, unresolved.
+        let hub = Arc::clone(self);
+        let terminal_id = terminal_id.to_string();
+        tokio::spawn(async move {
+            hub.finish_channel_check(&terminal_id, text, generation, confirmed)
+                .await
+        })
+        .await
+        .map_err(|error| ClaudeRemoteError::Io(std::io::Error::other(error)))?
+    }
+
+    /// Wait for `claude` to submit the prompt the channel handed it; without
+    /// that, type it.
+    async fn finish_channel_check(
+        self: &Arc<Self>,
+        terminal_id: &str,
+        text: String,
+        generation: u64,
+        mut confirmed: oneshot::Receiver<()>,
+    ) -> Result<ApiClaudePromptDelivery, ClaudeRemoteError> {
+        match tokio::time::timeout(CHANNEL_CHECK_TIMEOUT, &mut confirmed).await {
+            Ok(Ok(())) => return Ok(ApiClaudePromptDelivery::Channel),
+            // The session the prompt was for ended.
+            Ok(Err(_)) => return Err(ClaudeRemoteError::NoClaudeSession),
+            Err(_elapsed) => {}
+        }
+        // Probed while the check still stands, so a session change meanwhile
+        // cancels or binds it; giving up, the session check and claiming the
+        // pane then happen under one lock.
+        let info = self.terminal_info(terminal_id, true).await;
+        let route = {
+            let mut terminals = self.terminals.lock();
+            let given_up = terminals
+                .get_mut(terminal_id)
+                .and_then(|terminal| terminal.channel.give_up(generation));
+            let Some(session) = given_up else {
+                // Confirmed or cancelled after the wait ran out.
+                return match confirmed.try_recv() {
+                    Ok(()) => Ok(ApiClaudePromptDelivery::Channel),
+                    Err(_) => Err(ClaudeRemoteError::NoClaudeSession),
+                };
+            };
+            let info = info?;
+            let terminal = terminals.entry(terminal_id.to_string()).or_default();
+            if session.is_some() && live_session_id(Some(terminal), &info) != session.as_deref() {
                 return Err(ClaudeRemoteError::NoClaudeSession);
             }
-            if terminal.busy(now, info.lifecycle) == Some(true) {
-                if !terminal.hooks_live() {
-                    return Err(ClaudeRemoteError::Busy);
-                }
-                if terminal.pty_queue.len() >= MAX_QUEUED_PROMPTS {
-                    return Err(ClaudeRemoteError::QueueFull);
-                }
-                terminal.pty_queue.push_back(text);
-                return Ok(ApiClaudePromptDelivery::Queued);
-            }
-            terminal.typed_prompt = Some(TypedPrompt {
-                generation,
-                at: now,
-            });
-        }
+            log::warn!(
+                "claude remote: {terminal_id} did not submit a channel prompt within {}s; typing it",
+                CHANNEL_CHECK_TIMEOUT.as_secs()
+            );
+            terminal.route_to_pty(&info, text, generation, Instant::now())?
+        };
+        self.deliver_by_pty(terminal_id, route, generation).await
+    }
 
+    async fn deliver_by_pty(
+        self: &Arc<Self>,
+        terminal_id: &str,
+        route: PtyRoute,
+        generation: u64,
+    ) -> Result<ApiClaudePromptDelivery, ClaudeRemoteError> {
+        let PtyRoute::Type(text) = route else {
+            return Ok(ApiClaudePromptDelivery::Queued);
+        };
         self.spawn_typing(terminal_id.to_string(), text, generation)
             .await
             .map_err(|error| ClaudeRemoteError::Io(std::io::Error::other(error)))??;
@@ -1430,6 +1607,21 @@ mod tests {
         })
     }
 
+    /// The `UserPromptSubmit` of a prompt `claude` got through Okena's channel.
+    fn channel_prompt_event(text: &str) -> serde_json::Value {
+        let mut input = event("UserPromptSubmit");
+        input["prompt"] = json!(format!(
+            "<channel source=\"okena-remote\">\n{text}\n</channel>"
+        ));
+        input
+    }
+
+    /// A channel `claude` is known to act on.
+    fn confirm_channel(hub: &Arc<ClaudeRemoteHub>, terminal_id: &str) {
+        hub.hook_event(hook(terminal_id, channel_prompt_event("earlier")))
+            .expect("valid event");
+    }
+
     fn tool_event(name: &str, tool_name: &str, tool_input: serde_json::Value) -> serde_json::Value {
         let mut input = event(name);
         input["tool_name"] = json!(tool_name);
@@ -1830,13 +2022,24 @@ mod tests {
         }
     }
 
+    /// Polls the channel of `t1` once and, like a `claude` that acts on the
+    /// channel, submits what it got.
+    fn submitting_claude(hub: &Arc<ClaudeRemoteHub>) -> tokio::task::JoinHandle<Vec<String>> {
+        let hub = Arc::clone(hub);
+        tokio::spawn(async move {
+            let prompts = hub.poll_channel_for("t1", Duration::from_secs(5)).await;
+            for prompt in &prompts {
+                hub.hook_event(hook("t1", channel_prompt_event(prompt)))
+                    .expect("valid event");
+            }
+            prompts
+        })
+    }
+
     #[tokio::test]
     async fn prompt_goes_to_the_attached_channel() {
         let (hub, _version, mut pty) = hub_with_daemon(claude_in_pane());
-        let poll = tokio::spawn({
-            let hub = Arc::clone(&hub);
-            async move { hub.poll_channel_for("t1", Duration::from_secs(5)).await }
-        });
+        let claude = submitting_claude(&hub);
         wait_for_channel(&hub, "t1").await;
 
         let delivery = hub.send_prompt("t1", "hello".into(), None).await;
@@ -1846,10 +2049,393 @@ mod tests {
             ApiClaudePromptDelivery::Channel
         );
         assert_eq!(
-            poll.await.expect("poll finished"),
+            claude.await.expect("poll finished"),
             vec!["hello".to_string()]
         );
         assert!(pty.try_recv().is_err());
+
+        // Known to work now, so a busy claude gets the next one too.
+        let delivery = hub.send_prompt("t1", "next".into(), None).await;
+        assert_eq!(
+            delivery.expect("delivered"),
+            ApiClaudePromptDelivery::Channel
+        );
+        assert_eq!(hub.poll_channel("t1").await, vec!["next".to_string()]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_channel_prompt_claude_ignores_is_typed() {
+        let (hub, _version, mut pty) = hub_with_daemon(claude_in_pane());
+        hub.hook_event(hook("t1", event("SessionStart")))
+            .expect("valid event");
+        // Takes the prompt and drops it, as claude without channels does.
+        let ignoring = tokio::spawn({
+            let hub = Arc::clone(&hub);
+            async move { hub.poll_channel_for("t1", Duration::from_secs(60)).await }
+        });
+        wait_for_channel(&hub, "t1").await;
+
+        let delivery = hub.send_prompt("t1", "hello".into(), None).await;
+
+        assert_eq!(delivery.expect("delivered"), ApiClaudePromptDelivery::Pty);
+        assert_eq!(ignoring.await.expect("polled"), vec!["hello".to_string()]);
+        assert_eq!(pty.recv().await.as_deref(), Some("paste t1 hello"));
+        assert_eq!(pty.recv().await.as_deref(), Some("enter t1"));
+
+        // The channel is skipped for the rest of the session, without a wait.
+        for name in ["UserPromptSubmit", "Stop"] {
+            hub.hook_event(hook("t1", event(name)))
+                .expect("valid event");
+        }
+        let started = tokio::time::Instant::now();
+        let delivery = hub.send_prompt("t1", "again".into(), None).await;
+        assert_eq!(delivery.expect("delivered"), ApiClaudePromptDelivery::Pty);
+        assert!(started.elapsed() < CHANNEL_CHECK_TIMEOUT);
+        assert_eq!(queued_prompts(&hub, "t1"), (0, 0));
+
+        // A new session gets the channel tried again.
+        for name in ["UserPromptSubmit", "Stop", "SessionStart"] {
+            hub.hook_event(hook("t1", event(name)))
+                .expect("valid event");
+        }
+        let claude = submitting_claude(&hub);
+        let delivery = hub.send_prompt("t1", "third".into(), None).await;
+        assert_eq!(
+            delivery.expect("delivered"),
+            ApiClaudePromptDelivery::Channel
+        );
+        assert_eq!(claude.await.expect("polled"), vec!["third".to_string()]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_unpolled_channel_prompt_is_taken_back_and_typed_after_a_dropped_request() {
+        let (hub, _version, mut pty) = hub_with_daemon(claude_in_pane());
+        hub.hook_event(hook("t1", event("SessionStart")))
+            .expect("valid event");
+        // Attached for the grace period after the poll; nothing polls again.
+        assert!(
+            hub.poll_channel_for("t1", Duration::from_millis(1))
+                .await
+                .is_empty()
+        );
+        let request = tokio::spawn({
+            let hub = Arc::clone(&hub);
+            async move { hub.send_prompt("t1", "hello".into(), None).await }
+        });
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while queued_prompts(&hub, "t1") != (0, 1) {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("pushed to the channel");
+        request.abort();
+
+        let typed = tokio::time::timeout(2 * CHANNEL_CHECK_TIMEOUT, async {
+            (pty.recv().await, pty.recv().await)
+        })
+        .await
+        .expect("typed after the check ran out");
+        assert_eq!(
+            (typed.0.as_deref(), typed.1.as_deref()),
+            (Some("paste t1 hello"), Some("enter t1"))
+        );
+        // A later poll does not hand it over a second time.
+        assert_eq!(queued_prompts(&hub, "t1"), (0, 0));
+    }
+
+    /// Starts a channel check of `text` on `t1`, which nothing polls.
+    async fn start_check(
+        hub: &Arc<ClaudeRemoteHub>,
+        text: &str,
+    ) -> tokio::task::JoinHandle<Result<ApiClaudePromptDelivery, ClaudeRemoteError>> {
+        assert!(
+            hub.poll_channel_for("t1", Duration::from_millis(1))
+                .await
+                .is_empty()
+        );
+        let request = tokio::spawn({
+            let hub = Arc::clone(hub);
+            let text = text.to_string();
+            async move { hub.send_prompt("t1", text, None).await }
+        });
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while queued_prompts(hub, "t1") != (0, 1) {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("pushed to the channel");
+        request
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_check_ends_with_its_session_and_types_nothing() {
+        for (name, session) in [("SessionStart", "s2"), ("SessionEnd", "s1")] {
+            let (hub, _version, mut pty) = hub_with_daemon(claude_in_pane());
+            hub.hook_event(hook("t1", event("SessionStart")))
+                .expect("valid event");
+            let request = start_check(&hub, "for s1").await;
+
+            let mut ended = event(name);
+            ended["session_id"] = json!(session);
+            hub.hook_event(hook("t1", ended)).expect("valid event");
+
+            let delivery = request.await.expect("request finished");
+            assert!(
+                matches!(delivery, Err(ClaudeRemoteError::NoClaudeSession)),
+                "{name}: {delivery:?}"
+            );
+            assert!(pty.try_recv().is_err(), "{name}");
+            let channel = hub.terminals.lock()["t1"].channel.delivery();
+            assert_eq!(channel, Delivery::Unverified, "{name}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_check_before_the_first_hook_survives_that_sessions_start() {
+        let (hub, _version, _pty) = hub_with_daemon(claude_running());
+        let request = start_check(&hub, "first").await;
+
+        // The new claude's own hooks, after the channel attached.
+        hub.hook_event(hook("t1", event("SessionStart")))
+            .expect("valid event");
+        hub.hook_event(hook("t1", channel_prompt_event("first")))
+            .expect("valid event");
+
+        let delivery = request.await.expect("request finished");
+        assert_eq!(
+            delivery.expect("delivered"),
+            ApiClaudePromptDelivery::Channel
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_stale_sessions_hook_does_not_confirm_the_channel() {
+        let (hub, _version, mut pty) = hub_with_daemon(claude_in_pane());
+        hub.hook_event(hook("t1", event("SessionStart")))
+            .expect("valid event");
+        let mut ended = event("SessionEnd");
+        ended["session_id"] = json!("s1");
+        hub.hook_event(hook("t1", ended)).expect("valid event");
+        let mut started = event("SessionStart");
+        started["session_id"] = json!("s2");
+        hub.hook_event(hook("t1", started)).expect("valid event");
+        let request = start_check(&hub, "for s2").await;
+
+        // A late hook of the ended session's channel prompt.
+        hub.hook_event(hook("t1", channel_prompt_event("old")))
+            .expect("valid event");
+
+        let delivery = request.await.expect("request finished");
+        assert_eq!(delivery.expect("delivered"), ApiClaudePromptDelivery::Pty);
+        assert_eq!(pty.recv().await.as_deref(), Some("paste t1 for s2"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_resumed_sessions_prompt_confirms_before_its_session_start() {
+        let (hub, _version, mut pty) = hub_with_daemon(claude_in_pane());
+        for name in ["SessionStart", "SessionEnd"] {
+            hub.hook_event(hook("t1", event(name)))
+                .expect("valid event");
+        }
+        let request = start_check(&hub, "go on").await;
+
+        // `claude --resume s1`: its submit overtakes its `SessionStart`.
+        hub.hook_event(hook("t1", channel_prompt_event("go on")))
+            .expect("valid event");
+        let mut resumed = event("SessionStart");
+        resumed["source"] = json!("resume");
+        hub.hook_event(hook("t1", resumed)).expect("valid event");
+
+        let delivery = request.await.expect("request finished");
+        assert_eq!(
+            delivery.expect("delivered"),
+            ApiClaudePromptDelivery::Channel
+        );
+        assert!(pty.try_recv().is_err());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn another_prompts_submit_does_not_end_a_check() {
+        let (hub, _version, mut pty) = hub_with_daemon(claude_in_pane());
+        hub.hook_event(hook("t1", event("SessionStart")))
+            .expect("valid event");
+        let request = start_check(&hub, "mine").await;
+
+        hub.hook_event(hook("t1", channel_prompt_event("someone else's")))
+            .expect("valid event");
+
+        // This prompt was never taken; it waits for the other one's turn.
+        let delivery = request.await.expect("request finished");
+        assert_eq!(delivery.expect("accepted"), ApiClaudePromptDelivery::Queued);
+        assert_eq!(queued_prompts(&hub, "t1"), (1, 0));
+        assert!(pty.try_recv().is_err());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_check_after_a_gone_session_belongs_to_the_next_one() {
+        let (hub, _version, _pty) = hub_with_daemon(claude_in_pane());
+        hub.hook_event(hook("t1", event("SessionStart")))
+            .expect("valid event");
+        // Killed without `SessionEnd`; a new claude's channel attaches first.
+        let _cancelled = hub
+            .terminals
+            .lock()
+            .get_mut("t1")
+            .expect("known")
+            .mark_gone();
+        let request = start_check(&hub, "first").await;
+
+        let mut started = event("SessionStart");
+        started["session_id"] = json!("s2");
+        hub.hook_event(hook("t1", started)).expect("valid event");
+        // Not polled yet: the prompt stays queued for the new session.
+        assert_eq!(queued_prompts(&hub, "t1"), (0, 1));
+        assert_eq!(hub.poll_channel("t1").await, vec!["first".to_string()]);
+        let mut submitted = channel_prompt_event("first");
+        submitted["session_id"] = json!("s2");
+        hub.hook_event(hook("t1", submitted)).expect("valid event");
+
+        let delivery = request.await.expect("request finished");
+        assert_eq!(
+            delivery.expect("delivered"),
+            ApiClaudePromptDelivery::Channel
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_wrapper_gets_one_untried_channel_prompt_at_a_time() {
+        let wrapped = ClaudeTerminalInfo {
+            foreground_command: Some("node".to_string()),
+            lifecycle: Some(AgentLifecycle::Idle),
+            ..ClaudeTerminalInfo::default()
+        };
+        let (hub, _version, _pty) = hub_with_daemon(wrapped);
+        let _request = start_check(&hub, "first").await;
+
+        let second = hub.send_prompt("t1", "second".into(), None).await;
+
+        assert!(matches!(second, Err(ClaudeRemoteError::NoClaudeSession)));
+        assert_eq!(queued_prompts(&hub, "t1"), (0, 1));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_check_binds_to_the_first_session_any_hook_reports() {
+        for first in ["Stop", "SessionStart", "PermissionRequest"] {
+            let (hub, _version, mut pty) = hub_with_daemon(claude_running());
+            let request = start_check(&hub, "first").await;
+
+            if first == "PermissionRequest" {
+                let _dialog =
+                    open_dialog(&hub, "t1", permission("Bash", json!({"command": "ls"}))).await;
+            } else {
+                let mut adopted = event(first);
+                if first == "SessionStart" {
+                    adopted["source"] = json!("compact");
+                }
+                hub.hook_event(hook("t1", adopted)).expect("valid event");
+            }
+            let mut cleared = event("SessionStart");
+            cleared["session_id"] = json!("s2");
+            cleared["source"] = json!("clear");
+            hub.hook_event(hook("t1", cleared)).expect("valid event");
+
+            let delivery = request.await.expect("request finished");
+            assert!(
+                matches!(delivery, Err(ClaudeRemoteError::NoClaudeSession)),
+                "{first}: {delivery:?}"
+            );
+            assert!(pty.try_recv().is_err(), "{first}");
+            assert_eq!(queued_prompts(&hub, "t1"), (0, 0), "{first}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_old_sessions_submit_of_the_same_text_does_not_end_a_check() {
+        let (hub, _version, mut pty) = hub_with_daemon(claude_in_pane());
+        for name in ["SessionStart", "SessionEnd"] {
+            hub.hook_event(hook("t1", event(name)))
+                .expect("valid event");
+        }
+        let mut started = event("SessionStart");
+        started["session_id"] = json!("s2");
+        hub.hook_event(hook("t1", started)).expect("valid event");
+        let request = start_check(&hub, "continue").await;
+
+        // s1's own "continue", delayed.
+        hub.hook_event(hook("t1", channel_prompt_event("continue")))
+            .expect("valid event");
+
+        let delivery = request.await.expect("request finished");
+        assert_eq!(delivery.expect("delivered"), ApiClaudePromptDelivery::Pty);
+        assert_eq!(pty.recv().await.as_deref(), Some("paste t1 continue"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_stop_before_the_checks_submit_still_types_the_queue() {
+        let (hub, _version, mut pty) = hub_with_daemon(claude_in_pane());
+        hub.hook_event(hook("t1", event("SessionStart")))
+            .expect("valid event");
+        let request = start_check(&hub, "first").await;
+        let queued = hub.send_prompt("t1", "second".into(), None).await;
+        assert_eq!(queued.expect("accepted"), ApiClaudePromptDelivery::Queued);
+
+        // The check's turn: its `Stop` overtakes its submit.
+        hub.hook_event(hook("t1", event("Stop")))
+            .expect("valid event");
+        hub.hook_event(hook("t1", channel_prompt_event("first")))
+            .expect("valid event");
+
+        assert_eq!(pty.recv().await.as_deref(), Some("paste t1 second"));
+        let delivery = request.await.expect("request finished");
+        assert_eq!(
+            delivery.expect("delivered"),
+            ApiClaudePromptDelivery::Channel
+        );
+    }
+
+    #[tokio::test]
+    async fn a_busy_claude_behind_a_wrapper_gets_an_untried_channel_prompt() {
+        let wrapped = ClaudeTerminalInfo {
+            foreground_command: Some("node".to_string()),
+            ..ClaudeTerminalInfo::default()
+        };
+        let (hub, _version, _pty) = hub_with_daemon(wrapped);
+        hub.hook_event(hook("t1", event("UserPromptSubmit")))
+            .expect("valid event");
+        assert!(
+            hub.poll_channel_for("t1", Duration::from_millis(1))
+                .await
+                .is_empty()
+        );
+
+        // Nothing can be typed into it, so the channel is its only way in.
+        let delivery = hub.send_prompt("t1", "later".into(), None).await;
+
+        assert_eq!(
+            delivery.expect("accepted"),
+            ApiClaudePromptDelivery::Channel
+        );
+    }
+
+    #[tokio::test]
+    async fn a_busy_claude_gets_an_untried_channel_prompt_queued() {
+        let (hub, _version, _pty) = hub_with_daemon(claude_in_pane());
+        hub.hook_event(hook("t1", event("UserPromptSubmit")))
+            .expect("valid event");
+        assert!(
+            hub.poll_channel_for("t1", Duration::from_millis(1))
+                .await
+                .is_empty()
+        );
+
+        // A busy claude submits a channel prompt only after the turn, too
+        // late to confirm the channel.
+        let delivery = hub.send_prompt("t1", "later".into(), None).await;
+
+        assert_eq!(delivery.expect("accepted"), ApiClaudePromptDelivery::Queued);
+        assert_eq!(queued_prompts(&hub, "t1"), (1, 0));
     }
 
     #[tokio::test]
@@ -1874,6 +2460,7 @@ mod tests {
     #[tokio::test]
     async fn timed_out_poll_returns_empty_and_keeps_the_channel_attached() {
         let (hub, _version, _pty) = hub_with_daemon(claude_in_pane());
+        confirm_channel(&hub, "t1");
         let prompts = hub.poll_channel_for("t1", Duration::from_millis(10)).await;
         assert!(prompts.is_empty());
 
@@ -2728,8 +3315,7 @@ mod tests {
     async fn a_new_session_drops_prompts_of_the_old_one() {
         for name in ["SessionStart", "SessionEnd"] {
             let (hub, _version, _pty) = hub_with_daemon(claude_running());
-            hub.hook_event(hook("t1", event("UserPromptSubmit")))
-                .expect("valid event");
+            confirm_channel(&hub, "t1");
             let queued = hub.send_prompt("t1", "pty".into(), None).await;
             assert_eq!(queued.expect("accepted"), ApiClaudePromptDelivery::Queued);
             assert!(
@@ -2760,6 +3346,7 @@ mod tests {
         let overflow = hub.send_prompt("t1", "one too many".into(), None).await;
         assert!(matches!(overflow, Err(ClaudeRemoteError::QueueFull)));
 
+        confirm_channel(&hub, "t2");
         assert!(
             hub.poll_channel_for("t2", Duration::from_millis(1))
                 .await
