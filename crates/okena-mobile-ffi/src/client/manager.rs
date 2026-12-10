@@ -1132,8 +1132,15 @@ impl ConnectionManager {
                     client.config_mut().pinned_cert_sha256 = cert_fingerprint.clone();
                 }
                 ConnectionEvent::TokenRefreshed { token, .. } => {
-                    conn.client.read().update_shared_token(&token);
-                    conn.store_token(&token);
+                    // In the background the app cannot persist it; the saved
+                    // token stays valid and is refreshed again in the
+                    // foreground, at the cost of one unused server token.
+                    if mgr.in_background.load(Ordering::Relaxed) {
+                        log::info!("[{conn_id}] dropped a token refreshed in the background");
+                    } else {
+                        conn.client.read().update_shared_token(&token);
+                        conn.store_token(&token);
+                    }
                     conn.token_refresh_running.store(false, Ordering::Release);
                 }
                 ConnectionEvent::StateReceived { mut state, .. } => {
@@ -1578,6 +1585,16 @@ mod tests {
         listener: std::net::TcpListener,
         response: String,
     ) -> std::thread::JoinHandle<String> {
+        serve_once_when(listener, response, None)
+    }
+
+    /// [`serve_once`] that holds the response until `release` fires, telling
+    /// `received` once the request is in.
+    fn serve_once_when(
+        listener: std::net::TcpListener,
+        response: String,
+        release: Option<(std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>)>,
+    ) -> std::thread::JoinHandle<String> {
         use std::io::{Read as _, Write as _};
         listener.set_nonblocking(true).unwrap();
         std::thread::spawn(move || {
@@ -1599,6 +1616,10 @@ mod tests {
                 let read = stream.read(&mut buffer).unwrap();
                 request.extend_from_slice(&buffer[..read]);
                 if let Some(end) = request.windows(4).position(|w| w == b"\r\n\r\n") {
+                    if let Some((received, release)) = &release {
+                        received.send(()).unwrap();
+                        release.recv().unwrap();
+                    }
                     stream.write_all(response.as_bytes()).unwrap();
                     return String::from_utf8(request[..end].to_vec()).unwrap();
                 }
@@ -1718,6 +1739,52 @@ mod tests {
             mgr.get_token(&conn_id).as_deref() == Some("fresh-token")
         });
 
+        mgr.remove_connection(&conn_id);
+    }
+
+    #[test]
+    fn a_refresh_answered_in_the_background_is_dropped() {
+        let _foreground = FOREGROUND.lock();
+        ConnectionManager::init();
+        let mgr = ConnectionManager::get();
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (received_tx, received_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let server = serve_once_when(
+            listener,
+            refresh_response(),
+            Some((received_tx, release_rx)),
+        );
+        let fifteen_days_ago = unix_now() - 15 * 24 * 3600;
+        let conn_id = mgr.add_connection(
+            "127.0.0.1",
+            port,
+            Some("old-token".to_string()),
+            Some(fifteen_days_ago),
+            false,
+            None,
+        );
+
+        report_connected(mgr, &conn_id);
+        received_rx
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("the refresh request");
+        mgr.set_app_in_background(true);
+        release_tx.send(()).unwrap();
+        server.join().unwrap();
+
+        let running = mgr.connections.read()[&conn_id]
+            .token_refresh_running
+            .clone();
+        wait_until("the refresh to settle", || !running.load(Ordering::Acquire));
+        assert_eq!(
+            mgr.get_saved_token(&conn_id),
+            Some(("old-token".to_string(), Some(fifteen_days_ago))),
+            "the token the app could not persist is not adopted"
+        );
+
+        mgr.set_app_in_background(false);
         mgr.remove_connection(&conn_id);
     }
 

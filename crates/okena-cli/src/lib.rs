@@ -522,19 +522,30 @@ fn save_cli_config(config: &CliConfig) -> Result<(), String> {
     // Write and rename, so a concurrent reader (a `claude-remote` hook) never
     // sees a truncated file and registers a token of its own.
     let temp = path.with_extension(format!("json.{}.tmp", std::process::id()));
-    std::fs::write(&temp, json.as_bytes()).map_err(|e| format!("Failed to write cli.json: {e}"))?;
+    // A leftover from a crashed run with the same pid may have any mode.
+    let _ = std::fs::remove_file(&temp);
+    write_private_file(&temp, json.as_bytes())
+        .and_then(|()| std::fs::rename(&temp, &path))
+        .map_err(|e| {
+            let _ = std::fs::remove_file(&temp);
+            format!("Failed to write cli.json: {e}")
+        })
+}
 
+/// Create `path` (it must not exist) readable by the owner only, before any
+/// byte of the bearer token is written to it.
+fn write_private_file(path: &std::path::Path, contents: &[u8]) -> std::io::Result<()> {
+    use std::io::Write as _;
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        let perms = std::fs::Permissions::from_mode(0o600);
-        let _ = std::fs::set_permissions(&temp, perms);
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
     }
-
-    std::fs::rename(&temp, &path).map_err(|e| {
-        let _ = std::fs::remove_file(&temp);
-        format!("Failed to write cli.json: {e}")
-    })
+    let mut file = options.open(path)?;
+    file.write_all(contents)?;
+    file.sync_all()
 }
 
 /// A running Okena instance discovered from `remote.json`.
@@ -1015,6 +1026,27 @@ mod token_tests {
             let status = check_cli_token(&server(port), &config(age), NOW);
             assert_eq!(status, CliTokenStatus::Keep, "age {age}");
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_private_file_is_owner_only_from_creation_and_never_reused() {
+        use std::os::unix::fs::PermissionsExt;
+        let path = std::env::temp_dir().join(format!(
+            "okena-cli-private-file-{}-{:?}.tmp",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_file(&path);
+
+        write_private_file(&path, b"secret").unwrap();
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+        assert_eq!(std::fs::read(&path).unwrap(), b"secret");
+
+        let error = write_private_file(&path, b"other").unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::AlreadyExists);
+        std::fs::remove_file(&path).unwrap();
     }
 
     #[cfg(unix)]

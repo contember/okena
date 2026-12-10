@@ -512,6 +512,9 @@ export const useConnectionStore: UseBoundStore<StoreApi<ConnectionState>> =
         // the session alive; reconnects pause only without the service.
         native.setAppInBackground(true);
         if (!deps().service.isRunning()) native.onAppBackground();
+        // The poll stops here and the engine applies no refresh from now on:
+        // save one it applied since the last tick.
+        if (get().status.kind === 'connected') persistCredentials(get, set);
         return;
       }
       // Resume state fetches on any return to active: iOS may go background →

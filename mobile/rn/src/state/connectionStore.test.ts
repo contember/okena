@@ -371,6 +371,41 @@ describe('connection lifecycle', () => {
     ]);
   });
 
+  it('saves a token refreshed since the last poll when the app goes to the background', async () => {
+    let saved = { token: 'saved-token', obtainedAt: 1_700_000_000 };
+    const persistence = setup(
+      stubNative({
+        connectionStatus: () => ({ kind: 'connected' }),
+        getSavedToken: () => saved,
+        getCertFingerprint: () => 'fp-abc',
+      }),
+    );
+    const server = createSavedServer({
+      host: 'okena.lan',
+      port: 19100,
+      token: 'saved-token',
+      tokenObtainedAt: 1_700_000_000,
+      tls: true,
+      fingerprint: 'fp-abc',
+    });
+    const store = useConnectionStore.getState();
+    store.addServer(server);
+    store.connectTo(server);
+    jest.advanceTimersByTime(FAST_POLL_MS);
+
+    // Refreshed between two polls; the poll stops in the background.
+    saved = { token: 'refreshed-token', obtainedAt: 1_700_300_000 };
+    store.onAppStateChange('background');
+
+    expect(await persistedServers(persistence)).toEqual([
+      expect.objectContaining({
+        token: 'refreshed-token',
+        tokenObtainedAt: 1_700_300_000,
+      }),
+    ]);
+    store.onAppStateChange('active');
+  });
+
   it('never keeps the old token age for a new token of unknown age', async () => {
     const persistence = setup(
       stubNative({
