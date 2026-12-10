@@ -80,7 +80,10 @@ impl MobileConnection {
     /// Store a new token with the moment it was obtained, under one lock, so a
     /// reader never pairs a token with another token's age.
     fn store_token(&self, token: &str) {
-        let mut client = self.client.write();
+        Self::store_token_locked(&mut self.client.write(), token);
+    }
+
+    fn store_token_locked(client: &mut RemoteClient<MobileConnectionHandler>, token: &str) {
         let config = client.config_mut();
         config.saved_token = Some(token.to_string());
         config.token_obtained_at = Some(
@@ -89,6 +92,21 @@ impl MobileConnection {
                 .unwrap_or_default()
                 .as_secs() as i64,
         );
+    }
+
+    /// Adopt a refreshed token unless the app is in the background, where it
+    /// cannot persist it: the saved token stays valid and is refreshed again in
+    /// the foreground, at the cost of one unused server token. Checked under
+    /// the client lock, which `set_app_in_background` passes through after
+    /// setting the flag, so no adoption lands after the app's final save.
+    fn adopt_refreshed_token(&self, mgr: &ConnectionManager, token: &str) -> bool {
+        let mut client = self.client.write();
+        if mgr.in_background.load(Ordering::Acquire) {
+            return false;
+        }
+        client.update_shared_token(token);
+        Self::store_token_locked(&mut client, token);
+        true
     }
 
     fn store_usage(&self, usage: Option<ApiUsage>) {
@@ -743,8 +761,11 @@ impl ConnectionManager {
     /// fetched; a state that changed meanwhile is fetched once on return.
     /// Unlike [`Self::on_app_background`] this also applies while the Android
     /// connection service keeps the session alive.
+    /// Going to the background returns only after any token adoption already
+    /// past its foreground check has finished (each client lock is taken after
+    /// the flag is set), so the app's save that follows sees it.
     pub fn set_app_in_background(&self, background: bool) {
-        self.in_background.store(background, Ordering::Relaxed);
+        self.in_background.store(background, Ordering::Release);
         for conn in self.connections.read().values() {
             conn.client.read().set_state_sync_deferred(background);
             // Refreshes skipped in the background happen now.
@@ -1132,14 +1153,8 @@ impl ConnectionManager {
                     client.config_mut().pinned_cert_sha256 = cert_fingerprint.clone();
                 }
                 ConnectionEvent::TokenRefreshed { token, .. } => {
-                    // In the background the app cannot persist it; the saved
-                    // token stays valid and is refreshed again in the
-                    // foreground, at the cost of one unused server token.
-                    if mgr.in_background.load(Ordering::Relaxed) {
+                    if !conn.adopt_refreshed_token(mgr, &token) {
                         log::info!("[{conn_id}] dropped a token refreshed in the background");
-                    } else {
-                        conn.client.read().update_shared_token(&token);
-                        conn.store_token(&token);
                     }
                     conn.token_refresh_running.store(false, Ordering::Release);
                 }
