@@ -3852,6 +3852,101 @@ mod tests {
         }
     }
 
+    /// A restarted daemon reattaches a surviving dtach session with the
+    /// launch plan it has now (e.g. a resume command). The original program
+    /// must keep running and the new command must not run; only once the
+    /// session is gone does the plan create it, exactly once.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn reattached_dtach_session_keeps_its_program_and_skips_the_new_command() {
+        if SessionBackend::Dtach.resolve() != ResolvedBackend::Dtach {
+            return;
+        }
+        let cwd = std::env::temp_dir().to_string_lossy().into_owned();
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock after the epoch")
+            .as_nanos();
+        let marker = std::env::temp_dir().join(format!(
+            "okena-reattach-runs-{}-{stamp}",
+            std::process::id()
+        ));
+        let plan = |name: &str| TerminalLaunchPlan {
+            route: ShellType::Default,
+            initial_command: Some(crate::backend::TerminalLaunchCommand {
+                program: "/bin/sh".to_string(),
+                args: vec![
+                    "-c".to_string(),
+                    format!("echo {name} >> \"$1\"; exec sleep 30"),
+                    "sh".to_string(),
+                    marker.to_string_lossy().into_owned(),
+                ],
+            }),
+            environment: Vec::new(),
+            project_id: None,
+        };
+        let runs = || std::fs::read_to_string(&marker).unwrap_or_default();
+        let wait_for_runs = |want: &str| {
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            while runs() != want && std::time::Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            assert_eq!(runs(), want);
+        };
+
+        let (first, _first_events) = PtyManager::new(SessionBackend::Dtach);
+        let terminal_id = first
+            .create_terminal_with_plan(&cwd, &plan("original"))
+            .expect("create dtach-backed PTY");
+        wait_for_runs("original\n");
+        let session_name = ResolvedBackend::Dtach.session_name(&terminal_id);
+        // A program shows once per socket holder; compare the distinct pids.
+        let programs = || {
+            crate::session_backend::dtach_session_programs(&session_name)
+                .into_iter()
+                .collect::<std::collections::BTreeSet<_>>()
+        };
+        let original = programs();
+        assert!(!original.is_empty(), "the session runs its program");
+
+        let (second, _second_events) = PtyManager::new(SessionBackend::Dtach);
+        second
+            .create_or_reconnect_terminal_with_plan(Some(&terminal_id), &cwd, &plan("resumed"))
+            .expect("reattach");
+        // The new command would have run within this window had dtach
+        // created a session instead of attaching.
+        std::thread::sleep(Duration::from_secs(1));
+        assert_eq!(
+            runs(),
+            "original\n",
+            "reattach must not run the new command"
+        );
+        assert_eq!(
+            programs(),
+            original,
+            "the original program must survive the reattach"
+        );
+
+        second.kill(&terminal_id);
+        assert_eq!(
+            second.flush_teardown_with_timeout(Duration::from_secs(5), &[]),
+            Ok(())
+        );
+        drop(first);
+
+        let (third, _third_events) = PtyManager::new(SessionBackend::Dtach);
+        third
+            .create_or_reconnect_terminal_with_plan(Some(&terminal_id), &cwd, &plan("resumed"))
+            .expect("recreate");
+        wait_for_runs("original\nresumed\n");
+        third.kill(&terminal_id);
+        assert_eq!(
+            third.flush_teardown_with_timeout(Duration::from_secs(5), &[]),
+            Ok(())
+        );
+        let _ = std::fs::remove_file(&marker);
+    }
+
     /// A pane outlives the Okena that launched it, so its `$OKENA_TTY` goes
     /// stale and an agent hook ends up writing status into whatever pane
     /// inherited that pty number. The pointer file is what keeps the pane's
