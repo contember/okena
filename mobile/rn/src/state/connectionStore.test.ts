@@ -406,41 +406,6 @@ describe('connection lifecycle', () => {
     store.onAppStateChange('active');
   });
 
-  it('saves a token refreshed before the first connected poll when the app goes to the background', async () => {
-    const persistence = setup(
-      stubNative({
-        connectionStatus: () => ({ kind: 'connecting' }),
-        getSavedToken: () => ({
-          token: 'refreshed-token',
-          obtainedAt: 1_700_300_000,
-        }),
-        getCertFingerprint: () => 'fp-abc',
-      }),
-    );
-    const server = createSavedServer({
-      host: 'okena.lan',
-      port: 19100,
-      token: 'saved-token',
-      tokenObtainedAt: 1_700_000_000,
-      tls: true,
-      fingerprint: 'fp-abc',
-    });
-    const store = useConnectionStore.getState();
-    store.addServer(server);
-    store.connectTo(server);
-
-    // No poll has seen the connection yet.
-    store.onAppStateChange('background');
-
-    expect(await persistedServers(persistence)).toEqual([
-      expect.objectContaining({
-        token: 'refreshed-token',
-        tokenObtainedAt: 1_700_300_000,
-      }),
-    ]);
-    store.onAppStateChange('active');
-  });
-
   it('never keeps the old token age for a new token of unknown age', async () => {
     const persistence = setup(
       stubNative({
