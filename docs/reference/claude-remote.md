@@ -213,9 +213,11 @@ submits it as `<channel source="okena-remote">…</channel>`). If it comes, the
 answer is `channel` and the channel is used for the rest of the session, busy
 or not. If not, the prompt is taken back when no poll took it yet, typed into
 the pane (`pty`, or `queued`), and the channel is skipped until the next
-`SessionStart`. Until the channel has confirmed a prompt, a busy `claude` gets
-`queued`. A hook later than 5 s means the prompt arrived twice; the daemon logs
-it.
+`SessionStart`. A session that ends, or another that takes the pane, while
+the request waits ends it with `409`; nothing is typed. Until the channel has
+confirmed a prompt, a busy `claude` gets `queued`, or the channel when nothing
+can be typed into the pane (see Limitations). A hook later than 5 s means the
+prompt arrived twice; the daemon logs it.
 
 `400` means an empty prompt or one over 64 KiB. `409` means the prompt cannot
 be delivered: no `claude` runs in the pane, Claude is busy and no `Stop` hook
@@ -308,7 +310,8 @@ subagent's transcript; an id that is not ASCII letters, digits, `-` or `_` is a
   a prompt is still accepted for a channel that worked and lost.
 - A prompt is typed into the pane only when the pane's foreground process is
   named `claude`. One started with `exec` or through a wrapper gets prompts
-  only through the channel.
+  only through the channel; when it does not act on the channel, a prompt to it
+  idle fails with `409` after the 5 s check.
 - Hook events run asynchronously. Events from an ended session, and events
   from another session than the current one before its `SessionStart`, are
   ignored.
