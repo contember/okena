@@ -11,7 +11,7 @@ pub fn register() -> Result<String, String> {
     // Save CLI config so subsequent invocations reuse the token.
     save_cli_config(&CliConfig {
         token: minted.token.clone(),
-        token_id: minted.token_id,
+        token_id: Some(minted.token_id),
         registered_at: minted.created_at,
     })?;
 

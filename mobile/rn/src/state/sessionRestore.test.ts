@@ -53,7 +53,7 @@ function stubNative(connect: jest.Mock): ConnectionNative {
   return {
     initApp: () => {},
     connect,
-    getToken: () => 'tok',
+    getSavedToken: () => ({ token: 'tok' }),
     getCertFingerprint: () => 'fp',
     canReportCertFingerprint: () => true,
     pair: () => Promise.resolve(),
@@ -100,7 +100,7 @@ describe('loadAndRestore', () => {
     });
     await loadAndRestore();
 
-    expect(connect).toHaveBeenCalledWith('mac.lan', 19100, 'tok', true, 'fp');
+    expect(connect).toHaveBeenCalledWith('mac.lan', 19100, 'tok', true, 'fp', undefined);
     expect(useConnectionStore.getState().activeServer?.host).toBe('mac.lan');
   });
 

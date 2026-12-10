@@ -32,7 +32,7 @@ function stubNative(
   return {
     initApp: () => {},
     connect: () => 'conn-1',
-    getToken: () => undefined,
+    getSavedToken: () => undefined,
     getCertFingerprint: () => undefined,
     canReportCertFingerprint: () => true,
     pair: () => Promise.resolve(),
@@ -88,6 +88,7 @@ describe('connectSavedServer', () => {
       undefined,
       true,
       undefined,
+      undefined,
     );
   });
 
@@ -107,6 +108,7 @@ describe('connectSavedServer', () => {
       undefined,
       false,
       undefined,
+      undefined,
     );
   });
 
@@ -125,6 +127,7 @@ describe('connectSavedServer', () => {
       19100,
       'saved-token',
       true,
+      undefined,
       undefined,
     );
   });
@@ -146,7 +149,54 @@ describe('connectSavedServer', () => {
       'saved-token',
       true,
       'fp-abc',
+      undefined,
     );
+  });
+});
+
+describe('connectSavedServer token age', () => {
+  it('passes the saved token age with a trusted token only', () => {
+    const connect = jest.fn(() => 'conn-1');
+    const saved = {
+      host: 'okena.lan',
+      port: 19100,
+      token: 'saved-token',
+      tokenObtainedAt: 1_700_000_000,
+      tls: true,
+    };
+
+    connectSavedServer({ connect }, createSavedServer({ ...saved, fingerprint: 'fp' }));
+    expect(connect).toHaveBeenLastCalledWith(
+      'okena.lan',
+      19100,
+      'saved-token',
+      true,
+      'fp',
+      1_700_000_000,
+    );
+
+    connectSavedServer({ connect }, createSavedServer(saved));
+    expect(connect).toHaveBeenLastCalledWith(
+      'okena.lan',
+      19100,
+      undefined,
+      true,
+      undefined,
+      undefined,
+    );
+  });
+});
+
+describe('saved token age', () => {
+  it('round-trips a whole-second age and drops one the binding cannot take', () => {
+    const [kept, dropped] = listFromJson(
+      JSON.stringify([
+        { host: 'a.lan', port: 1, token: 't', tokenObtainedAt: 1_700_000_000 },
+        { host: 'b.lan', port: 1, token: 't', tokenObtainedAt: 1.5 },
+      ]),
+    );
+    expect(kept?.tokenObtainedAt).toBe(1_700_000_000);
+    expect(dropped?.tokenObtainedAt).toBeUndefined();
   });
 });
 
@@ -196,7 +246,7 @@ describe('connection lifecycle', () => {
           { kind: 'connecting' },
           { kind: 'connected' },
         ]),
-        getToken: () => 'fresh-token',
+        getSavedToken: () => ({ token: 'fresh-token' }),
         getCertFingerprint: () => 'fp-abc',
       }),
     );
@@ -232,7 +282,7 @@ describe('connection lifecycle', () => {
           { kind: 'connecting' },
           { kind: 'connected' },
         ]),
-        getToken: () => 'fresh-token',
+        getSavedToken: () => ({ token: 'fresh-token' }),
         getCertFingerprint: () => 'fp-abc',
       }),
     );
@@ -259,7 +309,7 @@ describe('connection lifecycle', () => {
           { kind: 'connecting' },
           { kind: 'connected' },
         ]),
-        getToken: () => 'saved-token',
+        getSavedToken: () => ({ token: 'saved-token' }),
         canReportCertFingerprint: () => false,
         getCertFingerprint: () => {
           throw new Error('a stale binding has no getCertFingerprint');
@@ -283,6 +333,106 @@ describe('connection lifecycle', () => {
     expect(await persistedServers(persistence)).toEqual([
       expect.objectContaining({ token: 'saved-token', fingerprint: undefined }),
     ]);
+  });
+
+  it('persists a token the engine refreshed mid-session with its new age', async () => {
+    let token = 'saved-token';
+    let obtainedAt = 1_700_000_000;
+    const persistence = setup(
+      stubNative({
+        connectionStatus: () => ({ kind: 'connected' }),
+        getSavedToken: () => ({ token, obtainedAt }),
+        getCertFingerprint: () => 'fp-abc',
+      }),
+    );
+    const server = createSavedServer({
+      host: 'okena.lan',
+      port: 19100,
+      token: 'saved-token',
+      tokenObtainedAt: 1_700_000_000,
+      tls: true,
+      fingerprint: 'fp-abc',
+    });
+    const store = useConnectionStore.getState();
+    store.addServer(server);
+    store.connectTo(server);
+    jest.advanceTimersByTime(FAST_POLL_MS);
+
+    // The engine's `/v1/refresh` lands while the session stays connected.
+    token = 'refreshed-token';
+    obtainedAt = 1_700_300_000;
+    jest.advanceTimersByTime(SLOW_POLL_MS);
+
+    expect(await persistedServers(persistence)).toEqual([
+      expect.objectContaining({
+        token: 'refreshed-token',
+        tokenObtainedAt: 1_700_300_000,
+      }),
+    ]);
+  });
+
+  it('saves a token refreshed since the last poll when the app goes to the background', async () => {
+    let saved = { token: 'saved-token', obtainedAt: 1_700_000_000 };
+    const persistence = setup(
+      stubNative({
+        connectionStatus: () => ({ kind: 'connected' }),
+        getSavedToken: () => saved,
+        getCertFingerprint: () => 'fp-abc',
+      }),
+    );
+    const server = createSavedServer({
+      host: 'okena.lan',
+      port: 19100,
+      token: 'saved-token',
+      tokenObtainedAt: 1_700_000_000,
+      tls: true,
+      fingerprint: 'fp-abc',
+    });
+    const store = useConnectionStore.getState();
+    store.addServer(server);
+    store.connectTo(server);
+    jest.advanceTimersByTime(FAST_POLL_MS);
+
+    // Refreshed between two polls; the poll stops in the background.
+    saved = { token: 'refreshed-token', obtainedAt: 1_700_300_000 };
+    store.onAppStateChange('background');
+
+    expect(await persistedServers(persistence)).toEqual([
+      expect.objectContaining({
+        token: 'refreshed-token',
+        tokenObtainedAt: 1_700_300_000,
+      }),
+    ]);
+    store.onAppStateChange('active');
+  });
+
+  it('never keeps the old token age for a new token of unknown age', async () => {
+    const persistence = setup(
+      stubNative({
+        connectionStatus: scriptedStatus([
+          { kind: 'connecting' },
+          { kind: 'connected' },
+        ]),
+        getSavedToken: () => ({ token: 'paired-token' }),
+        getCertFingerprint: () => 'fp-abc',
+      }),
+    );
+    const server = createSavedServer({
+      host: 'okena.lan',
+      port: 19100,
+      token: 'expired-token',
+      tokenObtainedAt: 1_600_000_000,
+      tls: true,
+      fingerprint: 'fp-abc',
+    });
+    const store = useConnectionStore.getState();
+    store.addServer(server);
+    store.connectTo(server);
+    jest.advanceTimersByTime(FAST_POLL_MS * 2);
+
+    const [saved] = await persistedServers(persistence);
+    expect(saved).toMatchObject({ token: 'paired-token' });
+    expect(saved?.tokenObtainedAt).toBeUndefined();
   });
 
   it('leaves the saved server alone when nothing was negotiated', async () => {

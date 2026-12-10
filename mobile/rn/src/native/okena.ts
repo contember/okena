@@ -397,6 +397,13 @@ export interface UsageInfo {
  * `ubrn` emits for the generated JS bindings. `connId`/`terminalId`/etc. are
  * always passed positionally (uniffi has no keyword args, unlike `frb`).
  */
+/** A connection's auth token and its age. */
+export interface SavedToken {
+  token: string;
+  /** Unix seconds; `undefined` when unknown (a binding built before refresh). */
+  obtainedAt?: number;
+}
+
 export interface OkenaNative {
   // ── connection.rs ──────────────────────────────────────────────────────
 
@@ -407,6 +414,10 @@ export interface OkenaNative {
    * Open a connection to a remote server, returning its conn id. If a saved
    * token is supplied, pairing is skipped. (sync — just registers + kicks off
    * the connect; status is then polled via `connectionStatus`.)
+   *
+   * `tokenObtainedAt` is the saved token's {@link SavedToken.obtainedAt}. The
+   * engine refreshes the token through `/v1/refresh` once it is a few days
+   * old, and one of unknown age (`undefined`) right after connecting.
    */
   connect(
     host: string,
@@ -414,10 +425,17 @@ export interface OkenaNative {
     savedToken: string | undefined,
     tls: boolean,
     pinnedCertFingerprint: string | undefined,
+    tokenObtainedAt: number | undefined,
   ): ConnId;
 
   /** Current auth token for a connection, if paired. */
   getToken(connId: ConnId): string | undefined;
+
+  /**
+   * The current token and when it was obtained or last refreshed, read
+   * together so a token is never paired with another one's age. Persist both.
+   */
+  getSavedToken(connId: ConnId): SavedToken | undefined;
 
   /**
    * The server certificate fingerprint this connection is pinned to, if any.
@@ -1035,6 +1053,39 @@ export function getOkenaNative(): OkenaNative {
       canReconnectNow: () => typeof gen.reconnectNow === 'function',
       getCertFingerprint: (connId: ConnId) =>
         pinsReadable ? gen.getCertFingerprint(connId) : undefined,
+      // The binding takes and returns the age as an i64 (`bigint`). One built
+      // before token refresh ignores the extra argument.
+      connect: (
+        host: string,
+        port: number,
+        savedToken: string | undefined,
+        tls: boolean,
+        pinnedCertFingerprint: string | undefined,
+        tokenObtainedAt: number | undefined,
+      ) =>
+        gen.connect(
+          host,
+          port,
+          savedToken,
+          tls,
+          pinnedCertFingerprint,
+          tokenObtainedAt === undefined ? undefined : BigInt(tokenObtainedAt),
+        ),
+      getSavedToken: (connId: ConnId): SavedToken | undefined => {
+        if (typeof gen.getSavedToken !== 'function') {
+          const token = gen.getToken(connId) as string | undefined;
+          return token === undefined ? undefined : { token };
+        }
+        const saved = gen.getSavedToken(connId) as
+          | { token: string; obtainedAt?: bigint }
+          | undefined;
+        if (saved === undefined) return undefined;
+        return {
+          token: saved.token,
+          obtainedAt:
+            saved.obtainedAt === undefined ? undefined : Number(saved.obtainedAt),
+        };
+      },
     } as OkenaNative;
   } catch (e) {
     throw new Error(

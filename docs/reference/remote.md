@@ -20,6 +20,7 @@ Okena includes a local HTTP/WebSocket server for remote control — useful for m
 - For remote access, use a tunnel (e.g. Cloudflare Tunnel, SSH port forwarding)
 - Pairing codes are 8-character base32, valid for 60 seconds, single-use
 - Tokens are stored as HMAC-SHA256 digests (never plaintext) using a persistent app secret (`remote_secret` in your platform's config dir)
+- Tokens expire 14 days after they were issued. `POST /v1/refresh` (with the current token) issues a new one; the old token stays valid until its own expiry. Clients refresh a token once it is 3 days old: the desktop and the mobile app while connected (the mobile app also right after each connect, and at once for a token of unknown age), the CLI on its next command. The CLI mints a new token only when the server answers 401, never when the daemon is unreachable or returns an error.
 - Rate limiting: 5 attempts per IP per minute, 30 globally per minute
 - 300ms delay on every failed pairing attempt
 
@@ -65,7 +66,7 @@ No auth required (has its own rate limiting).
 
 **Response (200):**
 ```json
-{ "token": "base64url-encoded-token", "expires_in": 86400 }
+{ "token": "base64url-encoded-token", "expires_in": 1209600 }
 ```
 
 **Errors:**

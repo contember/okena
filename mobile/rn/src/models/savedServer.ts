@@ -31,6 +31,12 @@ export interface SavedServer {
    */
   readonly token?: string;
   /**
+   * When `token` was obtained or last refreshed (Unix seconds). Passed back to
+   * `connect`, so the engine knows when the token is due for a refresh;
+   * missing for tokens saved before refresh existed (refreshed on connect).
+   */
+  readonly tokenObtainedAt?: number;
+  /**
    * Whether to connect over TLS. Defaults to `true` for new servers (RN is
    * TLS-on by default). Not present in the Dart model.
    */
@@ -49,6 +55,7 @@ export interface SavedServerJson {
   port: number;
   label?: string;
   token?: string;
+  tokenObtainedAt?: number;
   tls?: boolean;
   fingerprint?: string;
 }
@@ -62,6 +69,7 @@ export function createSavedServer(params: {
   port: number;
   label?: string;
   token?: string;
+  tokenObtainedAt?: number;
   tls?: boolean;
   fingerprint?: string;
 }): SavedServer {
@@ -70,6 +78,7 @@ export function createSavedServer(params: {
     port: params.port,
     label: params.label,
     token: params.token,
+    tokenObtainedAt: params.tokenObtainedAt,
     tls: params.tls ?? true,
     fingerprint: params.fingerprint,
   };
@@ -122,6 +131,8 @@ export function toJSON(server: SavedServer): SavedServerJson {
   };
   if (server.label !== undefined) json.label = server.label;
   if (server.token !== undefined) json.token = server.token;
+  if (server.tokenObtainedAt !== undefined)
+    json.tokenObtainedAt = server.tokenObtainedAt;
   if (server.fingerprint !== undefined) json.fingerprint = server.fingerprint;
   return json;
 }
@@ -136,6 +147,10 @@ export function fromJSON(json: SavedServerJson): SavedServer {
     port: json.port,
     label: json.label,
     token: json.token,
+    // The binding takes it as an i64; `BigInt` throws on a fraction.
+    tokenObtainedAt: Number.isSafeInteger(json.tokenObtainedAt)
+      ? json.tokenObtainedAt
+      : undefined,
     tls: json.tls ?? true,
     fingerprint: json.fingerprint,
   };

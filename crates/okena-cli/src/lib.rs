@@ -9,7 +9,7 @@ pub mod status;
 
 use clap::Parser as _;
 use okena_core::process::is_process_alive;
-use okena_transport::client::{LocalEndpoint, RemoteConnectionConfig};
+use okena_transport::client::{LocalEndpoint, RemoteConnectionConfig, TOKEN_REFRESH_AGE_SECS};
 use okena_workspace::persistence::config_dir;
 use parser::{
     AgentCmd, AiCmd, ClaudeCmd, ClaudeHookCmd, ClaudeRemoteCmd, Cli, Command, FolderCmd,
@@ -26,7 +26,10 @@ pub const CLAUDE_REMOTE_SUBCOMMAND: &str = "claude-remote";
 #[derive(Serialize, Deserialize)]
 pub struct CliConfig {
     pub token: String,
-    pub token_id: String,
+    /// Id of a minted token; `/v1/refresh` does not report the new one's.
+    #[serde(default)]
+    pub token_id: Option<String>,
+    /// When `token` was minted or last refreshed (Unix seconds).
     pub registered_at: u64,
 }
 
@@ -516,16 +519,33 @@ fn save_cli_config(config: &CliConfig) -> Result<(), String> {
     }
     let json =
         serde_json::to_string_pretty(config).map_err(|e| format!("Failed to serialize: {e}"))?;
-    std::fs::write(&path, json.as_bytes()).map_err(|e| format!("Failed to write cli.json: {e}"))?;
+    // Write and rename, so a concurrent reader (a `claude-remote` hook) never
+    // sees a truncated file and registers a token of its own.
+    let temp = path.with_extension(format!("json.{}.tmp", std::process::id()));
+    // A leftover from a crashed run with the same pid may have any mode.
+    let _ = std::fs::remove_file(&temp);
+    write_private_file(&temp, json.as_bytes())
+        .and_then(|()| std::fs::rename(&temp, &path))
+        .map_err(|e| {
+            let _ = std::fs::remove_file(&temp);
+            format!("Failed to write cli.json: {e}")
+        })
+}
 
+/// Create `path` (it must not exist) readable by the owner only, before any
+/// byte of the bearer token is written to it.
+fn write_private_file(path: &std::path::Path, contents: &[u8]) -> std::io::Result<()> {
+    use std::io::Write as _;
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        let perms = std::fs::Permissions::from_mode(0o600);
-        let _ = std::fs::set_permissions(&path, perms);
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
     }
-
-    Ok(())
+    let mut file = options.open(path)?;
+    file.write_all(contents)?;
+    file.sync_all()
 }
 
 /// A running Okena instance discovered from `remote.json`.
@@ -610,27 +630,99 @@ fn discover_server() -> Result<DiscoveredServer, String> {
     })
 }
 
-/// Ensure we have a valid token, auto-registering if needed.
+/// Ensure we have a valid token, registering one on first use.
 /// Returns the bearer token string.
+///
+/// A new token is minted only when the server rejects the cached one (401).
+/// Each mint adds a token to the server's bounded store, so an unreachable
+/// daemon or a server error keeps the cached token.
 fn ensure_token() -> Result<String, String> {
-    // Try existing token
-    if let Some(config) = load_cli_config() {
-        // Quick validation: try an authenticated request
-        if let Ok(server) = discover_server()
-            && let Ok((client, url)) = server.client_and_url("/v1/tokens")
-            && let Ok(resp) = client
-                .get(&url)
-                .header("Authorization", format!("Bearer {}", config.token))
-                .timeout(std::time::Duration::from_secs(5))
-                .send()
-            && resp.status().is_success()
-        {
-            return Ok(config.token);
+    let Some(config) = load_cli_config() else {
+        return register::register();
+    };
+    let server = discover_server()?;
+    let now = unix_now();
+    match check_cli_token(&server, &config, now) {
+        CliTokenStatus::Keep => Ok(config.token),
+        CliTokenStatus::Refreshed(token) => {
+            // The cached token stays valid until its own expiry, so a failed
+            // save only means the next command refreshes again.
+            if let Err(error) = save_cli_config(&CliConfig {
+                token: token.clone(),
+                token_id: None,
+                registered_at: now,
+            }) {
+                eprintln!("Warning: could not save the refreshed CLI token: {error}");
+            }
+            Ok(token)
         }
+        CliTokenStatus::Rejected => register::register(),
+    }
+}
+
+fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
+/// What the server said about the cached CLI token.
+#[derive(Debug, PartialEq)]
+enum CliTokenStatus {
+    /// Accepted, or the server could not tell (unreachable, an error status).
+    Keep,
+    /// Exchanged for this token through `POST /v1/refresh`.
+    Refreshed(String),
+    /// Rejected as invalid or expired (401).
+    Rejected,
+}
+
+/// Validate the cached token; one older than `TOKEN_REFRESH_AGE_SECS` is
+/// refreshed instead (the refresh validates it too), so a CLI used at least
+/// every two weeks never runs into the server's token TTL.
+fn check_cli_token(server: &DiscoveredServer, config: &CliConfig, now: u64) -> CliTokenStatus {
+    // The same-user socket needs no bearer token: refreshing one there would
+    // only add tokens to the server's bounded store.
+    if server.uses_unix_socket() {
+        return CliTokenStatus::Keep;
+    }
+    let refresh_due = now.saturating_sub(config.registered_at) >= TOKEN_REFRESH_AGE_SECS as u64;
+    let path = if refresh_due {
+        "/v1/refresh"
+    } else {
+        "/v1/tokens"
+    };
+    let Ok((client, url)) = server.client_and_url(path) else {
+        return CliTokenStatus::Keep;
+    };
+    let request = if refresh_due {
+        client.post(&url)
+    } else {
+        client.get(&url)
+    };
+    let Ok(response) = request
+        .bearer_auth(&config.token)
+        .timeout(std::time::Duration::from_secs(5))
+        .send()
+    else {
+        return CliTokenStatus::Keep;
+    };
+    if response.status() == reqwest::StatusCode::UNAUTHORIZED {
+        return CliTokenStatus::Rejected;
+    }
+    if !refresh_due || !response.status().is_success() {
+        return CliTokenStatus::Keep;
     }
 
-    // Token missing or invalid — register
-    register::register()
+    #[derive(Deserialize)]
+    struct RefreshResponse {
+        token: String,
+    }
+    match response.json::<RefreshResponse>() {
+        Ok(refreshed) => CliTokenStatus::Refreshed(refreshed.token),
+        Err(_) => CliTokenStatus::Keep,
+    }
 }
 
 fn api_get(path: &str, token: &str) -> Result<String, String> {
@@ -822,5 +914,164 @@ mod gate_tests {
         assert!(is_subcommand("help"));
         assert!(is_subcommand("ls"));
         assert!(!is_subcommand("src"));
+    }
+}
+
+#[cfg(test)]
+mod token_tests {
+    use super::*;
+    use std::io::{Read as _, Write as _};
+
+    const NOW: u64 = 1_800_000_000;
+
+    /// Answers one request with `status` and `body`; returns the request head.
+    fn serve_once(status: &str, body: &str) -> (u16, std::thread::JoinHandle<String>) {
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let response = format!(
+            "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = Vec::new();
+            let mut buffer = [0_u8; 1024];
+            loop {
+                let read = stream.read(&mut buffer).unwrap();
+                request.extend_from_slice(&buffer[..read]);
+                if let Some(end) = request.windows(4).position(|w| w == b"\r\n\r\n") {
+                    stream.write_all(response.as_bytes()).unwrap();
+                    return String::from_utf8(request[..end].to_vec())
+                        .unwrap()
+                        .to_ascii_lowercase();
+                }
+            }
+        });
+        (port, server)
+    }
+
+    fn server(port: u16) -> DiscoveredServer {
+        DiscoveredServer {
+            host: "127.0.0.1".to_string(),
+            port,
+            tls: false,
+            local_endpoint: None,
+        }
+    }
+
+    fn config(age_secs: u64) -> CliConfig {
+        CliConfig {
+            token: "cached-token".to_string(),
+            token_id: Some("id".to_string()),
+            registered_at: NOW - age_secs,
+        }
+    }
+
+    const RECENT: u64 = 3600;
+    const OLD: u64 = TOKEN_REFRESH_AGE_SECS as u64;
+
+    #[test]
+    fn a_recent_accepted_token_is_kept_without_a_refresh() {
+        let (port, request) = serve_once("200 OK", "[]");
+        let status = check_cli_token(&server(port), &config(RECENT), NOW);
+        assert_eq!(status, CliTokenStatus::Keep);
+        let head = request.join().unwrap();
+        assert!(head.starts_with("get /v1/tokens "), "{head}");
+        assert!(
+            head.contains("authorization: bearer cached-token"),
+            "{head}"
+        );
+    }
+
+    #[test]
+    fn an_old_token_is_refreshed() {
+        let (port, request) = serve_once("200 OK", r#"{"token":"new-token","expires_in":1209600}"#);
+        let status = check_cli_token(&server(port), &config(OLD), NOW);
+        assert_eq!(status, CliTokenStatus::Refreshed("new-token".to_string()));
+        let head = request.join().unwrap();
+        assert!(head.starts_with("post /v1/refresh "), "{head}");
+        assert!(
+            head.contains("authorization: bearer cached-token"),
+            "{head}"
+        );
+    }
+
+    #[test]
+    fn only_a_401_rejects_the_token() {
+        for age in [RECENT, OLD] {
+            let (port, request) = serve_once("401 Unauthorized", r#"{"error":"invalid"}"#);
+            let status = check_cli_token(&server(port), &config(age), NOW);
+            assert_eq!(status, CliTokenStatus::Rejected, "age {age}");
+            request.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn a_server_error_keeps_the_token() {
+        for age in [RECENT, OLD] {
+            let (port, request) = serve_once("503 Service Unavailable", "");
+            let status = check_cli_token(&server(port), &config(age), NOW);
+            assert_eq!(status, CliTokenStatus::Keep, "age {age}");
+            request.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn an_unreachable_daemon_keeps_the_token() {
+        let port = {
+            let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+            listener.local_addr().unwrap().port()
+        };
+        for age in [RECENT, OLD] {
+            let status = check_cli_token(&server(port), &config(age), NOW);
+            assert_eq!(status, CliTokenStatus::Keep, "age {age}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_private_file_is_owner_only_from_creation_and_never_reused() {
+        use std::os::unix::fs::PermissionsExt;
+        let path = std::env::temp_dir().join(format!(
+            "okena-cli-private-file-{}-{:?}.tmp",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_file(&path);
+
+        write_private_file(&path, b"secret").unwrap();
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+        assert_eq!(std::fs::read(&path).unwrap(), b"secret");
+
+        let error = write_private_file(&path, b"other").unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::AlreadyExists);
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_unix_socket_keeps_an_old_token_without_a_request() {
+        let server = DiscoveredServer {
+            host: "127.0.0.1".to_string(),
+            port: 1,
+            tls: false,
+            local_endpoint: Some(LocalEndpoint::UnixSocket {
+                path: "/nonexistent/okena.sock".to_string(),
+            }),
+        };
+        assert_eq!(
+            check_cli_token(&server, &config(OLD), NOW),
+            CliTokenStatus::Keep
+        );
+    }
+
+    #[test]
+    fn a_config_without_a_token_id_still_loads() {
+        let config: CliConfig = serde_json::from_str(r#"{"token":"t","registered_at":1}"#).unwrap();
+        assert_eq!(config.token_id, None);
+        let config: CliConfig =
+            serde_json::from_str(r#"{"token":"t","token_id":"id","registered_at":1}"#).unwrap();
+        assert_eq!(config.token_id.as_deref(), Some("id"));
     }
 }

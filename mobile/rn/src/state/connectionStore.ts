@@ -59,7 +59,7 @@ export type ConnectionNative = Pick<
   OkenaNative,
   | 'initApp'
   | 'connect'
-  | 'getToken'
+  | 'getSavedToken'
   | 'getCertFingerprint'
   | 'canReportCertFingerprint'
   | 'pair'
@@ -267,13 +267,15 @@ export function connectSavedServer(
     trusted ? server.token : undefined,
     server.tls,
     server.fingerprint,
+    trusted ? server.tokenObtainedAt : undefined,
   );
 }
 
 /**
- * After connecting, copy the freshly-negotiated auth token AND the certificate
- * pin it was obtained under back onto the active server, then persist. Mirrors
- * `_persistToken`.
+ * Copy the connection's auth token, its age and the certificate pin it was
+ * obtained under back onto the active server, then persist when any changed.
+ * Runs on every connected poll: the engine refreshes the token mid-session,
+ * and a launch that replays the replaced token unpairs once it expires.
  */
 function persistCredentials(
   get: StoreApi<ConnectionState>['getState'],
@@ -285,15 +287,27 @@ function persistCredentials(
   const fingerprint = native.canReportCertFingerprint()
     ? native.getCertFingerprint(connId)
     : undefined;
-  const updated = withSavedServer(activeServer, {
-    token: native.getToken(connId),
-    fingerprint,
-    // A fingerprint can only come from a TLS handshake, so store the upgrade
-    // with it — otherwise the next connect may still fall back to plaintext.
-    tls: fingerprint === undefined ? undefined : true,
-  });
+  const saved = native.getSavedToken(connId);
+  const updated: SavedServer = {
+    ...withSavedServer(activeServer, {
+      token: saved?.token,
+      fingerprint,
+      // A fingerprint can only come from a TLS handshake, so store the upgrade
+      // with it — otherwise the next connect may still fall back to plaintext.
+      tls: fingerprint === undefined ? undefined : true,
+    }),
+    // Never pair a new token with the age of the one it replaced.
+    tokenObtainedAt:
+      saved === undefined
+        ? activeServer.tokenObtainedAt
+        : (saved.obtainedAt ??
+          (saved.token === activeServer.token
+            ? activeServer.tokenObtainedAt
+            : undefined)),
+  };
   if (
     updated.token === activeServer.token &&
+    updated.tokenObtainedAt === activeServer.tokenObtainedAt &&
     updated.fingerprint === activeServer.fingerprint &&
     updated.tls === activeServer.tls
   ) {
@@ -308,8 +322,8 @@ function persistCredentials(
 
 /**
  * One poll tick: refresh `status` + `secondsSinceActivity`. On the
- * connecting→connected edge, switch to slow polling and persist credentials; on
- * disconnect/error, stop polling. Mirrors `_pollStatus`.
+ * connecting→connected edge, switch to slow polling; while connected, persist
+ * credentials; on disconnect/error, stop polling. Mirrors `_pollStatus`.
  */
 function pollStatus(
   get: StoreApi<ConnectionState>['getState'],
@@ -328,11 +342,11 @@ function pollStatus(
   set({ status: newStatus, secondsSinceActivity: activity });
 
   if (newStatus.kind === 'connected' && oldStatus.kind !== 'connected') {
-    // Connected edge: slow down polling and capture the credentials.
+    // Connected edge: slow down polling.
     set({ hasConnected: true, connectingSince: null });
     startPolling(get, set, /* fast */ false);
-    persistCredentials(get, set);
   }
+  if (newStatus.kind === 'connected') persistCredentials(get, set);
 
   if (
     isAttempting(newStatus) &&
@@ -498,6 +512,9 @@ export const useConnectionStore: UseBoundStore<StoreApi<ConnectionState>> =
         // the session alive; reconnects pause only without the service.
         native.setAppInBackground(true);
         if (!deps().service.isRunning()) native.onAppBackground();
+        // The poll stops here and the engine applies no refresh from now on:
+        // save one it applied since the last tick.
+        if (get().status.kind === 'connected') persistCredentials(get, set);
         return;
       }
       // Resume state fetches on any return to active: iOS may go background →

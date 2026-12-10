@@ -46,7 +46,7 @@ use crate::client::manager::ConnectionManager;
 
 pub use types::{
     CellData, ConnectionStatus, CursorShape, CursorState, FolderInfo, FullscreenInfo, ProjectInfo,
-    ScrollInfo, SelectionBounds, ServiceInfo, TerminalActivity, TrafficInfo,
+    SavedToken, ScrollInfo, SelectionBounds, ServiceInfo, TerminalActivity, TrafficInfo,
 };
 pub use usage::{
     ExtraUsageInfo, PoolAccountInfo, PoolAmountInfo, PoolInfo, PoolNonstopInfo, PoolPaceInfo,
@@ -121,6 +121,9 @@ pub fn reconnect_now(conn_id: String) {
 ///
 /// Existing pins are enforced immediately; first-use connections capture and
 /// report their fingerprint through the normal connection events.
+///
+/// `token_obtained_at` is the saved token's [`SavedToken::obtained_at`]; `None`
+/// (unknown age) makes the engine refresh the token once connected.
 #[uniffi::export]
 pub fn connect(
     host: String,
@@ -128,9 +131,17 @@ pub fn connect(
     saved_token: Option<String>,
     tls: bool,
     pinned_cert_fingerprint: Option<String>,
+    token_obtained_at: Option<i64>,
 ) -> String {
     let mgr = ConnectionManager::get();
-    let conn_id = mgr.add_connection(&host, port, saved_token, tls, pinned_cert_fingerprint);
+    let conn_id = mgr.add_connection(
+        &host,
+        port,
+        saved_token,
+        token_obtained_at,
+        tls,
+        pinned_cert_fingerprint,
+    );
     mgr.connect(&conn_id);
     conn_id
 }
@@ -139,6 +150,17 @@ pub fn connect(
 #[uniffi::export]
 pub fn get_token(conn_id: String) -> Option<String> {
     ConnectionManager::get().get_token(&conn_id)
+}
+
+/// The current token and when it was obtained, read together (if paired).
+/// Persist both and pass the age back to [`connect`]: the engine refreshes a
+/// token through `/v1/refresh` once it is a few days old, and one of unknown
+/// age at once.
+#[uniffi::export]
+pub fn get_saved_token(conn_id: String) -> Option<SavedToken> {
+    ConnectionManager::get()
+        .get_saved_token(&conn_id)
+        .map(|(token, obtained_at)| SavedToken { token, obtained_at })
 }
 
 /// Get the server certificate fingerprint this connection is pinned to.
