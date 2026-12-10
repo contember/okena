@@ -463,7 +463,9 @@ fn search_content_grep(
             file_matches.truncate(reserved);
 
             // A file that is not UTF-8 throughout keeps its matches, without context.
-            if let Ok(content) = std::str::from_utf8(&bytes) {
+            if context_lines > 0
+                && let Ok(content) = std::str::from_utf8(&bytes)
+            {
                 add_context_lines(&mut file_matches, content, context_lines);
             }
 
@@ -1024,5 +1026,27 @@ mod tests {
         assert_eq!(found.match_ranges, vec![4..10, 15..21]);
         assert_eq!(found.context_before, vec![(1, "before".to_string())]);
         assert_eq!(found.context_after, vec![(3, "after".to_string())]);
+    }
+
+    #[test]
+    fn grep_keeps_matches_of_a_file_with_invalid_utf8_elsewhere_without_context() {
+        let dir = TempDir::new();
+        fs::write(dir.path.join("mixed.txt"), b"before\nneedle\n\xff after\n").unwrap();
+        let cancelled = AtomicBool::new(false);
+        let config = ContentSearchConfig {
+            context_lines: 1,
+            ..ContentSearchConfig::default()
+        };
+        let mut results = Vec::new();
+
+        search_content(&dir.path, "needle", &config, &cancelled, &mut |result| {
+            results.push(result)
+        })
+        .unwrap();
+
+        let found = &results[0].matches[0];
+        assert_eq!(found.line_number, 2);
+        assert!(found.context_before.is_empty());
+        assert!(found.context_after.is_empty());
     }
 }
