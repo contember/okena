@@ -215,12 +215,14 @@ or not. If not, the prompt is taken back when no poll took it yet, typed into
 the pane (`pty`, or `queued`), and the channel is skipped until the next
 `SessionStart`. A session that ends, or another that takes the pane, while
 the request waits ends it with `409`; nothing is typed, though a `claude` that
-already took the prompt from the channel may still run it. A channel prompt of
-the same session submitted meanwhile as other text counts as delivered. Until the channel has
-confirmed a prompt, a busy `claude` gets `queued`, or the channel when nothing
-can be typed into the pane (see Limitations); after a daemon restart, before
-the first hook, a `claude` the daemon sees busy gets `409`. A hook later than 5 s means the
-prompt arrived twice; the daemon logs it.
+already took the prompt from the channel may still run it. Until the channel
+has confirmed a prompt, a busy `claude` gets `queued`, or the channel when
+nothing can be typed into the pane (see Limitations); after a daemon restart,
+before the first hook, a `claude` the daemon sees busy gets `409`. The prompt
+arrives twice when its hook comes later than 5 s (the daemon logs it) or
+reports other text than was sent. Before the first hook of a pane, the
+check cannot tell a delayed submit of an ended session from a resumed one, and
+takes it.
 
 `400` means an empty prompt or one over 64 KiB. `409` means the prompt cannot
 be delivered: no `claude` runs in the pane, Claude is busy and no `Stop` hook

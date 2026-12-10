@@ -195,6 +195,9 @@ impl TerminalState {
             self.transcript_path = input.transcript_path.clone();
             self.session_ended = false;
         }
+        if let Some(session) = &self.session_id {
+            self.channel.bind_check(session);
+        }
     }
 
     /// A connected `claude`: hooks reported, or the channel server is polling.
@@ -594,9 +597,6 @@ impl ClaudeRemoteHub {
             }
             let had_session = terminal.has_session(Instant::now());
             terminal.record_hook(&input);
-            if let Some(session) = terminal.session_id.clone() {
-                terminal.channel.bind_check(&session);
-            }
             match input.event {
                 // Compaction continues the same conversation mid-turn.
                 HookEvent::SessionStart if input.source.as_deref() == Some("compact") => {}
@@ -1092,25 +1092,31 @@ impl ClaudeRemoteHub {
             Ok(Err(_)) => return Err(ClaudeRemoteError::NoClaudeSession),
             Err(_elapsed) => {}
         }
-        let Some(session) = self.give_up_channel_check(terminal_id, generation) else {
-            // Confirmed or cancelled after the wait ran out.
-            return match confirmed.try_recv() {
-                Ok(()) => Ok(ApiClaudePromptDelivery::Channel),
-                Err(_) => Err(ClaudeRemoteError::NoClaudeSession),
-            };
-        };
-        log::warn!(
-            "claude remote: {terminal_id} did not submit a channel prompt within {}s; typing it",
-            CHANNEL_CHECK_TIMEOUT.as_secs()
-        );
-        let info = self.terminal_info(terminal_id, true).await?;
+        // Probed while the check still stands, so a session change meanwhile
+        // cancels or binds it; giving up, the session check and claiming the
+        // pane then happen under one lock.
+        let info = self.terminal_info(terminal_id, true).await;
         let route = {
             let mut terminals = self.terminals.lock();
+            let given_up = terminals
+                .get_mut(terminal_id)
+                .and_then(|terminal| terminal.channel.give_up(generation));
+            let Some(session) = given_up else {
+                // Confirmed or cancelled after the wait ran out.
+                return match confirmed.try_recv() {
+                    Ok(()) => Ok(ApiClaudePromptDelivery::Channel),
+                    Err(_) => Err(ClaudeRemoteError::NoClaudeSession),
+                };
+            };
+            let info = info?;
             let terminal = terminals.entry(terminal_id.to_string()).or_default();
-            // The session may have changed while the pane was probed.
             if session.is_some() && live_session_id(Some(terminal), &info) != session.as_deref() {
                 return Err(ClaudeRemoteError::NoClaudeSession);
             }
+            log::warn!(
+                "claude remote: {terminal_id} did not submit a channel prompt within {}s; typing it",
+                CHANNEL_CHECK_TIMEOUT.as_secs()
+            );
             terminal.route_to_pty(&info, text, generation, Instant::now())?
         };
         self.deliver_by_pty(terminal_id, route, generation).await
@@ -1129,14 +1135,6 @@ impl ClaudeRemoteHub {
             .await
             .map_err(|error| ClaudeRemoteError::Io(std::io::Error::other(error)))??;
         Ok(ApiClaudePromptDelivery::Pty)
-    }
-
-    /// See [`ChannelState::give_up`].
-    fn give_up_channel_check(&self, terminal_id: &str, generation: u64) -> Option<Option<String>> {
-        self.terminals
-            .lock()
-            .get_mut(terminal_id)
-            .and_then(|terminal| terminal.channel.give_up(generation))
     }
 
     /// Answer an open dialog with a remote client's decision.

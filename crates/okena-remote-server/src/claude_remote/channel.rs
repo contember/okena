@@ -176,18 +176,12 @@ impl ChannelState {
             return None;
         }
         let check = self.check.take()?;
-        let queued = self
+        self.delivery = Delivery::Ignored;
+        if let Some(index) = self
             .prompts
             .iter()
-            .position(|queued| *queued == check.prompt);
-        // A channel submit during the check, of text that did not match:
-        // claude took the polled prompt in some other form.
-        if self.delivery == Delivery::Confirmed && queued.is_none() {
-            let _ = check.confirmed.send(());
-            return None;
-        }
-        self.delivery = Delivery::Ignored;
-        if let Some(index) = queued {
+            .position(|queued| *queued == check.prompt)
+        {
             self.prompts.remove(index);
         }
         Some(check.session)
@@ -382,23 +376,6 @@ mod tests {
         channel.forget_delivery();
         assert_eq!(channel.delivery(), Delivery::Unverified);
         channel.mark_working();
-        assert_eq!(channel.delivery(), Delivery::Confirmed);
-    }
-
-    #[test]
-    fn a_polled_check_counts_as_taken_once_the_channel_worked_meanwhile() {
-        let now = Instant::now();
-        let mut channel = ChannelState::default();
-        let mut confirmed = channel.push_checked("line1\nline2".into(), 1, None, now);
-        let PollStart::Ready(_) = channel.begin_poll(1, now) else {
-            panic!("the prompt is queued");
-        };
-        // Its submit came back as other text.
-        channel.submitted("line1\r\nline2", None);
-        channel.mark_working();
-
-        assert_eq!(channel.give_up(1), None);
-        assert_eq!(confirmed.try_recv(), Ok(()));
         assert_eq!(channel.delivery(), Delivery::Confirmed);
     }
 
