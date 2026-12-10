@@ -125,13 +125,15 @@ printf '' > "$TEST_RELEASES"
 
 # resolve <name> <mode> <want status> <want output> <want source-gate calls>
 # <mode> is the workflow's event and catch_up input: schedule, catch-up
-# (dispatched with catch_up=true) or manual (dispatched with catch_up=false).
+# (dispatched with catch_up=true), manual (dispatched with catch_up=false) or
+# manual-no-input (dispatched without the input).
 resolve() {
   local name=$1 mode=$2 want_status=$3 want_output=$4 want_calls=$5 status got calls args
   case "$mode" in
     schedule) args=(schedule '') ;;
     catch-up) args=(workflow_dispatch true) ;;
     manual) args=(workflow_dispatch false) ;;
+    manual-no-input) args=(workflow_dispatch '') ;;
     *) args=("$mode" '') ;;
   esac
   : > "$GITHUB_OUTPUT"
@@ -158,6 +160,7 @@ TEST_SOURCE_DECISION='skip: main has no application changes since latest nightly
 resolve 'catch-up unchanged main skips' catch-up 0 'skip=true' 1
 resolve 'schedule unchanged main skips' schedule 0 'skip=true' 1
 resolve 'manual unchanged main still builds' manual 0 'skip=false' 0
+resolve 'dispatch without catch_up is manual' manual-no-input 0 'skip=false' 0
 TEST_SOURCE_STATUS=1
 resolve 'source error fails instead of skipping' schedule 1 '' 1
 TEST_SOURCE_STATUS=0
