@@ -2,9 +2,10 @@ name: Nightly
 
 # Builds the exact run-start main HEAD only after its push Build run is green.
 # Scheduled and post-stable-release runs skip unchanged application inputs since
-# the latest complete nightly. Manual dispatch can force a rebuild on another
-# day; immutable same-day tags still fail before packaging. The updater's Nightly
-# channel continues to offer main nightlies only.
+# the latest complete nightly, and skip a commit whose same-day tag exists.
+# Manual dispatch can force a rebuild on another day; an immutable same-day tag
+# fails it before packaging. The updater's Nightly channel continues to offer
+# main nightlies only.
 
 on:
   schedule:
@@ -42,7 +43,6 @@ jobs:
         with:
           sparse-checkout: |
             /scripts/nightly-gate.sh
-            /scripts/nightly-release-gate.sh
             /scripts/nightly-resolve.sh
             /scripts/nightly-source-gate.py
             /Cargo.toml
@@ -55,8 +55,9 @@ jobs:
           REPO: ${{ github.repository }}
           REF: ${{ github.ref }}
           SHA: ${{ github.sha }}
-          MODE: ${{ (github.event_name == 'schedule' || inputs.catch_up) && 'automatic' || 'manual' }}
-        run: bash scripts/nightly-resolve.sh "$REF" "$SHA" "$MODE"
+          EVENT: ${{ github.event_name }}
+          CATCH_UP: ${{ inputs.catch_up }}
+        run: bash scripts/nightly-resolve.sh "$REF" "$SHA" "$EVENT" "$CATCH_UP"
 
       - name: Identify the nightly build
         id: identity

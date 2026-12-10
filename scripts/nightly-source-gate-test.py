@@ -76,7 +76,7 @@ class SourceGateTest(unittest.TestCase):
         )
         self.git(
             "sparse-checkout", "set", "--no-cone", "--",
-            "/scripts/nightly-gate.sh", "/scripts/nightly-release-gate.sh", "/scripts/nightly-resolve.sh",
+            "/scripts/nightly-gate.sh", "/scripts/nightly-resolve.sh",
             "/scripts/nightly-source-gate.py", "/Cargo.toml", cwd=clone,
         )
         self.git("checkout", "--quiet", "main", cwd=clone)
