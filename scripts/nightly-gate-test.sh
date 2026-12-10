@@ -86,38 +86,6 @@ else
   echo "ok   missing sha rejected"
 fi
 
-# nightly-release-gate.sh <event> <tag> < existing tags of the same commit
-release_gate="$(dirname "$0")/nightly-release-gate.sh"
-today=nightly-20261130-aaaaaaa
-earlier=nightly-20261129-aaaaaaa
-
-# release <name> <event> <existing tags> <expected prefix>
-release() {
-  local name=$1 event=$2 tags=$3 want=$4 got status
-  got=$(printf '%s' "$tags" | "$release_gate" "$event" "$today")
-  status=$?
-  if [[ $status -eq 0 && "$got" == "$want"* ]]; then
-    echo "ok   $name"
-  else
-    echo "FAIL $name: want '$want…' and exit 0, got '$got' and exit $status"
-    failures=$((failures + 1))
-  fi
-}
-
-release "schedule, no nightly yet" schedule "" "build"
-release "schedule, nightly from an earlier day" schedule "$earlier" "skip: the commit already has a nightly: $earlier"
-release "schedule, nightly from today" schedule "$today" "skip: the commit already has a nightly: $today"
-release "dispatch, no nightly yet" workflow_dispatch "" "build"
-release "dispatch, nightly from an earlier day" workflow_dispatch "$earlier" "build"
-release "dispatch, today's tag taken" workflow_dispatch "$earlier"$'\n'"$today" "taken: $today is already published"
-
-if "$release_gate" schedule < /dev/null > /dev/null 2>&1; then
-  echo "FAIL release gate without a tag accepted"
-  failures=$((failures + 1))
-else
-  echo "ok   release gate without a tag rejected"
-fi
-
 # Exercise the real resolver with the GitHub API and source-comparison command
 # replaced at their process boundaries. Source comparisons have separate real-Git
 # CLI tests; these cases verify that the entry point uses their decisions safely.
@@ -155,11 +123,22 @@ export REPO=example/okena GITHUB_OUTPUT="$scratch/output"
 run 1 "$sha" main push completed success | runs > "$TEST_RUNS"
 printf '' > "$TEST_RELEASES"
 
+# resolve <name> <mode> <want status> <want output> <want source-gate calls>
+# <mode> is the workflow's event and catch_up input: schedule, catch-up
+# (dispatched with catch_up=true), manual (dispatched with catch_up=false) or
+# manual-no-input (dispatched without the input).
 resolve() {
-  local name=$1 mode=$2 want_status=$3 want_output=$4 want_calls=$5 status got calls
+  local name=$1 mode=$2 want_status=$3 want_output=$4 want_calls=$5 status got calls args
+  case "$mode" in
+    schedule) args=(schedule '') ;;
+    catch-up) args=(workflow_dispatch true) ;;
+    manual) args=(workflow_dispatch false) ;;
+    manual-no-input) args=(workflow_dispatch '') ;;
+    *) args=("$mode" '') ;;
+  esac
   : > "$GITHUB_OUTPUT"
   : > "$TEST_SOURCE_CALLS"
-  (cd "$scratch" && PATH="$scratch/bin:$PATH" bash "$resolver" "$main" "$sha" "$mode") > "$scratch/log" 2>&1
+  (cd "$scratch" && PATH="$scratch/bin:$PATH" bash "$resolver" "$main" "$sha" "${args[@]}") > "$scratch/log" 2>&1
   status=$?
   got=$(cat "$GITHUB_OUTPUT")
   if [[ "$want_output" == skip=false ]]; then
@@ -174,27 +153,34 @@ resolve() {
     failures=$((failures + 1))
   fi
 }
-resolve 'catch-up, changed main builds' automatic 0 'skip=false' 1
+resolve 'catch-up, changed main builds' catch-up 0 'skip=false' 1
+resolve 'schedule, changed main builds' schedule 0 'skip=false' 1
 resolve 'manual force bypasses source gate' manual 0 'skip=false' 0
 TEST_SOURCE_DECISION='skip: main has no application changes since latest nightly'
-resolve 'automatic unchanged main skips' automatic 0 'skip=true' 1
+resolve 'catch-up unchanged main skips' catch-up 0 'skip=true' 1
+resolve 'schedule unchanged main skips' schedule 0 'skip=true' 1
 resolve 'manual unchanged main still builds' manual 0 'skip=false' 0
+resolve 'dispatch without catch_up is manual' manual-no-input 0 'skip=false' 0
 TEST_SOURCE_STATUS=1
-resolve 'source error fails instead of skipping' automatic 1 '' 1
+resolve 'source error fails instead of skipping' schedule 1 '' 1
 TEST_SOURCE_STATUS=0
 TEST_SOURCE_DECISION=unexpected
-resolve 'unknown source result fails' automatic 1 '' 1
+resolve 'unknown source result fails' schedule 1 '' 1
 TEST_SOURCE_DECISION=build
+resolve 'unknown event fails' push 2 '' 0
 printf '{"tag_name":"nightly-%s-aaaaaaa"}\n' "$TEST_DATE" > "$TEST_RELEASES"
-resolve 'same-day collision fails before packaging' automatic 1 '' 1
-resolve 'manual same-day collision also fails' manual 1 '' 0
+resolve 'schedule, same-day tag taken skips quietly' schedule 0 'skip=true' 1
+resolve 'catch-up, same-day tag taken skips quietly' catch-up 0 'skip=true' 1
+resolve 'manual same-day collision fails before packaging' manual 1 '' 0
+printf '{"tag_name":"nightly-20261208-aaaaaaa"}\n' > "$TEST_RELEASES"
+resolve 'manual rebuild of a nightly from another day builds' manual 0 'skip=false' 0
 printf '' > "$TEST_RELEASES"
 run 2 "$sha" main push in_progress '' | runs > "$TEST_RUNS"
-resolve 'catch-up waits for green exact main' automatic 0 'skip=true' 0
+resolve 'catch-up waits for green exact main' catch-up 0 'skip=true' 0
 run 2 "$sha" main push completed failure | runs > "$TEST_RUNS"
-resolve 'catch-up never builds failed main' automatic 0 'skip=true' 0
+resolve 'catch-up never builds failed main' catch-up 0 'skip=true' 0
 run 2 "$other" main push completed success | runs > "$TEST_RUNS"
-resolve 'green release or older main cannot authorize another SHA' automatic 0 'skip=true' 0
+resolve 'green release or older main cannot authorize another SHA' catch-up 0 'skip=true' 0
 
 # The release hook runs from default-branch code, including for a tag whose
 # older Build workflow does not contain any catch-up implementation.

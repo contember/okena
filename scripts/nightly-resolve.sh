@@ -1,17 +1,27 @@
 #!/usr/bin/env bash
-# Resolve a nightly of the exact run-start main commit. Both scheduled and
-# post-release runs compare application inputs; a manual run can force a rebuild.
+# Resolve a nightly of the exact run-start main commit. Scheduled and
+# post-release (catch-up) runs are automatic: they compare application inputs
+# and skip quietly when there is nothing to publish. A plain manual dispatch
+# forces a rebuild and fails loudly when it cannot publish.
 # Requires REPO and GITHUB_OUTPUT, and the gh CLI's normal authentication.
-# Usage: bash scripts/nightly-resolve.sh <ref> <sha> <automatic|manual>
+# Usage: bash scripts/nightly-resolve.sh <ref> <sha> <event> <catch_up>
 set -euo pipefail
 
-if [[ $# -ne 3 || ( "$3" != automatic && "$3" != manual ) ]]; then
-  echo 'usage: nightly-resolve.sh <ref> <sha> <automatic|manual>' >&2
+if [[ $# -ne 4 ]]; then
+  echo 'usage: nightly-resolve.sh <ref> <sha> <event> <catch_up>' >&2
   exit 2
 fi
 ref=$1
 sha=$2
-mode=$3
+case "$3:$4" in
+  schedule:*) mode=automatic ;;
+  workflow_dispatch:true) mode=automatic ;;
+  workflow_dispatch:false | workflow_dispatch:) mode=manual ;;
+  *)
+    echo "nightly-resolve.sh: unexpected event '$3' with catch_up '$4'" >&2
+    exit 2
+    ;;
+esac
 script_dir=$(dirname "$0")
 
 skip() {
@@ -39,15 +49,16 @@ if [[ "$mode" == automatic ]]; then
   fi
 fi
 
-# Source comparison handles automatic deduplication. Reuse the release gate
-# solely for immutable tag collisions, including incomplete releases.
-# shellcheck disable=SC2016
-jq -r --arg suffix "-${sha:0:7}" \
-  'select(.tag_name | startswith("nightly-") and endswith($suffix)) | .tag_name' \
-  releases.jsonl > existing.txt
-decision=$("$script_dir/nightly-release-gate.sh" workflow_dispatch "$tag" < existing.txt)
-if [[ "$decision" != build ]]; then
-  echo "::error::${decision#taken: }"
+# Release tags are immutable, so publishing today's tag again would fail after
+# the build. An automatic run reaches this when today's nightly of this commit
+# is incomplete or main went back to it; there is nothing it can publish today.
+taken=$(jq -r --arg tag "$tag" 'select(.tag_name == $tag) | .tag_name' releases.jsonl)
+if [[ -n "$taken" ]]; then
+  if [[ "$mode" == automatic ]]; then
+    skip "skip: $tag is already published"
+    exit 0
+  fi
+  echo "::error::$tag is already published; delete that release to rebuild it today"
   exit 1
 fi
 echo 'skip=false' >> "$GITHUB_OUTPUT"
