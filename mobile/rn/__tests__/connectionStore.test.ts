@@ -21,6 +21,7 @@ describe('connectSavedServer', () => {
       'saved-token',
       true,
       'sha256:certificate-pin',
+      undefined,
     );
   });
 
@@ -39,6 +40,7 @@ describe('connectSavedServer', () => {
       19100,
       undefined,
       false,
+      undefined,
       undefined,
     );
   });

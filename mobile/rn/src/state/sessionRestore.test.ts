@@ -53,8 +53,7 @@ function stubNative(connect: jest.Mock): ConnectionNative {
   return {
     initApp: () => {},
     connect,
-    getToken: () => 'tok',
-    getTokenObtainedAt: () => undefined,
+    getSavedToken: () => ({ token: 'tok' }),
     getCertFingerprint: () => 'fp',
     canReportCertFingerprint: () => true,
     pair: () => Promise.resolve(),

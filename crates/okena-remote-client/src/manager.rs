@@ -1364,7 +1364,7 @@ impl RemoteConnectionManager {
                 for config in configs {
                     let event_tx = event_tx.clone();
                     runtime.spawn(async move {
-                        try_refresh_token(&config, &event_tx).await;
+                        let _ = try_refresh_token(&config, &event_tx).await;
                     });
                 }
             }

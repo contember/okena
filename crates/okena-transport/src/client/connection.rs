@@ -2750,14 +2750,15 @@ impl<H: ConnectionHandler> Drop for RemoteClient<H> {
 }
 
 /// Refresh a token older than [`TOKEN_REFRESH_AGE_SECS`], or of unknown age.
-/// On success, sends a `TokenRefreshed` event. On failure, logs a warning.
+/// On success, sends a `TokenRefreshed` event and returns true. On failure,
+/// logs a warning.
 pub async fn try_refresh_token(
     config: &RemoteConnectionConfig,
     event_tx: &async_channel::Sender<ConnectionEvent>,
-) {
+) -> bool {
     let token = match &config.saved_token {
         Some(t) => t,
-        None => return,
+        None => return false,
     };
 
     // Check token age
@@ -2767,7 +2768,7 @@ pub async fn try_refresh_token(
             .unwrap_or_default()
             .as_secs() as i64;
         if now - obtained_at < TOKEN_REFRESH_AGE_SECS {
-            return; // Token is still fresh
+            return false; // Token is still fresh
         }
     }
     // If token_obtained_at is None, attempt refresh (legacy token without timestamp)
@@ -2787,7 +2788,7 @@ pub async fn try_refresh_token(
         Ok(client) => client,
         Err(error) => {
             log::warn!("Token refresh client initialisation failed: {error}");
-            return;
+            return false;
         }
     };
 
@@ -2808,12 +2809,13 @@ pub async fn try_refresh_token(
             match resp.json::<RefreshResp>().await {
                 Ok(refresh_resp) => {
                     log::info!("Token refreshed for {}", config.display_endpoint());
-                    let _ = event_tx
+                    event_tx
                         .send(ConnectionEvent::TokenRefreshed {
                             connection_id: config.id.clone(),
                             token: refresh_resp.token,
                         })
-                        .await;
+                        .await
+                        .is_ok()
                 }
                 Err(e) => {
                     log::warn!(
@@ -2822,6 +2824,7 @@ pub async fn try_refresh_token(
                         config.port,
                         e
                     );
+                    false
                 }
             }
         }
@@ -2832,6 +2835,7 @@ pub async fn try_refresh_token(
                 config.port,
                 resp.status()
             );
+            false
         }
         Err(e) => {
             log::warn!(
@@ -2840,6 +2844,7 @@ pub async fn try_refresh_token(
                 config.port,
                 e
             );
+            false
         }
     }
 }

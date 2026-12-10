@@ -52,6 +52,14 @@ impl From<NativeConnectionStatus> for ConnectionStatus {
     }
 }
 
+/// A connection's auth token and when it was obtained.
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct SavedToken {
+    pub token: String,
+    /// Unix seconds; `None` for a token saved before its age was recorded.
+    pub obtained_at: Option<i64>,
+}
+
 /// A single terminal grid cell (flat, FFI-friendly).
 #[derive(Debug, Clone, uniffi::Record)]
 pub struct CellData {

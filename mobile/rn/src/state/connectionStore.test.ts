@@ -32,8 +32,7 @@ function stubNative(
   return {
     initApp: () => {},
     connect: () => 'conn-1',
-    getToken: () => undefined,
-    getTokenObtainedAt: () => undefined,
+    getSavedToken: () => undefined,
     getCertFingerprint: () => undefined,
     canReportCertFingerprint: () => true,
     pair: () => Promise.resolve(),
@@ -247,7 +246,7 @@ describe('connection lifecycle', () => {
           { kind: 'connecting' },
           { kind: 'connected' },
         ]),
-        getToken: () => 'fresh-token',
+        getSavedToken: () => ({ token: 'fresh-token' }),
         getCertFingerprint: () => 'fp-abc',
       }),
     );
@@ -283,7 +282,7 @@ describe('connection lifecycle', () => {
           { kind: 'connecting' },
           { kind: 'connected' },
         ]),
-        getToken: () => 'fresh-token',
+        getSavedToken: () => ({ token: 'fresh-token' }),
         getCertFingerprint: () => 'fp-abc',
       }),
     );
@@ -310,7 +309,7 @@ describe('connection lifecycle', () => {
           { kind: 'connecting' },
           { kind: 'connected' },
         ]),
-        getToken: () => 'saved-token',
+        getSavedToken: () => ({ token: 'saved-token' }),
         canReportCertFingerprint: () => false,
         getCertFingerprint: () => {
           throw new Error('a stale binding has no getCertFingerprint');
@@ -342,8 +341,7 @@ describe('connection lifecycle', () => {
     const persistence = setup(
       stubNative({
         connectionStatus: () => ({ kind: 'connected' }),
-        getToken: () => token,
-        getTokenObtainedAt: () => obtainedAt,
+        getSavedToken: () => ({ token, obtainedAt }),
         getCertFingerprint: () => 'fp-abc',
       }),
     );
@@ -380,8 +378,7 @@ describe('connection lifecycle', () => {
           { kind: 'connecting' },
           { kind: 'connected' },
         ]),
-        getToken: () => 'paired-token',
-        getTokenObtainedAt: () => undefined,
+        getSavedToken: () => ({ token: 'paired-token' }),
         getCertFingerprint: () => 'fp-abc',
       }),
     );

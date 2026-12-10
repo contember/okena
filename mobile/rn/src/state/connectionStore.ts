@@ -59,8 +59,7 @@ export type ConnectionNative = Pick<
   OkenaNative,
   | 'initApp'
   | 'connect'
-  | 'getToken'
-  | 'getTokenObtainedAt'
+  | 'getSavedToken'
   | 'getCertFingerprint'
   | 'canReportCertFingerprint'
   | 'pair'
@@ -288,10 +287,10 @@ function persistCredentials(
   const fingerprint = native.canReportCertFingerprint()
     ? native.getCertFingerprint(connId)
     : undefined;
-  const token = native.getToken(connId);
+  const saved = native.getSavedToken(connId);
   const updated: SavedServer = {
     ...withSavedServer(activeServer, {
-      token,
+      token: saved?.token,
       fingerprint,
       // A fingerprint can only come from a TLS handshake, so store the upgrade
       // with it — otherwise the next connect may still fall back to plaintext.
@@ -299,10 +298,12 @@ function persistCredentials(
     }),
     // Never pair a new token with the age of the one it replaced.
     tokenObtainedAt:
-      native.getTokenObtainedAt(connId) ??
-      (token === undefined || token === activeServer.token
+      saved === undefined
         ? activeServer.tokenObtainedAt
-        : undefined),
+        : (saved.obtainedAt ??
+          (saved.token === activeServer.token
+            ? activeServer.tokenObtainedAt
+            : undefined)),
   };
   if (
     updated.token === activeServer.token &&
