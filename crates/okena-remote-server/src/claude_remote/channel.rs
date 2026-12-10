@@ -16,6 +16,26 @@ pub(super) struct ChannelState {
     /// The outstanding poll, if any. A newer poll finishes an older one.
     waiter: Option<ChannelWaiter>,
     last_poll_end: Option<Instant>,
+    delivery: Delivery,
+    /// The prompt pushed to learn [`Delivery`], until `claude` submits it or
+    /// the hub gives up on it.
+    check: Option<DeliveryCheck>,
+}
+
+/// Whether the `claude` behind the channel acts on what it is handed. One
+/// without a claude.ai login, or without the development-channels flag, takes
+/// the prompts and drops them.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum Delivery {
+    #[default]
+    Unverified,
+    Confirmed,
+    Ignored,
+}
+
+struct DeliveryCheck {
+    generation: u64,
+    confirmed: oneshot::Sender<()>,
 }
 
 struct ChannelWaiter {
@@ -86,6 +106,64 @@ impl ChannelState {
 
     pub fn clear_prompts(&mut self) {
         self.prompts.clear();
+    }
+
+    pub fn delivery(&self) -> Delivery {
+        self.delivery
+    }
+
+    /// A check is waiting for `claude` to submit its prompt.
+    pub fn checking(&self) -> bool {
+        self.check.is_some()
+    }
+
+    /// [`push`](Self::push) `prompt` to learn whether `claude` acts on the
+    /// channel. The receiver resolves when [`confirm`](Self::confirm) runs.
+    pub fn push_checked(
+        &mut self,
+        prompt: String,
+        generation: u64,
+        now: Instant,
+    ) -> oneshot::Receiver<()> {
+        let (confirmed, receive) = oneshot::channel();
+        self.check = Some(DeliveryCheck {
+            generation,
+            confirmed,
+        });
+        self.push(prompt, now);
+        receive
+    }
+
+    /// `claude` submitted a prompt it got through the channel.
+    pub fn confirm(&mut self) {
+        self.delivery = Delivery::Confirmed;
+        if let Some(check) = self.check.take() {
+            let _ = check.confirmed.send(());
+        }
+    }
+
+    /// The check `generation` ran out: the channel is ignored, and `prompt`
+    /// is taken back if no poll took it yet. False when the check is no
+    /// longer this one's, as [`confirm`](Self::confirm) ended it.
+    pub fn give_up(&mut self, generation: u64, prompt: &str) -> bool {
+        if !self
+            .check
+            .as_ref()
+            .is_some_and(|check| check.generation == generation)
+        {
+            return false;
+        }
+        self.check = None;
+        self.delivery = Delivery::Ignored;
+        if let Some(index) = self.prompts.iter().position(|queued| queued == prompt) {
+            self.prompts.remove(index);
+        }
+        true
+    }
+
+    /// Another `claude` may run behind the channel now.
+    pub fn forget_delivery(&mut self) {
+        self.delivery = Delivery::Unverified;
     }
 
     pub fn queued(&self) -> usize {
@@ -174,6 +252,45 @@ mod tests {
         channel.end_poll(1, now);
         channel.push("x".into(), now);
         assert_eq!(newer.try_recv().expect("woken"), vec!["x".to_string()]);
+    }
+
+    #[test]
+    fn a_confirmed_check_marks_the_channel_working() {
+        let now = Instant::now();
+        let mut channel = ChannelState::default();
+        let mut confirmed = channel.push_checked("hello".into(), 1, now);
+        assert!(channel.checking());
+        assert_eq!(channel.delivery(), Delivery::Unverified);
+
+        channel.confirm();
+
+        assert_eq!(confirmed.try_recv(), Ok(()));
+        assert!(!channel.checking());
+        assert_eq!(channel.delivery(), Delivery::Confirmed);
+        // Confirmed already: giving up no longer applies.
+        assert!(!channel.give_up(1, "hello"));
+        assert_eq!(channel.delivery(), Delivery::Confirmed);
+    }
+
+    #[test]
+    fn giving_up_takes_back_an_unpolled_prompt() {
+        let now = Instant::now();
+        let mut channel = ChannelState::default();
+        channel.push("earlier".into(), now);
+        let _confirmed = channel.push_checked("hello".into(), 7, now);
+
+        assert!(!channel.give_up(6, "hello"));
+        assert!(channel.give_up(7, "hello"));
+
+        assert_eq!(channel.delivery(), Delivery::Ignored);
+        assert!(!channel.checking());
+        let PollStart::Ready(prompts) = channel.begin_poll(1, now) else {
+            panic!("the earlier prompt is still queued");
+        };
+        assert_eq!(prompts, vec!["earlier".to_string()]);
+
+        channel.forget_delivery();
+        assert_eq!(channel.delivery(), Delivery::Unverified);
     }
 
     #[test]

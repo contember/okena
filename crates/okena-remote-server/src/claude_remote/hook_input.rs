@@ -61,6 +61,8 @@ struct RawHookInput {
     agent_id: Option<String>,
     #[serde(default)]
     agent_type: Option<String>,
+    #[serde(default)]
+    prompt: Option<String>,
 }
 
 #[derive(Debug)]
@@ -81,6 +83,22 @@ pub(super) struct HookInput {
     /// [`is_valid_agent_id`]: clients build a file name from it.
     pub agent_id: Option<String>,
     pub agent_type: Option<String>,
+    /// A `UserPromptSubmit` of a prompt Okena's channel handed to `claude`.
+    pub from_okena_channel: bool,
+}
+
+/// The name of Okena's channel server (`okena claude-remote channel`), which
+/// Claude puts in the `<channel source="…">` wrapper of what it delivers.
+const CHANNEL_SOURCE: &str = "okena-remote";
+
+/// `<channel source="okena-remote" …>…</channel>`, as Claude submits a prompt
+/// that came through Okena's channel.
+fn is_okena_channel_prompt(prompt: &str) -> bool {
+    prompt
+        .trim_start()
+        .strip_prefix("<channel ")
+        .and_then(|rest| rest.split_once('>'))
+        .is_some_and(|(attributes, _)| attributes.contains(&format!("source=\"{CHANNEL_SOURCE}\"")))
 }
 
 /// Claude's subagent ids are short hex strings; anything else is refused.
@@ -107,6 +125,8 @@ impl HookInput {
             source: raw.source,
             agent_id: raw.agent_id.filter(|agent_id| is_valid_agent_id(agent_id)),
             agent_type: raw.agent_type,
+            from_okena_channel: raw.hook_event_name == "UserPromptSubmit"
+                && raw.prompt.as_deref().is_some_and(is_okena_channel_prompt),
         })
     }
 }
@@ -140,6 +160,37 @@ mod tests {
         assert_eq!(input.tool_name.as_deref(), Some("Bash"));
         assert_eq!(input.tool_input, json!({"command": "ls"}));
         assert_eq!(input.permission_suggestions.len(), 1);
+    }
+
+    #[test]
+    fn tells_a_prompt_from_okenas_channel() {
+        let submit = |prompt: &str| {
+            HookInput::parse(&json!({
+                "hook_event_name": "UserPromptSubmit",
+                "session_id": "s1",
+                "prompt": prompt
+            }))
+            .expect("valid input")
+            .from_okena_channel
+        };
+        assert!(submit(
+            "<channel source=\"okena-remote\">\nhello\n</channel>"
+        ));
+        assert!(submit(
+            "<channel source=\"okena-remote\" ts=\"1\">\nhello\n</channel>"
+        ));
+        assert!(!submit("hello"));
+        assert!(!submit(
+            "<channel source=\"other\">\nsource=\"okena-remote\"\n</channel>"
+        ));
+        assert!(!submit("say <channel source=\"okena-remote\">"));
+
+        let stop = HookInput::parse(&json!({
+            "hook_event_name": "Stop",
+            "prompt": "<channel source=\"okena-remote\">\nhello\n</channel>"
+        }))
+        .expect("valid input");
+        assert!(!stop.from_okena_channel);
     }
 
     #[test]
