@@ -407,6 +407,10 @@ export interface OkenaNative {
    * Open a connection to a remote server, returning its conn id. If a saved
    * token is supplied, pairing is skipped. (sync — just registers + kicks off
    * the connect; status is then polled via `connectionStatus`.)
+   *
+   * `tokenObtainedAt` is the saved token's {@link getTokenObtainedAt}. The
+   * engine refreshes the token through `/v1/refresh` once it is a few days
+   * old, and one of unknown age (`undefined`) right after connecting.
    */
   connect(
     host: string,
@@ -414,10 +418,18 @@ export interface OkenaNative {
     savedToken: string | undefined,
     tls: boolean,
     pinnedCertFingerprint: string | undefined,
+    tokenObtainedAt: number | undefined,
   ): ConnId;
 
   /** Current auth token for a connection, if paired. */
   getToken(connId: ConnId): string | undefined;
+
+  /**
+   * When the current token was obtained or last refreshed (Unix seconds), if
+   * known. Persist it with the token. `undefined` on a binding built before
+   * token refresh.
+   */
+  getTokenObtainedAt(connId: ConnId): number | undefined;
 
   /**
    * The server certificate fingerprint this connection is pinned to, if any.
@@ -1035,6 +1047,29 @@ export function getOkenaNative(): OkenaNative {
       canReconnectNow: () => typeof gen.reconnectNow === 'function',
       getCertFingerprint: (connId: ConnId) =>
         pinsReadable ? gen.getCertFingerprint(connId) : undefined,
+      // The binding takes and returns the age as an i64 (`bigint`). One built
+      // before token refresh ignores the extra argument.
+      connect: (
+        host: string,
+        port: number,
+        savedToken: string | undefined,
+        tls: boolean,
+        pinnedCertFingerprint: string | undefined,
+        tokenObtainedAt: number | undefined,
+      ) =>
+        gen.connect(
+          host,
+          port,
+          savedToken,
+          tls,
+          pinnedCertFingerprint,
+          tokenObtainedAt === undefined ? undefined : BigInt(tokenObtainedAt),
+        ),
+      getTokenObtainedAt: (connId: ConnId) => {
+        if (typeof gen.getTokenObtainedAt !== 'function') return undefined;
+        const obtainedAt = gen.getTokenObtainedAt(connId) as bigint | undefined;
+        return obtainedAt === undefined ? undefined : Number(obtainedAt);
+      },
     } as OkenaNative;
   } catch (e) {
     throw new Error(

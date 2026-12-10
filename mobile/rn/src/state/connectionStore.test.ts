@@ -33,6 +33,7 @@ function stubNative(
     initApp: () => {},
     connect: () => 'conn-1',
     getToken: () => undefined,
+    getTokenObtainedAt: () => undefined,
     getCertFingerprint: () => undefined,
     canReportCertFingerprint: () => true,
     pair: () => Promise.resolve(),
@@ -88,6 +89,7 @@ describe('connectSavedServer', () => {
       undefined,
       true,
       undefined,
+      undefined,
     );
   });
 
@@ -107,6 +109,7 @@ describe('connectSavedServer', () => {
       undefined,
       false,
       undefined,
+      undefined,
     );
   });
 
@@ -125,6 +128,7 @@ describe('connectSavedServer', () => {
       19100,
       'saved-token',
       true,
+      undefined,
       undefined,
     );
   });
@@ -146,6 +150,40 @@ describe('connectSavedServer', () => {
       'saved-token',
       true,
       'fp-abc',
+      undefined,
+    );
+  });
+});
+
+describe('connectSavedServer token age', () => {
+  it('passes the saved token age with a trusted token only', () => {
+    const connect = jest.fn(() => 'conn-1');
+    const saved = {
+      host: 'okena.lan',
+      port: 19100,
+      token: 'saved-token',
+      tokenObtainedAt: 1_700_000_000,
+      tls: true,
+    };
+
+    connectSavedServer({ connect }, createSavedServer({ ...saved, fingerprint: 'fp' }));
+    expect(connect).toHaveBeenLastCalledWith(
+      'okena.lan',
+      19100,
+      'saved-token',
+      true,
+      'fp',
+      1_700_000_000,
+    );
+
+    connectSavedServer({ connect }, createSavedServer(saved));
+    expect(connect).toHaveBeenLastCalledWith(
+      'okena.lan',
+      19100,
+      undefined,
+      true,
+      undefined,
+      undefined,
     );
   });
 });
@@ -283,6 +321,73 @@ describe('connection lifecycle', () => {
     expect(await persistedServers(persistence)).toEqual([
       expect.objectContaining({ token: 'saved-token', fingerprint: undefined }),
     ]);
+  });
+
+  it('persists a token the engine refreshed mid-session with its new age', async () => {
+    let token = 'saved-token';
+    let obtainedAt = 1_700_000_000;
+    const persistence = setup(
+      stubNative({
+        connectionStatus: () => ({ kind: 'connected' }),
+        getToken: () => token,
+        getTokenObtainedAt: () => obtainedAt,
+        getCertFingerprint: () => 'fp-abc',
+      }),
+    );
+    const server = createSavedServer({
+      host: 'okena.lan',
+      port: 19100,
+      token: 'saved-token',
+      tokenObtainedAt: 1_700_000_000,
+      tls: true,
+      fingerprint: 'fp-abc',
+    });
+    const store = useConnectionStore.getState();
+    store.addServer(server);
+    store.connectTo(server);
+    jest.advanceTimersByTime(FAST_POLL_MS);
+
+    // The engine's `/v1/refresh` lands while the session stays connected.
+    token = 'refreshed-token';
+    obtainedAt = 1_700_300_000;
+    jest.advanceTimersByTime(SLOW_POLL_MS);
+
+    expect(await persistedServers(persistence)).toEqual([
+      expect.objectContaining({
+        token: 'refreshed-token',
+        tokenObtainedAt: 1_700_300_000,
+      }),
+    ]);
+  });
+
+  it('never keeps the old token age for a new token of unknown age', async () => {
+    const persistence = setup(
+      stubNative({
+        connectionStatus: scriptedStatus([
+          { kind: 'connecting' },
+          { kind: 'connected' },
+        ]),
+        getToken: () => 'paired-token',
+        getTokenObtainedAt: () => undefined,
+        getCertFingerprint: () => 'fp-abc',
+      }),
+    );
+    const server = createSavedServer({
+      host: 'okena.lan',
+      port: 19100,
+      token: 'expired-token',
+      tokenObtainedAt: 1_600_000_000,
+      tls: true,
+      fingerprint: 'fp-abc',
+    });
+    const store = useConnectionStore.getState();
+    store.addServer(server);
+    store.connectTo(server);
+    jest.advanceTimersByTime(FAST_POLL_MS * 2);
+
+    const [saved] = await persistedServers(persistence);
+    expect(saved).toMatchObject({ token: 'paired-token' });
+    expect(saved?.tokenObtainedAt).toBeUndefined();
   });
 
   it('leaves the saved server alone when nothing was negotiated', async () => {

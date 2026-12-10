@@ -121,6 +121,9 @@ pub fn reconnect_now(conn_id: String) {
 ///
 /// Existing pins are enforced immediately; first-use connections capture and
 /// report their fingerprint through the normal connection events.
+///
+/// `token_obtained_at` is the saved token's [`get_token_obtained_at`]; `None`
+/// (unknown age) makes the engine refresh the token once connected.
 #[uniffi::export]
 pub fn connect(
     host: String,
@@ -128,9 +131,17 @@ pub fn connect(
     saved_token: Option<String>,
     tls: bool,
     pinned_cert_fingerprint: Option<String>,
+    token_obtained_at: Option<i64>,
 ) -> String {
     let mgr = ConnectionManager::get();
-    let conn_id = mgr.add_connection(&host, port, saved_token, tls, pinned_cert_fingerprint);
+    let conn_id = mgr.add_connection(
+        &host,
+        port,
+        saved_token,
+        token_obtained_at,
+        tls,
+        pinned_cert_fingerprint,
+    );
     mgr.connect(&conn_id);
     conn_id
 }
@@ -139,6 +150,15 @@ pub fn connect(
 #[uniffi::export]
 pub fn get_token(conn_id: String) -> Option<String> {
     ConnectionManager::get().get_token(&conn_id)
+}
+
+/// When the current token was obtained (Unix seconds), if known. Persist it
+/// with the token and pass it back to [`connect`]: the engine refreshes a token
+/// through `/v1/refresh` once it is a few days old, and one of unknown age at
+/// once.
+#[uniffi::export]
+pub fn get_token_obtained_at(conn_id: String) -> Option<i64> {
+    ConnectionManager::get().get_token_obtained_at(&conn_id)
 }
 
 /// Get the server certificate fingerprint this connection is pinned to.

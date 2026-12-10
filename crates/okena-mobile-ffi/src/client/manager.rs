@@ -5,13 +5,14 @@ use okena_core::api::{
     ActionRequest, ApiFullscreen, ApiLayoutNode, ApiTerminalAttention, ApiUsage, ApiUsageProvider,
     StateResponse,
 };
+use okena_transport::client::connection::try_refresh_token;
 use okena_transport::client::{
     ConnectionEvent, ConnectionStatus, RemoteClient, RemoteConnectionConfig, StateSyncPolicy,
     TrafficStats, WsClientMessage, make_prefixed_id,
 };
 use parking_lot::RwLock;
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, OnceLock};
 
 static MANAGER: OnceLock<ConnectionManager> = OnceLock::new();
@@ -28,6 +29,11 @@ pub struct ConnectionManager {
 /// git); each fetch downloads the whole snapshot.
 const STATE_SYNC_MIN_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
 
+/// How often a connected phone checks whether its token is due for a refresh.
+/// A phone rarely stays connected that long, so most refreshes start on the
+/// connect edge instead (`process_events`).
+const TOKEN_REFRESH_CHECK_INTERVAL: std::time::Duration = std::time::Duration::from_secs(600);
+
 struct MobileConnection {
     client: RwLock<RemoteClient<MobileConnectionHandler>>,
     handler: Arc<MobileConnectionHandler>,
@@ -36,10 +42,34 @@ struct MobileConnection {
     /// Bumped on every stored usage change so pollers can skip unchanged
     /// snapshots cheaply (`usage_revision`).
     usage_revision: AtomicU32,
+    /// Sender of this connection's event channel, for out-of-band events such
+    /// as `TokenRefreshed`.
+    event_tx: async_channel::Sender<ConnectionEvent>,
+    /// A `/v1/refresh` request is in flight; a second one would mint a token
+    /// nobody keeps.
+    token_refresh_running: Arc<AtomicBool>,
     _event_task: Option<tokio::task::JoinHandle<()>>,
+    _token_refresh_task: Option<tokio::task::JoinHandle<()>>,
 }
 
 impl MobileConnection {
+    /// Refresh the auth token through `POST /v1/refresh` when it is older than
+    /// `TOKEN_REFRESH_AGE_SECS` or its age is unknown, so a paired phone does
+    /// not unpair when the server's token TTL runs out. The new token arrives
+    /// as `TokenRefreshed`.
+    fn refresh_token_if_due(&self, runtime: &tokio::runtime::Runtime) {
+        if self.token_refresh_running.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let config = self.client.read().config().clone();
+        let running = self.token_refresh_running.clone();
+        let event_tx = self.event_tx.clone();
+        runtime.spawn(async move {
+            try_refresh_token(&config, &event_tx).await;
+            running.store(false, Ordering::Release);
+        });
+    }
+
     fn store_usage(&self, usage: Option<ApiUsage>) {
         let mut client = self.client.write();
         if client.usage() == usage.as_ref() {
@@ -482,6 +512,10 @@ impl ConnectionManager {
             task.abort();
         }
 
+        if let Some(task) = connection._token_refresh_task.as_ref() {
+            task.abort();
+        }
+
         // `connection` is dropped here, dropping the RemoteClient (whose Drop
         // aborts the WS task again, harmlessly) and the JoinHandle.
     }
@@ -497,6 +531,7 @@ impl ConnectionManager {
         host: &str,
         port: u16,
         saved_token: Option<String>,
+        token_obtained_at: Option<i64>,
         tls: bool,
         pinned_cert_sha256: Option<String>,
     ) -> String {
@@ -525,7 +560,7 @@ impl ConnectionManager {
             host: host.to_string(),
             port,
             saved_token,
-            token_obtained_at: None,
+            token_obtained_at,
             tls,
             pinned_cert_sha256,
             local_endpoint: None,
@@ -538,7 +573,12 @@ impl ConnectionManager {
 
         let (event_tx, event_rx) = async_channel::bounded::<ConnectionEvent>(256);
 
-        let client = RemoteClient::new(config, self.runtime.clone(), handler.clone(), event_tx);
+        let client = RemoteClient::new(
+            config,
+            self.runtime.clone(),
+            handler.clone(),
+            event_tx.clone(),
+        );
         // The phone shows one terminal at a time: stream nothing until the UI
         // names what is on screen (`set_streamed_terminals`), instead of
         // downloading every terminal's output on connect.
@@ -564,7 +604,10 @@ impl ConnectionManager {
             status,
             state_cache,
             usage_revision: AtomicU32::new(0),
+            event_tx,
+            token_refresh_running: Arc::new(AtomicBool::new(false)),
             _event_task: None,
+            _token_refresh_task: None,
         };
 
         self.connections.write().insert(conn_id.clone(), connection);
@@ -574,9 +617,14 @@ impl ConnectionManager {
             .runtime
             .spawn(Self::process_events(conn_id_clone.clone(), event_rx));
 
-        // Store the task handle
+        let token_refresh_task = self
+            .runtime
+            .spawn(Self::refresh_token_periodically(conn_id_clone.clone()));
+
+        // Store the task handles
         if let Some(conn) = self.connections.write().get_mut(&conn_id) {
             conn._event_task = Some(event_task);
+            conn._token_refresh_task = Some(token_refresh_task);
         }
 
         conn_id
@@ -726,6 +774,16 @@ impl ConnectionManager {
         connections
             .get(conn_id)
             .and_then(|conn| conn.client.read().config().saved_token.clone())
+    }
+
+    /// When the connection's current token was obtained (Unix seconds), if
+    /// known. The app persists it with the token, so the next launch knows the
+    /// token's age.
+    pub fn get_token_obtained_at(&self, conn_id: &str) -> Option<i64> {
+        let connections = self.connections.read();
+        connections
+            .get(conn_id)
+            .and_then(|conn| conn.client.read().config().token_obtained_at)
     }
 
     /// Get the pinned server certificate fingerprint for a connection.
@@ -987,6 +1045,26 @@ impl ConnectionManager {
     }
 
     /// Background task that drains the event channel and updates connection state.
+    /// While connected, check the token's age every
+    /// [`TOKEN_REFRESH_CHECK_INTERVAL`]. Ends with the connection.
+    async fn refresh_token_periodically(conn_id: String) {
+        let mut ticker = tokio::time::interval(TOKEN_REFRESH_CHECK_INTERVAL);
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        // The first tick fires at once; the connect edge covers that moment.
+        ticker.tick().await;
+        loop {
+            ticker.tick().await;
+            let Some(mgr) = MANAGER.get() else { break };
+            let connections = mgr.connections.read();
+            let Some(conn) = connections.get(&conn_id) else {
+                break;
+            };
+            if matches!(*conn.status.read(), ConnectionStatus::Connected) {
+                conn.refresh_token_if_due(&mgr.runtime);
+            }
+        }
+    }
+
     async fn process_events(conn_id: String, event_rx: async_channel::Receiver<ConnectionEvent>) {
         while let Ok(event) = event_rx.recv().await {
             let mgr = match MANAGER.get() {
@@ -1002,7 +1080,11 @@ impl ConnectionManager {
             match event {
                 ConnectionEvent::StatusChanged { status, .. } => {
                     log::info!("[{conn_id}] status {status:?}");
+                    let connected = matches!(status, ConnectionStatus::Connected);
                     *conn.status.write() = status;
+                    if connected {
+                        conn.refresh_token_if_due(&mgr.runtime);
+                    }
                 }
                 ConnectionEvent::TokenObtained {
                     token,
@@ -1347,7 +1429,7 @@ mod tests {
     fn connect_publishes_connecting_before_any_native_event() {
         ConnectionManager::init();
         let mgr = ConnectionManager::get();
-        let conn_id = mgr.add_connection(UNREACHABLE_HOST, 19100, None, true, None);
+        let conn_id = mgr.add_connection(UNREACHABLE_HOST, 19100, None, None, true, None);
         assert!(matches!(
             mgr.get_status(&conn_id),
             ConnectionStatus::Disconnected
@@ -1366,8 +1448,8 @@ mod tests {
     fn usage_is_stored_per_connection_with_a_revision() {
         ConnectionManager::init();
         let mgr = ConnectionManager::get();
-        let first = mgr.add_connection(UNREACHABLE_HOST, 19103, None, true, None);
-        let second = mgr.add_connection(UNREACHABLE_HOST, 19104, None, true, None);
+        let first = mgr.add_connection(UNREACHABLE_HOST, 19103, None, None, true, None);
+        let second = mgr.add_connection(UNREACHABLE_HOST, 19104, None, None, true, None);
         assert_eq!(mgr.get_usage(&first), None);
         assert_eq!(mgr.usage_revision(&first), 0);
 
@@ -1426,7 +1508,7 @@ mod tests {
     fn refresh_snapshot_only_replaces_an_older_streamed_one() {
         ConnectionManager::init();
         let mgr = ConnectionManager::get();
-        let conn_id = mgr.add_connection(UNREACHABLE_HOST, 19105, None, true, None);
+        let conn_id = mgr.add_connection(UNREACHABLE_HOST, 19105, None, None, true, None);
         let store = |usage: ApiUsage| {
             mgr.connections.read()[&conn_id].store_usage_if_newer(usage);
         };
@@ -1454,16 +1536,148 @@ mod tests {
             UNREACHABLE_HOST,
             19101,
             Some("token".to_string()),
+            None,
             true,
             Some("abc123".to_string()),
         );
         assert_eq!(mgr.get_cert_fingerprint(&pinned).as_deref(), Some("abc123"));
 
-        let unpinned = mgr.add_connection(UNREACHABLE_HOST, 19102, None, true, None);
+        let unpinned = mgr.add_connection(UNREACHABLE_HOST, 19102, None, None, true, None);
         assert_eq!(mgr.get_cert_fingerprint(&unpinned), None);
         assert_eq!(mgr.get_cert_fingerprint("missing"), None);
 
         mgr.remove_connection(&pinned);
         mgr.remove_connection(&unpinned);
+    }
+
+    fn unix_now() -> i64 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs() as i64
+    }
+
+    /// Answers one HTTP request with `response` and returns its head; fails
+    /// when none arrives within 10 s.
+    fn serve_once(
+        listener: std::net::TcpListener,
+        response: String,
+    ) -> std::thread::JoinHandle<String> {
+        use std::io::{Read as _, Write as _};
+        listener.set_nonblocking(true).unwrap();
+        std::thread::spawn(move || {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            let mut stream = loop {
+                match listener.accept() {
+                    Ok((stream, _)) => break stream,
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        assert!(std::time::Instant::now() < deadline, "no request arrived");
+                        std::thread::sleep(std::time::Duration::from_millis(20));
+                    }
+                    Err(error) => panic!("accept failed: {error}"),
+                }
+            };
+            stream.set_nonblocking(false).unwrap();
+            let mut request = Vec::new();
+            let mut buffer = [0_u8; 1024];
+            loop {
+                let read = stream.read(&mut buffer).unwrap();
+                request.extend_from_slice(&buffer[..read]);
+                if let Some(end) = request.windows(4).position(|w| w == b"\r\n\r\n") {
+                    stream.write_all(response.as_bytes()).unwrap();
+                    return String::from_utf8(request[..end].to_vec()).unwrap();
+                }
+            }
+        })
+    }
+
+    fn wait_until(what: &str, done: impl Fn() -> bool) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !done() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for {what}"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    }
+
+    #[test]
+    fn connecting_refreshes_an_old_token_and_records_its_new_age() {
+        ConnectionManager::init();
+        let mgr = ConnectionManager::get();
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let body = r#"{"token":"fresh-token","expires_in":1209600}"#;
+        let server = serve_once(
+            listener,
+            format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                body.len()
+            ),
+        );
+        let fifteen_days_ago = unix_now() - 15 * 24 * 3600;
+        let conn_id = mgr.add_connection(
+            "127.0.0.1",
+            port,
+            Some("old-token".to_string()),
+            Some(fifteen_days_ago),
+            false,
+            None,
+        );
+
+        // The connect edge, as the transport reports it.
+        let event_tx = mgr.connections.read()[&conn_id].event_tx.clone();
+        event_tx
+            .send_blocking(ConnectionEvent::StatusChanged {
+                connection_id: conn_id.clone(),
+                status: ConnectionStatus::Connected,
+            })
+            .unwrap();
+
+        let head = server.join().unwrap().to_ascii_lowercase();
+        assert!(head.starts_with("post /v1/refresh "), "{head}");
+        assert!(head.contains("authorization: bearer old-token"), "{head}");
+        wait_until("the refreshed token", || {
+            mgr.get_token(&conn_id).as_deref() == Some("fresh-token")
+        });
+        let obtained_at = mgr.get_token_obtained_at(&conn_id).unwrap();
+        assert!(unix_now() - obtained_at < 60, "age restarts at the refresh");
+
+        mgr.remove_connection(&conn_id);
+    }
+
+    #[test]
+    fn a_recent_token_is_not_refreshed() {
+        ConnectionManager::init();
+        let mgr = ConnectionManager::get();
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let conn_id = mgr.add_connection(
+            "127.0.0.1",
+            port,
+            Some("recent-token".to_string()),
+            Some(unix_now() - 3600),
+            false,
+            None,
+        );
+
+        let running = {
+            let connections = mgr.connections.read();
+            let conn = &connections[&conn_id];
+            conn.refresh_token_if_due(&mgr.runtime);
+            conn.token_refresh_running.clone()
+        };
+        wait_until("the refresh check", || !running.load(Ordering::Acquire));
+
+        assert_eq!(
+            listener.accept().map(|_| ()).unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock,
+            "no request reached the server"
+        );
+        assert_eq!(mgr.get_token(&conn_id).as_deref(), Some("recent-token"));
+
+        mgr.remove_connection(&conn_id);
     }
 }
