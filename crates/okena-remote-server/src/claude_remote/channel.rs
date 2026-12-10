@@ -151,7 +151,7 @@ impl ChannelState {
         if self
             .check
             .as_ref()
-            .is_some_and(|check| check.prompt.trim() == text)
+            .is_some_and(|check| is_submit_of(text, &check.prompt))
             && let Some(check) = self.check.take()
         {
             self.delivery = Delivery::Confirmed;
@@ -209,6 +209,22 @@ impl ChannelState {
     pub fn queued(&self) -> usize {
         self.prompts.len()
     }
+}
+
+/// Whether `submitted` (the wrapper's content) is `prompt`. Claude may
+/// escape the content as XML text, which is not documented either way.
+fn is_submit_of(submitted: &str, prompt: &str) -> bool {
+    let prompt = prompt.trim();
+    submitted == prompt || unescape_xml(submitted) == prompt
+}
+
+fn unescape_xml(text: &str) -> String {
+    text.replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&apos;", "'")
+        .replace("&#39;", "'")
+        .replace("&amp;", "&")
 }
 
 #[cfg(test)]
@@ -312,6 +328,16 @@ mod tests {
         // Confirmed already: giving up no longer applies.
         assert_eq!(channel.give_up(1), None);
         assert_eq!(channel.delivery(), Delivery::Confirmed);
+    }
+
+    #[test]
+    fn a_submit_matches_its_prompt_escaped_or_not() {
+        let prompt = "fix <T> & \"it\"\n";
+        assert!(is_submit_of("fix <T> & \"it\"", prompt));
+        assert!(is_submit_of("fix &lt;T&gt; &amp; &quot;it&quot;", prompt));
+        assert!(!is_submit_of("fix <U>", prompt));
+        // Text that reads as an entity matches as typed.
+        assert!(is_submit_of("&lt;", "&lt;"));
     }
 
     #[test]
