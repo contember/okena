@@ -691,8 +691,12 @@ fn wait_until_connected(
     let mut unknown_screen: Option<String> = None;
     // The blocking screen the polls have shown since when.
     let mut blocked: Option<(ApiClaudeStartupDialog, Instant)> = None;
+    let mut blocked_text: Option<String> = None;
     loop {
         if Instant::now() > deadline {
+            if let Some((dialog, _)) = blocked {
+                return Err(blocked_error(dialog, blocked_text.as_deref(), terminal_id));
+            }
             return Err(connect_timeout_error(
                 terminal_id,
                 timeout,
@@ -706,6 +710,7 @@ fn wait_until_connected(
             .then(|| session.startup_text.clone().unwrap_or_default());
         let step = start_step(&session, wait_for_channel, trust);
         blocked = blocked_since(blocked, &step, Instant::now());
+        blocked_text = blocked.and(session.startup_text.clone());
         let dialog = match step {
             StartStep::Connected => return Ok(session),
             StartStep::Wait => continue,

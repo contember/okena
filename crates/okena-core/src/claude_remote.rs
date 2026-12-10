@@ -168,12 +168,22 @@ fn last_rule(lines: &[&str]) -> Option<usize> {
     lines.iter().rposition(|line| is_rule(line))
 }
 
-/// The text between the last rule above a list (else the screen's top) and
-/// the list, its lines joined by spaces, so a title a narrow pane wrapped
-/// still reads whole.
-fn heading(above: &[&str]) -> String {
-    let start = last_rule(above).map_or(0, |rule| rule + 1);
-    above[start..]
+/// The text between a list and what bounds it above: the last rule, a `❯`
+/// line (text above a shell prompt is left from before it) or the screen's
+/// top, see [`joined`]. The flag says whether a rule bounds it.
+fn heading(above: &[&str]) -> (String, bool) {
+    let bound = above
+        .iter()
+        .rposition(|line| is_rule(line) || line.trim_start().starts_with('❯'));
+    let by_rule = bound.is_some_and(|line| is_rule(above[line]));
+    let start = bound.map_or(0, |line| line + 1);
+    (joined(&above[start..]), by_rule)
+}
+
+/// `lines` trimmed and joined by spaces, so text a narrow pane wrapped still
+/// reads whole.
+fn joined(lines: &[&str]) -> String {
+    lines
         .iter()
         .map(|line| line.trim())
         .filter(|line| !line.is_empty())
@@ -213,11 +223,9 @@ impl ApiClaudeStartupDialog {
         if has_option("No, exit") && has_option("Yes, I accept") {
             return Some(Self::BypassPermissions);
         }
-        let heading = heading(&lines[..list.first]);
+        let (heading, under_rule) = heading(&lines[..list.first]);
         if heading.starts_with("Resume session")
-            && lines[list.end..]
-                .iter()
-                .any(|line| line.contains("Enter to resume"))
+            && joined(&lines[list.end..]).contains("Enter to resume")
         {
             return Some(Self::ResumePicker);
         }
@@ -228,7 +236,7 @@ impl ApiClaudeStartupDialog {
         }
         // Claude draws a dialog under a rule, with its question above the
         // options; its own input box has none, a shell no rule.
-        let dialog_shaped = last_rule(&lines[..list.first]).is_some() && !heading.is_empty();
+        let dialog_shaped = under_rule && !heading.is_empty();
         (dialog_shaped && list.options.len() >= 2).then_some(Self::Unknown)
     }
 
@@ -240,6 +248,11 @@ impl ApiClaudeStartupDialog {
         let lines: Vec<&str> = screen.lines().collect();
         let list = option_list(&lines)?;
         let above = &lines[..list.first];
+        // Text above a shell prompt is left from before it.
+        let above = above
+            .iter()
+            .rposition(|line| line.trim_start().starts_with('❯'))
+            .map_or(above, |prompt| &above[prompt + 1..]);
         let question = match last_rule(above) {
             Some(rule) => above[rule + 1..]
                 .iter()
@@ -935,6 +948,61 @@ mod tests {
         );
         assert_eq!(ApiClaudeStartupDialog::detect(&screen), None);
         assert_eq!(ApiClaudeStartupDialog::describe(&screen), None);
+    }
+
+    #[test]
+    fn text_above_a_shell_prompt_does_not_name_the_screen() {
+        // An exited claude's input box, then `git branch` at a `❯` shell
+        // prompt, then a new claude that has not drawn yet.
+        let screen = "\
+────────────
+❯ 
+────────────
+  ? for shortcuts
+❯ git branch
+  * fix
+  main
+❯ claude";
+        assert_eq!(ApiClaudeStartupDialog::detect(screen), None);
+        // An old theme picker above a new list, no rule between.
+        let theme = " Choose the text style that looks best with your terminal\n \
+                     ❯ ✔ Auto (match terminal)\n     Dark mode\n\n❯ 1. One\n  2. Two";
+        assert_eq!(ApiClaudeStartupDialog::detect(theme), None);
+    }
+
+    #[test]
+    fn a_new_screen_is_described_without_text_left_above_it() {
+        // An exited claude's bypass warning, then a new one's theme picker.
+        let screen = format!(
+            "{BYPASS_SCREEN}\n\n Choose the text style that looks best with your terminal\n\n ❯ ✔ Auto (match terminal)\n     Dark mode"
+        );
+        assert_eq!(
+            ApiClaudeStartupDialog::detect(&screen),
+            Some(ApiClaudeStartupDialog::Onboarding)
+        );
+        assert_eq!(
+            ApiClaudeStartupDialog::describe(&screen).as_deref(),
+            Some(
+                "Choose the text style that looks best with your terminal [Auto (match terminal) | Dark mode]"
+            )
+        );
+    }
+
+    #[test]
+    fn a_resume_footer_wrapped_by_a_narrow_pane_still_names_the_picker() {
+        let screen = "\
+────────────────────
+  Resume session
+
+  ❯ fix the login bug
+    now · 886 bytes
+
+  Space to preview · Enter to
+  resume · Esc to close";
+        assert_eq!(
+            ApiClaudeStartupDialog::detect(screen),
+            Some(ApiClaudeStartupDialog::ResumePicker)
+        );
     }
 
     #[test]
