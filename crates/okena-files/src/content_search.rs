@@ -4,7 +4,7 @@
 //! supporting literal, regex, and fuzzy matching modes.
 
 use grep_matcher::Matcher;
-use grep_regex::RegexMatcherBuilder;
+use grep_regex::{RegexMatcher, RegexMatcherBuilder};
 use grep_searcher::Searcher;
 use grep_searcher::sinks::UTF8;
 use ignore::{WalkBuilder, WalkState};
@@ -205,15 +205,67 @@ fn read_searchable_text(path: &Path) -> Option<String> {
     String::from_utf8(bytes).ok()
 }
 
-/// Add context lines to matches by reading the file content.
-fn add_context_lines(matches: &mut [ContentMatch], file_path: &Path, context_lines: usize) {
+/// Matching lines of the file at `path`, with the bytes they were found in.
+/// `None` when it is no longer a regular file within `MAX_FILE_SIZE`: like
+/// [`read_searchable_text`], the check runs on the open file, so a FIFO
+/// swapped in after the walker listed the path cannot block the search.
+/// `keep` is asked before each match is taken, with the number taken so far.
+fn grep_file(
+    searcher: &mut Searcher,
+    matcher: &RegexMatcher,
+    path: &Path,
+    mut keep: impl FnMut(usize) -> bool,
+) -> Option<(Vec<ContentMatch>, Vec<u8>)> {
+    let bytes = okena_core::regular_file::read(path, MAX_FILE_SIZE).ok()?;
+    let mut file_matches: Vec<ContentMatch> = Vec::new();
+    searcher
+        .search_slice(
+            matcher,
+            &bytes,
+            UTF8(|line_number, line_content| {
+                if !keep(file_matches.len()) {
+                    return Ok(false);
+                }
+
+                let line_trimmed = line_content.trim_end_matches(&['\n', '\r'][..]);
+
+                // Find match ranges within the line
+                let mut match_ranges = Vec::new();
+                matcher
+                    .find_iter(line_content.as_bytes(), |m| {
+                        let start = m.start();
+                        let end = m.end().min(line_trimmed.len());
+                        if start < line_trimmed.len() {
+                            match_ranges.push(start..end);
+                        }
+                        match_ranges.len() < MAX_MATCH_RANGES_PER_LINE
+                    })
+                    .ok();
+
+                // Expand tabs to match syntax highlighter output
+                let (line_expanded, match_ranges) =
+                    expand_bounded_match_line(line_trimmed, &match_ranges);
+
+                file_matches.push(ContentMatch {
+                    line_number: line_number as usize,
+                    line_content: line_expanded,
+                    match_ranges,
+                    context_before: Vec::new(),
+                    context_after: Vec::new(),
+                });
+
+                Ok(true)
+            }),
+        )
+        .ok()?;
+    Some((file_matches, bytes))
+}
+
+/// Add context lines to matches from the content they were found in.
+fn add_context_lines(matches: &mut [ContentMatch], content: &str, context_lines: usize) {
     if context_lines == 0 || matches.is_empty() {
         return;
     }
-
-    let Some(content) = read_searchable_text(file_path) else {
-        return;
-    };
 
     let all_lines: Vec<&str> = content.lines().collect();
 
@@ -392,51 +444,15 @@ fn search_content_grep(
             }
 
             let path = entry.path();
-            let mut file_matches: Vec<ContentMatch> = Vec::new();
-
-            let search_result = searcher.search_path(
-                &matcher,
-                path,
-                UTF8(|line_number, line_content| {
-                    if cancelled.load(Ordering::Relaxed) {
-                        return Ok(false);
-                    }
-                    if total_matches.load(Ordering::Relaxed) + file_matches.len() >= max_results {
-                        return Ok(false);
-                    }
-
-                    let line_trimmed = line_content.trim_end_matches(&['\n', '\r'][..]);
-
-                    // Find match ranges within the line
-                    let mut match_ranges = Vec::new();
-                    matcher
-                        .find_iter(line_content.as_bytes(), |m| {
-                            let start = m.start();
-                            let end = m.end().min(line_trimmed.len());
-                            if start < line_trimmed.len() {
-                                match_ranges.push(start..end);
-                            }
-                            match_ranges.len() < MAX_MATCH_RANGES_PER_LINE
-                        })
-                        .ok();
-
-                    // Expand tabs to match syntax highlighter output
-                    let (line_expanded, match_ranges) =
-                        expand_bounded_match_line(line_trimmed, &match_ranges);
-
-                    file_matches.push(ContentMatch {
-                        line_number: line_number as usize,
-                        line_content: line_expanded,
-                        match_ranges,
-                        context_before: Vec::new(),
-                        context_after: Vec::new(),
-                    });
-
-                    Ok(true)
-                }),
-            );
-
-            if search_result.is_err() || file_matches.is_empty() {
+            let Some((mut file_matches, bytes)) =
+                grep_file(&mut searcher, &matcher, path, |taken| {
+                    !cancelled.load(Ordering::Relaxed)
+                        && total_matches.load(Ordering::Relaxed) + taken < max_results
+                })
+            else {
+                return WalkState::Continue;
+            };
+            if file_matches.is_empty() {
                 return WalkState::Continue;
             }
 
@@ -446,8 +462,11 @@ fn search_content_grep(
             }
             file_matches.truncate(reserved);
 
-            if context_lines > 0 {
-                add_context_lines(&mut file_matches, path, context_lines);
+            // A file that is not UTF-8 throughout keeps its matches, without context.
+            if context_lines > 0
+                && let Ok(content) = std::str::from_utf8(&bytes)
+            {
+                add_context_lines(&mut file_matches, content, context_lines);
             }
 
             let relative_path = path
@@ -599,9 +618,7 @@ fn search_content_fuzzy(
             let mut file_matches: Vec<ContentMatch> =
                 scored_matches.into_iter().map(|(_, m)| m).collect();
 
-            if context_lines > 0 {
-                add_context_lines(&mut file_matches, path, context_lines);
-            }
+            add_context_lines(&mut file_matches, &content, context_lines);
 
             let relative_path = path
                 .strip_prefix(project_path)
@@ -761,11 +778,18 @@ mod tests {
     }
 
     /// The context lines `add_context_lines` attaches to a match on line 2.
-    fn context_for_line_two(path: PathBuf) -> usize {
+    fn context_for_line_two(content: &str) -> usize {
+        let mut matches = vec![a_match_on_line(2)];
+        add_context_lines(&mut matches, content, 1);
+        matches[0].context_before.len() + matches[0].context_after.len()
+    }
+
+    /// Line numbers `grep_file` finds "needle" on, or `None` when it skipped the file.
+    fn grep_lines(path: PathBuf) -> Option<Vec<usize>> {
         within_seconds(move || {
-            let mut matches = vec![a_match_on_line(2)];
-            add_context_lines(&mut matches, &path, 1);
-            matches[0].context_before.len() + matches[0].context_after.len()
+            let matcher = RegexMatcherBuilder::new().build("needle").unwrap();
+            let (matches, _) = grep_file(&mut Searcher::new(), &matcher, &path, |_| true)?;
+            Some(matches.iter().map(|m| m.line_number).collect())
         })
     }
 
@@ -778,7 +802,8 @@ mod tests {
             within_seconds(move || read_searchable_text(&path)).as_deref(),
             Some("one\nneedle\nthree\n")
         );
-        assert_eq!(context_for_line_two(dir.path().join("notes.txt")), 2);
+        assert_eq!(context_for_line_two("one\nneedle\nthree\n"), 2);
+        assert_eq!(grep_lines(dir.path().join("notes.txt")), Some(vec![2]));
     }
 
     #[cfg(unix)]
@@ -789,7 +814,7 @@ mod tests {
         make_fifo(&path);
         let fifo = path.clone();
         assert_eq!(within_seconds(move || read_searchable_text(&fifo)), None);
-        assert_eq!(context_for_line_two(path), 0);
+        assert_eq!(grep_lines(path), None);
     }
 
     #[test]
@@ -804,7 +829,7 @@ mod tests {
             within_seconds(move || read_searchable_text(&oversized)),
             None
         );
-        assert_eq!(context_for_line_two(path), 0);
+        assert_eq!(grep_lines(path), None);
     }
 
     fn assert_dense_parallel_search_respects_cap(mode: SearchMode) {
@@ -1001,5 +1026,27 @@ mod tests {
         assert_eq!(found.match_ranges, vec![4..10, 15..21]);
         assert_eq!(found.context_before, vec![(1, "before".to_string())]);
         assert_eq!(found.context_after, vec![(3, "after".to_string())]);
+    }
+
+    #[test]
+    fn grep_keeps_matches_of_a_file_with_invalid_utf8_elsewhere_without_context() {
+        let dir = TempDir::new();
+        fs::write(dir.path.join("mixed.txt"), b"before\nneedle\n\xff after\n").unwrap();
+        let cancelled = AtomicBool::new(false);
+        let config = ContentSearchConfig {
+            context_lines: 1,
+            ..ContentSearchConfig::default()
+        };
+        let mut results = Vec::new();
+
+        search_content(&dir.path, "needle", &config, &cancelled, &mut |result| {
+            results.push(result)
+        })
+        .unwrap();
+
+        let found = &results[0].matches[0];
+        assert_eq!(found.line_number, 2);
+        assert!(found.context_before.is_empty());
+        assert!(found.context_after.is_empty());
     }
 }

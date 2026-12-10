@@ -3852,6 +3852,138 @@ mod tests {
         }
     }
 
+    /// A restarted daemon reattaches a surviving dtach session with the
+    /// launch plan it has now (e.g. a resume command). The original program
+    /// must keep running and the new command must not run; only once the
+    /// session is gone does the plan create it, exactly once.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn reattached_dtach_session_keeps_its_program_and_skips_the_new_command() {
+        if SessionBackend::Dtach.resolve() != ResolvedBackend::Dtach {
+            return;
+        }
+
+        /// Ends the session and removes the marker even when an assertion
+        /// fails: dropping a manager only detaches.
+        struct Cleanup {
+            session_name: Option<String>,
+            marker: std::path::PathBuf,
+        }
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                if let Some(session_name) = &self.session_name {
+                    ResolvedBackend::Dtach.kill_session(session_name);
+                }
+                let _ = std::fs::remove_file(&self.marker);
+            }
+        }
+
+        let cwd = std::env::temp_dir().to_string_lossy().into_owned();
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock after the epoch")
+            .as_nanos();
+        let mut cleanup = Cleanup {
+            session_name: None,
+            marker: std::env::temp_dir().join(format!(
+                "okena-reattach-runs-{}-{stamp}",
+                std::process::id()
+            )),
+        };
+        let marker = cleanup.marker.clone();
+        let plan = |name: &str| TerminalLaunchPlan {
+            route: ShellType::Default,
+            initial_command: Some(crate::backend::TerminalLaunchCommand {
+                program: "/bin/sh".to_string(),
+                args: vec![
+                    "-c".to_string(),
+                    format!("echo {name} >> \"$1\"; exec sleep 30"),
+                    "sh".to_string(),
+                    marker.to_string_lossy().into_owned(),
+                ],
+            }),
+            environment: Vec::new(),
+            project_id: None,
+        };
+        let runs = || std::fs::read_to_string(&marker).unwrap_or_default();
+        let wait_until = |what: &str, done: &dyn Fn() -> bool| {
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            while !done() {
+                assert!(std::time::Instant::now() < deadline, "timed out: {what}");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        };
+
+        let (first, _first_events) = PtyManager::new(SessionBackend::Dtach);
+        let terminal_id = first
+            .create_terminal_with_plan(&cwd, &plan("original"))
+            .expect("create dtach-backed PTY");
+        let session_name = ResolvedBackend::Dtach.session_name(&terminal_id);
+        cleanup.session_name = Some(session_name.clone());
+        let socket_path = ResolvedBackend::Dtach
+            .socket_path(&session_name)
+            .expect("dtach socket path");
+        // The master holds one socket fd to listen on and one per attached client.
+        let master_fds = || {
+            find_pids_for_unix_sockets(std::slice::from_ref(&socket_path))
+                .remove(&socket_path)
+                .unwrap_or_default()
+                .len()
+        };
+        // A program shows once per master fd; compare the distinct pids.
+        let programs = || {
+            crate::session_backend::dtach_session_programs(&session_name)
+                .into_iter()
+                .collect::<std::collections::BTreeSet<_>>()
+        };
+        wait_until("the original command runs", &|| runs() == "original\n");
+        wait_until("the first client attaches", &|| master_fds() == 2);
+        let original = programs();
+        assert!(!original.is_empty(), "the session runs its program");
+
+        // The daemon that launched the session goes away, as on a restart.
+        drop(first);
+        wait_until("the first client detaches", &|| master_fds() == 1);
+
+        let (second, _second_events) = PtyManager::new(SessionBackend::Dtach);
+        second
+            .create_or_reconnect_terminal_with_plan(Some(&terminal_id), &cwd, &plan("resumed"))
+            .expect("reattach");
+        wait_until("the second client attaches", &|| master_fds() == 2);
+        assert_eq!(
+            programs(),
+            original,
+            "the original program must survive the reattach"
+        );
+        assert_eq!(
+            runs(),
+            "original\n",
+            "reattach must not run the new command"
+        );
+
+        second.kill(&terminal_id);
+        assert_eq!(
+            second.flush_teardown_with_timeout(Duration::from_secs(5), &[]),
+            Ok(())
+        );
+
+        let (third, _third_events) = PtyManager::new(SessionBackend::Dtach);
+        third
+            .create_or_reconnect_terminal_with_plan(Some(&terminal_id), &cwd, &plan("resumed"))
+            .expect("recreate");
+        wait_until("the plan runs on a new session", &|| {
+            runs() == "original\nresumed\n"
+        });
+        // A second run would land right behind the first.
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!(runs(), "original\nresumed\n", "the plan runs exactly once");
+        third.kill(&terminal_id);
+        assert_eq!(
+            third.flush_teardown_with_timeout(Duration::from_secs(5), &[]),
+            Ok(())
+        );
+    }
+
     /// A pane outlives the Okena that launched it, so its `$OKENA_TTY` goes
     /// stale and an agent hook ends up writing status into whatever pane
     /// inherited that pty number. The pointer file is what keeps the pane's

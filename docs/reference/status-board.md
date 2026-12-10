@@ -162,7 +162,7 @@ too.
   several machines (the overview) follow this app's board; another
   machine's column joins the lane of the same name (case and surrounding
   spaces ignored), and a name this app does not have gets a lane of its own
-  after this app's columns. When every visible column comes from one other
+  after this app's columns. When every visible project comes from one other
   machine, the lanes follow that machine's board.
 - **Older daemons.** A daemon whose snapshot carries no `status_board`
   has its statuses resolved against this app's columns, as before the

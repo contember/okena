@@ -115,9 +115,9 @@ impl WindowView {
             return GridLayout::flat(visible);
         }
         // Each status resolves against the columns of the daemon its project
-        // comes from. The lanes follow that daemon's board when every column
-        // shares one (a family always does), else this app's, with the other
-        // daemons' columns merged in by name.
+        // comes from. The lanes follow that daemon's board when every visible
+        // project shares one (a family always does), else this app's, with
+        // the other daemons' columns merged in by name.
         let projects: Vec<(Option<&str>, Option<&str>)> = visible
             .iter()
             .map(|id| {
