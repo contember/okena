@@ -35,6 +35,7 @@ pub(super) enum Delivery {
 
 struct DeliveryCheck {
     generation: u64,
+    prompt: String,
     /// The session the prompt was sent to; `None` before any was known.
     session: Option<String>,
     confirmed: oneshot::Sender<()>,
@@ -106,8 +107,11 @@ impl ChannelState {
         self.last_poll_end = None;
     }
 
+    /// Drop the queued prompts, except a running check's own.
     pub fn clear_prompts(&mut self) {
-        self.prompts.clear();
+        let checked = self.check.as_ref().map(|check| check.prompt.as_str());
+        self.prompts
+            .retain(|prompt| Some(prompt.as_str()) == checked);
     }
 
     pub fn delivery(&self) -> Delivery {
@@ -120,9 +124,9 @@ impl ChannelState {
     }
 
     /// [`push`](Self::push) `prompt`, sent to `session`, to learn whether
-    /// `claude` acts on the channel. The receiver gets `()` when
-    /// [`confirm`](Self::confirm) runs, and closes when
-    /// [`cancel_check`](Self::cancel_check) does.
+    /// `claude` acts on the channel. The receiver gets `()` when `claude`
+    /// submits that prompt ([`submitted`](Self::submitted)), and closes when
+    /// [`cancel_check`](Self::cancel_check) ends the check.
     pub fn push_checked(
         &mut self,
         prompt: String,
@@ -133,6 +137,7 @@ impl ChannelState {
         let (confirmed, receive) = oneshot::channel();
         self.check = Some(DeliveryCheck {
             generation,
+            prompt: prompt.clone(),
             session,
             confirmed,
         });
@@ -140,31 +145,46 @@ impl ChannelState {
         receive
     }
 
-    /// `claude` submitted a prompt it got through the channel.
-    pub fn confirm(&mut self) {
-        self.delivery = Delivery::Confirmed;
-        if let Some(check) = self.check.take() {
+    /// `claude` submitted `text`, which it got through the channel. Ends the
+    /// check of that prompt, whichever session the submit came from.
+    pub fn submitted(&mut self, text: &str) {
+        if self
+            .check
+            .as_ref()
+            .is_some_and(|check| check.prompt.trim() == text)
+            && let Some(check) = self.check.take()
+        {
+            self.delivery = Delivery::Confirmed;
             let _ = check.confirmed.send(());
         }
     }
 
-    /// The check `generation` ran out: the channel is ignored, and `prompt`
-    /// is taken back if no poll took it yet. False when the check is no
-    /// longer this one's, as [`confirm`](Self::confirm) ended it.
-    pub fn give_up(&mut self, generation: u64, prompt: &str) -> bool {
+    /// The pane's own `claude` submitted a channel prompt: the channel works.
+    pub fn mark_working(&mut self) {
+        self.delivery = Delivery::Confirmed;
+    }
+
+    /// The check `generation` ran out: the channel is ignored, and its prompt
+    /// is taken back if no poll took it yet. Returns the session the prompt
+    /// was for; `None` when the check is no longer this one's.
+    pub fn give_up(&mut self, generation: u64) -> Option<Option<String>> {
         if !self
             .check
             .as_ref()
             .is_some_and(|check| check.generation == generation)
         {
-            return false;
+            return None;
         }
-        self.check = None;
+        let check = self.check.take()?;
         self.delivery = Delivery::Ignored;
-        if let Some(index) = self.prompts.iter().position(|queued| queued == prompt) {
+        if let Some(index) = self
+            .prompts
+            .iter()
+            .position(|queued| *queued == check.prompt)
+        {
             self.prompts.remove(index);
         }
-        true
+        Some(check.session)
     }
 
     /// Another `claude` may run behind the channel now.
@@ -174,13 +194,15 @@ impl ChannelState {
 
     /// The session the check's prompt was for ended, or `starting` took the
     /// pane: its prompt is not delivered to another one. A check sent before
-    /// any session was known is the starting session's own.
+    /// any session was known belongs to the first one to start.
     pub fn cancel_check(&mut self, starting: Option<&str>) {
-        let keep = self.check.as_ref().is_some_and(|check| {
-            starting.is_some() && (check.session.is_none() || check.session.as_deref() == starting)
-        });
-        if !keep {
-            self.check = None;
+        let Some(check) = self.check.as_mut() else {
+            return;
+        };
+        match (starting, check.session.as_deref()) {
+            (Some(started), None) => check.session = Some(started.to_string()),
+            (Some(started), Some(session)) if started == session => {}
+            _ => self.check = None,
         }
     }
 
@@ -273,20 +295,22 @@ mod tests {
     }
 
     #[test]
-    fn a_confirmed_check_marks_the_channel_working() {
+    fn only_its_own_prompt_ends_a_check() {
         let now = Instant::now();
         let mut channel = ChannelState::default();
-        let mut confirmed = channel.push_checked("hello".into(), 1, None, now);
+        let mut confirmed = channel.push_checked("hello\n".into(), 1, None, now);
+        assert!(channel.checking());
+
+        channel.submitted("another prompt");
         assert!(channel.checking());
         assert_eq!(channel.delivery(), Delivery::Unverified);
 
-        channel.confirm();
-
+        channel.submitted("hello");
         assert_eq!(confirmed.try_recv(), Ok(()));
         assert!(!channel.checking());
         assert_eq!(channel.delivery(), Delivery::Confirmed);
         // Confirmed already: giving up no longer applies.
-        assert!(!channel.give_up(1, "hello"));
+        assert_eq!(channel.give_up(1), None);
         assert_eq!(channel.delivery(), Delivery::Confirmed);
     }
 
@@ -295,10 +319,10 @@ mod tests {
         let now = Instant::now();
         let mut channel = ChannelState::default();
         channel.push("earlier".into(), now);
-        let _confirmed = channel.push_checked("hello".into(), 7, None, now);
+        let _confirmed = channel.push_checked("hello".into(), 7, Some("s1".into()), now);
 
-        assert!(!channel.give_up(6, "hello"));
-        assert!(channel.give_up(7, "hello"));
+        assert_eq!(channel.give_up(6), None);
+        assert_eq!(channel.give_up(7), Some(Some("s1".to_string())));
 
         assert_eq!(channel.delivery(), Delivery::Ignored);
         assert!(!channel.checking());
@@ -309,6 +333,8 @@ mod tests {
 
         channel.forget_delivery();
         assert_eq!(channel.delivery(), Delivery::Unverified);
+        channel.mark_working();
+        assert_eq!(channel.delivery(), Delivery::Confirmed);
     }
 
     #[test]
@@ -317,25 +343,25 @@ mod tests {
         let mut channel = ChannelState::default();
 
         // Sent before any session was known: the first one to start owns
-        // it, and it ends with its end.
+        // it, from then on like any other.
         let mut early = channel.push_checked("a".into(), 1, None, now);
         channel.cancel_check(Some("s1"));
         assert!(channel.checking());
-        channel.cancel_check(None);
+        channel.cancel_check(Some("s1"));
+        assert!(channel.checking());
+        channel.cancel_check(Some("s2"));
         assert!(!channel.checking());
         assert!(matches!(
             early.try_recv(),
             Err(oneshot::error::TryRecvError::Closed)
         ));
 
-        // Sent to s1: it survives s1 starting again, not another session.
-        let mut checked = channel.push_checked("b".into(), 2, Some("s1".into()), now);
-        channel.cancel_check(Some("s1"));
-        assert!(channel.checking());
-        channel.cancel_check(Some("s2"));
+        // The session ended.
+        let mut ended = channel.push_checked("b".into(), 2, Some("s2".into()), now);
+        channel.cancel_check(None);
         assert!(!channel.checking());
         assert!(matches!(
-            checked.try_recv(),
+            ended.try_recv(),
             Err(oneshot::error::TryRecvError::Closed)
         ));
     }
