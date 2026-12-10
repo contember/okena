@@ -145,14 +145,14 @@ impl ChannelState {
         receive
     }
 
-    /// `claude` submitted `text`, which it got through the channel. Ends the
-    /// check of that prompt, whichever session the submit came from.
-    pub fn submitted(&mut self, text: &str) {
-        if self
-            .check
-            .as_ref()
-            .is_some_and(|check| is_submit_of(text, &check.prompt))
-            && let Some(check) = self.check.take()
+    /// `claude` submitted `text`, which it got through the channel, in
+    /// `session`. Ends the check of that prompt sent to that session, or to
+    /// none known yet (a resumed session submits before its `SessionStart`).
+    pub fn submitted(&mut self, text: &str, session: Option<&str>) {
+        if self.check.as_ref().is_some_and(|check| {
+            is_submit_of(text, &check.prompt)
+                && (check.session.is_none() || check.session.as_deref() == session)
+        }) && let Some(check) = self.check.take()
         {
             self.delivery = Delivery::Confirmed;
             let _ = check.confirmed.send(());
@@ -190,6 +190,16 @@ impl ChannelState {
     /// Another `claude` may run behind the channel now.
     pub fn forget_delivery(&mut self) {
         self.delivery = Delivery::Unverified;
+    }
+
+    /// The pane's `claude` reported `session`: a check sent before any session
+    /// was known is that session's.
+    pub fn bind_check(&mut self, session: &str) {
+        if let Some(check) = self.check.as_mut()
+            && check.session.is_none()
+        {
+            check.session = Some(session.to_string());
+        }
     }
 
     /// The session the check's prompt was for ended, or `starting` took the
@@ -317,11 +327,17 @@ mod tests {
         let mut confirmed = channel.push_checked("hello\n".into(), 1, None, now);
         assert!(channel.checking());
 
-        channel.submitted("another prompt");
+        channel.submitted("another prompt", None);
         assert!(channel.checking());
         assert_eq!(channel.delivery(), Delivery::Unverified);
 
-        channel.submitted("hello");
+        // Bound to s2: the same text submitted in s1 is s1's own prompt.
+        channel.bind_check("s2");
+        channel.bind_check("s3");
+        channel.submitted("hello", Some("s1"));
+        assert!(channel.checking());
+
+        channel.submitted("hello", Some("s2"));
         assert_eq!(confirmed.try_recv(), Ok(()));
         assert!(!channel.checking());
         assert_eq!(channel.delivery(), Delivery::Confirmed);

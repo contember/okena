@@ -582,7 +582,9 @@ impl ClaudeRemoteHub {
                         request.terminal_id
                     );
                 }
-                terminal.channel.submitted(text);
+                terminal
+                    .channel
+                    .submitted(text, input.session_id.as_deref());
             }
             if !terminal.accepts(&input) {
                 return Ok(());
@@ -592,6 +594,9 @@ impl ClaudeRemoteHub {
             }
             let had_session = terminal.has_session(Instant::now());
             terminal.record_hook(&input);
+            if let Some(session) = terminal.session_id.clone() {
+                terminal.channel.bind_check(&session);
+            }
             match input.event {
                 // Compaction continues the same conversation mid-turn.
                 HookEvent::SessionStart if input.source.as_deref() == Some("compact") => {}
@@ -2315,6 +2320,76 @@ mod tests {
 
         assert!(matches!(second, Err(ClaudeRemoteError::NoClaudeSession)));
         assert_eq!(queued_prompts(&hub, "t1"), (0, 1));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_check_binds_to_the_first_session_any_hook_reports() {
+        for first in ["Stop", "SessionStart"] {
+            let (hub, _version, mut pty) = hub_with_daemon(claude_running());
+            let request = start_check(&hub, "first").await;
+
+            let mut adopted = event(first);
+            if first == "SessionStart" {
+                adopted["source"] = json!("compact");
+            }
+            hub.hook_event(hook("t1", adopted)).expect("valid event");
+            let mut cleared = event("SessionStart");
+            cleared["session_id"] = json!("s2");
+            cleared["source"] = json!("clear");
+            hub.hook_event(hook("t1", cleared)).expect("valid event");
+
+            let delivery = request.await.expect("request finished");
+            assert!(
+                matches!(delivery, Err(ClaudeRemoteError::NoClaudeSession)),
+                "{first}: {delivery:?}"
+            );
+            assert!(pty.try_recv().is_err(), "{first}");
+            assert_eq!(queued_prompts(&hub, "t1"), (0, 0), "{first}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_old_sessions_submit_of_the_same_text_does_not_end_a_check() {
+        let (hub, _version, mut pty) = hub_with_daemon(claude_in_pane());
+        for name in ["SessionStart", "SessionEnd"] {
+            hub.hook_event(hook("t1", event(name)))
+                .expect("valid event");
+        }
+        let mut started = event("SessionStart");
+        started["session_id"] = json!("s2");
+        hub.hook_event(hook("t1", started)).expect("valid event");
+        let request = start_check(&hub, "continue").await;
+
+        // s1's own "continue", delayed.
+        hub.hook_event(hook("t1", channel_prompt_event("continue")))
+            .expect("valid event");
+
+        let delivery = request.await.expect("request finished");
+        assert_eq!(delivery.expect("delivered"), ApiClaudePromptDelivery::Pty);
+        assert_eq!(pty.recv().await.as_deref(), Some("paste t1 continue"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_stop_before_the_checks_submit_still_types_the_queue() {
+        let (hub, _version, mut pty) = hub_with_daemon(claude_in_pane());
+        hub.hook_event(hook("t1", event("SessionStart")))
+            .expect("valid event");
+        let request = start_check(&hub, "first").await;
+        let queued = hub.send_prompt("t1", "second".into(), None).await;
+        assert_eq!(queued.expect("accepted"), ApiClaudePromptDelivery::Queued);
+
+        // The check's turn: its `Stop` overtakes its submit.
+        hub.hook_event(hook("t1", event("Stop")))
+            .expect("valid event");
+        hub.hook_event(hook("t1", channel_prompt_event("first")))
+            .expect("valid event");
+
+        assert_eq!(pty.recv().await.as_deref(), Some("paste t1 second"));
+        let delivery = request.await.expect("request finished");
+        assert_eq!(
+            delivery.expect("delivered"),
+            ApiClaudePromptDelivery::Channel
+        );
     }
 
     #[tokio::test]
