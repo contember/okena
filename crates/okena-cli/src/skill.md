@@ -67,10 +67,14 @@ For terminals running `claude` with Claude Remote on (Settings → Terminal).
   `-p`, `--tmux`, `--bg`, subcommands) end in a timeout that names them. With `--`
   arguments start refuses a pane where a claude already waits on a start-up
   dialog: rerun without them to resume it. Don't type into the start-up dialogs
-  yourself.
+  yourself. First-run onboarding, the Bypass Permissions warning and the
+  `--resume` picker end start with exit 1 and say what to do; another screen
+  is named in the timeout error.
 - `okena claude ls` — `term<TAB>project<TAB>name<TAB>session<TAB>busy|idle|-<TAB>dialogs<TAB>queued<TAB>subagents`.
-- `okena claude show <term>` — status lines (`startup_dialog trust|channels|-`:
-  a start-up dialog `claude` waits on) plus `dialog<TAB>id<TAB>tool<TAB>tool_input-json` per open dialog.
+- `okena claude show <term>` — status lines (`startup_dialog
+  trust|channels|onboarding|bypass_permissions|resume_picker|unknown|-`: a
+  start-up screen `claude` waits on; `startup_text`: its question and options)
+  plus `dialog<TAB>id<TAB>tool<TAB>tool_input-json` per open dialog.
 - `okena claude log <term> [--cursor <c> | --before <o>] [--agent <id>]` — one
   line per entry (`user|assistant|tool_use|tool_result`, newlines escaped as
   `\n`), last line `cursor<TAB><c>`. Pass `<c>` back to get only newer entries;

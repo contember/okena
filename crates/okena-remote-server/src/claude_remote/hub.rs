@@ -639,6 +639,7 @@ impl ClaudeRemoteHub {
         }
         if !runs_claude(&info) {
             info.startup_dialog = None;
+            info.startup_text = None;
         }
         if check_liveness && info.shell_idle {
             self.note_claude_gone(terminal_id, hooks_seen);
@@ -688,6 +689,7 @@ impl ClaudeRemoteHub {
                 .map_or_else(Vec::new, |terminal| terminal.running_subagents.clone()),
             pr_links,
             startup_dialog: info.startup_dialog,
+            startup_text: info.startup_text,
             foreground_command: info.foreground_command.filter(|_| report_foreground),
         })
     }
@@ -1363,6 +1365,7 @@ mod tests {
                         }
                         if !read_screen {
                             info.startup_dialog = None;
+                            info.startup_text = None;
                         }
                         CommandResult::Ok(Some(
                             serde_json::to_value(&info).expect("serializable info"),
@@ -1775,12 +1778,17 @@ mod tests {
     async fn a_startup_dialog_shows_until_claude_connects() {
         let (hub, _version, _pty) = hub_with_daemon(ClaudeTerminalInfo {
             startup_dialog: Some(ApiClaudeStartupDialog::Channels),
+            startup_text: Some("WARNING: Loading development channels [1. … | 2. Exit]".into()),
             ..claude_in_pane()
         });
         let session = hub.session("t1", false).await.expect("session");
         assert_eq!(
             session.startup_dialog,
             Some(ApiClaudeStartupDialog::Channels)
+        );
+        assert_eq!(
+            session.startup_text.as_deref(),
+            Some("WARNING: Loading development channels [1. … | 2. Exit]")
         );
 
         hub.hook_event(hook(
@@ -1790,16 +1798,19 @@ mod tests {
         .expect("hook accepted");
         let session = hub.session("t1", false).await.expect("session");
         assert_eq!(session.startup_dialog, None);
+        assert_eq!(session.startup_text, None);
     }
 
     #[tokio::test]
     async fn a_dialog_left_on_screen_after_claude_exited_is_not_live() {
         let (hub, _version, _pty) = hub_with_daemon(ClaudeTerminalInfo {
             startup_dialog: Some(ApiClaudeStartupDialog::Trust),
+            startup_text: Some("Accessing workspace: [No, exit | Yes, I trust this folder]".into()),
             ..shell_in_pane()
         });
         let session = hub.session("t1", false).await.expect("session");
         assert_eq!(session.startup_dialog, None);
+        assert_eq!(session.startup_text, None);
         assert_eq!(session.foreground_command, None);
         let session = hub.session("t1", true).await.expect("session");
         assert_eq!(session.foreground_command.as_deref(), Some("bash"));

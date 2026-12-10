@@ -4657,14 +4657,18 @@ pub async fn daemon_command_loop(
                 };
                 match terminal {
                     Some(terminal) => {
+                        let screen = read_screen.then(|| terminal.visible_text());
+                        let startup_dialog =
+                            screen.as_deref().and_then(ApiClaudeStartupDialog::detect);
                         let info = ClaudeTerminalInfo {
                             session: terminal.agent_session(),
                             lifecycle: terminal.agent_status().map(|status| status.lifecycle),
                             foreground_command: None,
                             shell_idle: false,
-                            startup_dialog: read_screen
-                                .then(|| ApiClaudeStartupDialog::detect(&terminal.visible_text()))
-                                .flatten(),
+                            startup_dialog,
+                            startup_text: startup_dialog
+                                .and(screen.as_deref())
+                                .and_then(ApiClaudeStartupDialog::describe),
                         };
                         if !probe_foreground {
                             serialize_terminal_info(info)
@@ -7136,6 +7140,10 @@ mod tests {
                         foreground_command: None,
                         shell_idle: false,
                         startup_dialog: Some(ApiClaudeStartupDialog::Channels),
+                        startup_text: Some(
+                            "WARNING: Loading development channels [1. I am using this for local development]"
+                                .to_string()
+                        ),
                     }
                 );
 
