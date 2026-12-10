@@ -219,8 +219,8 @@ already took the prompt from the channel may still run it. Until the channel
 has confirmed a prompt, a busy `claude` gets `queued`, or the channel when
 nothing can be typed into the pane (see Limitations); after a daemon restart,
 before the first hook, a `claude` the daemon sees busy gets `409`. The prompt
-arrives twice when its hook comes later than 5 s (the daemon logs it) or
-reports other text than was sent. Before the first hook of a pane, the
+can arrive twice when its hook comes after the daemon has started typing it
+(the daemon logs the fallback), or reports other text than was sent. Before the first hook of a pane, the
 check cannot tell a delayed submit of an ended session from a resumed one, and
 takes it.
 
