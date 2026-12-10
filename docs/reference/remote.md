@@ -66,7 +66,7 @@ No auth required (has its own rate limiting).
 
 **Response (200):**
 ```json
-{ "token": "base64url-encoded-token", "expires_in": 86400 }
+{ "token": "base64url-encoded-token", "expires_in": 1209600 }
 ```
 
 **Errors:**

@@ -2749,7 +2749,7 @@ impl<H: ConnectionHandler> Drop for RemoteClient<H> {
     }
 }
 
-/// Attempt to refresh a token if it's older than 20 hours.
+/// Refresh a token older than [`TOKEN_REFRESH_AGE_SECS`], or of unknown age.
 /// On success, sends a `TokenRefreshed` event. On failure, logs a warning.
 pub async fn try_refresh_token(
     config: &RemoteConnectionConfig,

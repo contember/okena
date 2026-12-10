@@ -188,6 +188,19 @@ describe('connectSavedServer token age', () => {
   });
 });
 
+describe('saved token age', () => {
+  it('round-trips a whole-second age and drops one the binding cannot take', () => {
+    const [kept, dropped] = listFromJson(
+      JSON.stringify([
+        { host: 'a.lan', port: 1, token: 't', tokenObtainedAt: 1_700_000_000 },
+        { host: 'b.lan', port: 1, token: 't', tokenObtainedAt: 1.5 },
+      ]),
+    );
+    expect(kept?.tokenObtainedAt).toBe(1_700_000_000);
+    expect(dropped?.tokenObtainedAt).toBeUndefined();
+  });
+});
+
 describe('connection lifecycle', () => {
   beforeEach(() => {
     jest.useFakeTimers();

@@ -147,8 +147,10 @@ export function fromJSON(json: SavedServerJson): SavedServer {
     port: json.port,
     label: json.label,
     token: json.token,
-    tokenObtainedAt:
-      typeof json.tokenObtainedAt === 'number' ? json.tokenObtainedAt : undefined,
+    // The binding takes it as an i64; `BigInt` throws on a fraction.
+    tokenObtainedAt: Number.isSafeInteger(json.tokenObtainedAt)
+      ? json.tokenObtainedAt
+      : undefined,
     tls: json.tls ?? true,
     fingerprint: json.fingerprint,
   };

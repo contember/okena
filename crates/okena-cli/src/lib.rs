@@ -519,16 +519,22 @@ fn save_cli_config(config: &CliConfig) -> Result<(), String> {
     }
     let json =
         serde_json::to_string_pretty(config).map_err(|e| format!("Failed to serialize: {e}"))?;
-    std::fs::write(&path, json.as_bytes()).map_err(|e| format!("Failed to write cli.json: {e}"))?;
+    // Write and rename, so a concurrent reader (a `claude-remote` hook) never
+    // sees a truncated file and registers a token of its own.
+    let temp = path.with_extension(format!("json.{}.tmp", std::process::id()));
+    std::fs::write(&temp, json.as_bytes()).map_err(|e| format!("Failed to write cli.json: {e}"))?;
 
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         let perms = std::fs::Permissions::from_mode(0o600);
-        let _ = std::fs::set_permissions(&path, perms);
+        let _ = std::fs::set_permissions(&temp, perms);
     }
 
-    Ok(())
+    std::fs::rename(&temp, &path).map_err(|e| {
+        let _ = std::fs::remove_file(&temp);
+        format!("Failed to write cli.json: {e}")
+    })
 }
 
 /// A running Okena instance discovered from `remote.json`.
@@ -628,11 +634,15 @@ fn ensure_token() -> Result<String, String> {
     match check_cli_token(&server, &config, now) {
         CliTokenStatus::Keep => Ok(config.token),
         CliTokenStatus::Refreshed(token) => {
-            save_cli_config(&CliConfig {
+            // The cached token stays valid until its own expiry, so a failed
+            // save only means the next command refreshes again.
+            if let Err(error) = save_cli_config(&CliConfig {
                 token: token.clone(),
                 token_id: None,
                 registered_at: now,
-            })?;
+            }) {
+                eprintln!("Warning: could not save the refreshed CLI token: {error}");
+            }
             Ok(token)
         }
         CliTokenStatus::Rejected => register::register(),
@@ -661,6 +671,11 @@ enum CliTokenStatus {
 /// refreshed instead (the refresh validates it too), so a CLI used at least
 /// every two weeks never runs into the server's token TTL.
 fn check_cli_token(server: &DiscoveredServer, config: &CliConfig, now: u64) -> CliTokenStatus {
+    // The same-user socket needs no bearer token: refreshing one there would
+    // only add tokens to the server's bounded store.
+    if server.uses_unix_socket() {
+        return CliTokenStatus::Keep;
+    }
     let refresh_due = now.saturating_sub(config.registered_at) >= TOKEN_REFRESH_AGE_SECS as u64;
     let path = if refresh_due {
         "/v1/refresh"
@@ -1000,6 +1015,23 @@ mod token_tests {
             let status = check_cli_token(&server(port), &config(age), NOW);
             assert_eq!(status, CliTokenStatus::Keep, "age {age}");
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_unix_socket_keeps_an_old_token_without_a_request() {
+        let server = DiscoveredServer {
+            host: "127.0.0.1".to_string(),
+            port: 1,
+            tls: false,
+            local_endpoint: Some(LocalEndpoint::UnixSocket {
+                path: "/nonexistent/okena.sock".to_string(),
+            }),
+        };
+        assert_eq!(
+            check_cli_token(&server, &config(OLD), NOW),
+            CliTokenStatus::Keep
+        );
     }
 
     #[test]
