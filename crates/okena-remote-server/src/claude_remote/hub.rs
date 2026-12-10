@@ -2322,15 +2322,20 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn a_check_binds_to_the_first_session_any_hook_reports() {
-        for first in ["Stop", "SessionStart"] {
+        for first in ["Stop", "SessionStart", "PermissionRequest"] {
             let (hub, _version, mut pty) = hub_with_daemon(claude_running());
             let request = start_check(&hub, "first").await;
 
-            let mut adopted = event(first);
-            if first == "SessionStart" {
-                adopted["source"] = json!("compact");
+            if first == "PermissionRequest" {
+                let _dialog =
+                    open_dialog(&hub, "t1", permission("Bash", json!({"command": "ls"}))).await;
+            } else {
+                let mut adopted = event(first);
+                if first == "SessionStart" {
+                    adopted["source"] = json!("compact");
+                }
+                hub.hook_event(hook("t1", adopted)).expect("valid event");
             }
-            hub.hook_event(hook("t1", adopted)).expect("valid event");
             let mut cleared = event("SessionStart");
             cleared["session_id"] = json!("s2");
             cleared["source"] = json!("clear");
