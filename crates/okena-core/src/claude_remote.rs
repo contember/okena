@@ -47,9 +47,14 @@ pub struct ClaudeTerminalInfo {
     /// The start-up dialog on the pane's screen, when the screen was read.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub startup_dialog: Option<ApiClaudeStartupDialog>,
+    /// That dialog's question and options as read from the screen, see
+    /// [`ApiClaudeStartupDialog::describe`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub startup_text: Option<String>,
 }
 
-/// A dialog Claude Code shows at start, before the session connects.
+/// A screen Claude Code shows at start that waits for a choice before the
+/// session connects.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ApiClaudeStartupDialog {
@@ -58,7 +63,22 @@ pub enum ApiClaudeStartupDialog {
     /// The development-channels warning `--dangerously-load-development-channels`
     /// causes, which Okena's preload adds for its own channel server.
     Channels,
+    /// The first-run onboarding of a fresh Claude config (the theme picker,
+    /// then the login method).
+    Onboarding,
+    /// The Bypass Permissions confirmation `--dangerously-skip-permissions`
+    /// shows until it was accepted once.
+    BypassPermissions,
+    /// The session picker of `--resume` without a session id.
+    ResumePicker,
+    /// Any other list of options. A screen a newer daemon names and this
+    /// build does not know reads as this too.
+    #[serde(other)]
+    Unknown,
 }
+
+/// Longest `startup_text`; a screen is a few hundred characters.
+const STARTUP_TEXT_MAX_CHARS: usize = 1000;
 
 /// Whether `line` is the option `label`, whole or only its start: Claude Code
 /// wraps a label too wide for the pane onto the next line, or cuts it with `…`.
@@ -73,14 +93,138 @@ fn option_text(line: &str) -> &str {
     line.trim().trim_start_matches('❯').trim_start()
 }
 
+/// The column where a list line's text starts, past its indent, the `❯`
+/// selection marker and the `✔` that marks a current choice, and that text.
+fn list_text(line: &str) -> (usize, &str) {
+    let mut rest = line.trim_start();
+    for marker in ['❯', '✔'] {
+        if let Some(after) = rest.strip_prefix(marker) {
+            rest = after.trim_start();
+        }
+    }
+    let column = line[..line.len() - rest.len()].chars().count();
+    (column, rest.trim_end())
+}
+
+/// Lines of `screen` that form the last selection list on it: the line Claude
+/// marks with `❯` and the lines next to it whose text starts in the same
+/// column (an unselected option is indented by the marker's width). Returns
+/// the index of the list's first line and its lines.
+fn option_list<'a>(lines: &[&'a str]) -> Option<(usize, Vec<&'a str>)> {
+    let selected = lines
+        .iter()
+        .rposition(|line| line.trim_start().starts_with('❯'))?;
+    let (column, _) = list_text(lines[selected]);
+    let in_list = |line: &&str| {
+        let (line_column, text) = list_text(line);
+        line_column == column && !text.is_empty()
+    };
+    let first = lines[..selected]
+        .iter()
+        .rposition(|line| !in_list(line))
+        .map_or(0, |before| before + 1);
+    let last = lines[selected..]
+        .iter()
+        .position(|line| !in_list(line))
+        .map_or(lines.len(), |after| selected + after);
+    let options = lines[first..last]
+        .iter()
+        .map(|line| list_text(line).1)
+        .collect();
+    Some((first, options))
+}
+
+/// A line drawn across a dialog: box-drawing or dash characters only.
+fn is_rule(line: &str) -> bool {
+    let line = line.trim();
+    !line.is_empty()
+        && line
+            .chars()
+            .all(|ch| matches!(ch, '─' | '━' | '╌' | '═' | '-'))
+}
+
 impl ApiClaudeStartupDialog {
     /// The dialog Claude shows on `screen` (a pane's visible text), if any.
+    /// Callers read the screen only while `claude` runs in the foreground and
+    /// has not connected, so any list of options there is one of its screens.
     pub fn detect(screen: &str) -> Option<Self> {
-        [Self::Trust, Self::Channels].into_iter().find(|dialog| {
-            (screen.contains(dialog.marker())
+        let answerable = [Self::Trust, Self::Channels].into_iter().find(|dialog| {
+            (dialog
+                .marker()
+                .is_some_and(|marker| screen.contains(marker))
                 && screen.lines().any(|line| dialog.is_confirm_option(line)))
                 || dialog.options_on_screen(screen)
-        })
+        });
+        if answerable.is_some() {
+            return answerable;
+        }
+        let lines: Vec<&str> = screen.lines().collect();
+        let has_line = |text: &str| lines.iter().any(|line| line.trim() == text);
+        if screen.contains("Claude Code running in Bypass Permissions mode")
+            && lines
+                .iter()
+                .any(|line| option_text(line) == "Yes, I accept")
+        {
+            return Some(Self::BypassPermissions);
+        }
+        if has_line("Resume session") && screen.contains("Enter to resume") {
+            return Some(Self::ResumePicker);
+        }
+        if screen.contains("Choose the text style that looks best with your terminal")
+            || has_line("Select login method:")
+        {
+            return Some(Self::Onboarding);
+        }
+        // One `❯` line alone is Claude's own prompt, not a choice.
+        option_list(&lines)
+            .filter(|(_, options)| options.len() >= 2)
+            .map(|_| Self::Unknown)
+    }
+
+    /// What a person would read on the dialog's screen: its question (the
+    /// line under the rule that opens the dialog, else the paragraph above the
+    /// options) and the options' labels, as `"<question> [<a> | <b>]"`. `None`
+    /// when the screen shows no list of options.
+    pub fn describe(screen: &str) -> Option<String> {
+        let lines: Vec<&str> = screen.lines().collect();
+        let (first, options) = option_list(&lines)?;
+        let above = &lines[..first];
+        let question = match above.iter().rposition(|line| is_rule(line)) {
+            Some(rule) => above[rule + 1..]
+                .iter()
+                .map(|line| line.trim())
+                .find(|line| !line.is_empty())
+                .map(str::to_string),
+            None => {
+                let end = above
+                    .iter()
+                    .rposition(|line| !line.trim().is_empty())
+                    .map(|last| last + 1);
+                end.map(|end| {
+                    let start = above[..end]
+                        .iter()
+                        .rposition(|line| line.trim().is_empty() || is_rule(line))
+                        .map_or(0, |gap| gap + 1);
+                    above[start..end]
+                        .iter()
+                        .map(|line| line.trim())
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                })
+            }
+        };
+        let options = options.join(" | ");
+        let text = match question {
+            Some(question) if !question.is_empty() => format!("{question} [{options}]"),
+            _ => format!("[{options}]"),
+        };
+        Some(text.chars().take(STARTUP_TEXT_MAX_CHARS).collect())
+    }
+
+    /// Whether `claude start` answers this dialog itself: the channel warning
+    /// always, the folder trust with `--trust`. The others wait for a person.
+    pub fn is_answerable(self) -> bool {
+        matches!(self, Self::Trust | Self::Channels)
     }
 
     /// Whether each of the dialog's options stands on a line of its own (any
@@ -94,7 +238,8 @@ impl ApiClaudeStartupDialog {
                 &["Yes, I trust this folder"],
                 &["No, exit", "No, continue without these permissions"],
             ],
-            Self::Channels => &[&[Self::Channels.confirm_label()], &["2. Exit"]],
+            Self::Channels => &[&["1. I am using this for local development"], &["2. Exit"]],
+            _ => return false,
         };
         let lines: Vec<&str> = screen.lines().map(option_text).collect();
         options.iter().all(|spellings| {
@@ -104,18 +249,21 @@ impl ApiClaudeStartupDialog {
         })
     }
 
-    /// The option that accepts the dialog, as Claude prints it.
-    fn confirm_label(self) -> &'static str {
+    /// The option that accepts the dialog, as Claude prints it; `None` for
+    /// the dialogs `claude start` leaves to a person.
+    fn confirm_label(self) -> Option<&'static str> {
         match self {
-            Self::Trust => "Yes, I trust this folder",
-            Self::Channels => "1. I am using this for local development",
+            Self::Trust => Some("Yes, I trust this folder"),
+            Self::Channels => Some("1. I am using this for local development"),
+            _ => None,
         }
     }
 
     /// Whether the screen `line` is the confirming option, selected or not,
     /// whole or cut short by a narrow pane.
     pub fn is_confirm_option(self, line: &str) -> bool {
-        shows_option(option_text(line), self.confirm_label())
+        self.confirm_label()
+            .is_some_and(|label| shows_option(option_text(line), label))
     }
 
     /// Whether the confirming option is the selected one (`❯` before it).
@@ -125,10 +273,12 @@ impl ApiClaudeStartupDialog {
             .any(|line| line.trim_start().starts_with('❯') && self.is_confirm_option(line))
     }
 
-    fn marker(self) -> &'static str {
+    /// The title line of an answerable dialog.
+    fn marker(self) -> Option<&'static str> {
         match self {
-            Self::Trust => "Accessing workspace:",
-            Self::Channels => "WARNING: Loading development channels",
+            Self::Trust => Some("Accessing workspace:"),
+            Self::Channels => Some("WARNING: Loading development channels"),
+            _ => None,
         }
     }
 }
@@ -166,6 +316,11 @@ pub struct ApiClaudeSession {
     /// it connected or when none is shown.
     #[serde(default)]
     pub startup_dialog: Option<ApiClaudeStartupDialog>,
+    /// The start-up dialog's question and option labels as read from the
+    /// screen (`"<question> [<a> | <b>]"`), present with `startup_dialog`.
+    /// Read-only: nothing answers it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub startup_text: Option<String>,
     /// The pane's foreground process (`claude`, `vim`, ...), probed only on
     /// request (`?probe_foreground=true`) while `claude` is not connected.
     /// Absent at a shell prompt.
@@ -455,10 +610,11 @@ mod tests {
             Some(ApiClaudeStartupDialog::Channels)
         );
         assert!(ApiClaudeStartupDialog::Channels.confirm_selected(channels));
-        // A cut too short to tell the label apart does not.
+        // A cut too short to tell the label apart is not the trust dialog,
+        // only a list of options `claude start` leaves alone.
         assert_eq!(
             ApiClaudeStartupDialog::detect(" ❯ No…\n   Yes, I trust this folder"),
-            None
+            Some(ApiClaudeStartupDialog::Unknown)
         );
     }
 
@@ -470,10 +626,11 @@ mod tests {
             Some(ApiClaudeStartupDialog::Channels)
         );
         assert!(ApiClaudeStartupDialog::Channels.confirm_selected(channels));
-        // A first line too short to tell the label apart does not.
+        // A first line too short to tell the label apart is not the trust
+        // dialog, only a list of options `claude start` leaves alone.
         assert_eq!(
             ApiClaudeStartupDialog::detect(" ❯ No, cont\n   inue\n   Yes, I trust this folder"),
-            None
+            Some(ApiClaudeStartupDialog::Unknown)
         );
     }
 
@@ -506,6 +663,177 @@ mod tests {
             None
         );
         assert_eq!(ApiClaudeStartupDialog::detect("$ ls\nsrc"), None);
+    }
+
+    // Screens of Claude Code 2.1.340 in a 100-column pane, trailing spaces cut.
+    const ONBOARDING_THEME_SCREEN: &str = "\
+.......█ █   █ █..........................................
+
+ Let's get started.
+
+ Choose the text style that looks best with your terminal
+ To change this later, run /theme
+
+ ❯ ✔ Auto (match terminal)
+     Dark mode
+     Light mode
+     Dark mode (colorblind-friendly)
+
+ ╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
+  1  function greet() {
+ ╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
+  Syntax theme: Monokai Extended (ctrl+t to disable)";
+
+    const ONBOARDING_LOGIN_SCREEN: &str = "\
+ Claude Code can be used with your Claude subscription or billed based on API usage through your
+ Console account.
+
+ Select login method:
+
+ ❯ 1. Claude account with subscription · Individual, Team, or Enterprise
+   2. Anthropic Console account · API usage billing
+   3. 3rd-party platform · Bedrock, Microsoft Foundry, Google Vertex AI";
+
+    const BYPASS_SCREEN: &str = "\
+────────────────────────────────────────────────────────────
+  WARNING: Claude Code running in Bypass Permissions mode
+
+  In Bypass Permissions mode, Claude Code will not ask for your approval before running
+  potentially dangerous commands.
+
+  https://code.claude.com/docs/en/security
+
+  ❯ No, exit
+    Yes, I accept
+
+  Enter to confirm · Esc to cancel";
+
+    const RESUME_SCREEN: &str = "\
+────────────────────────────────────────────────────────────
+  Resume session
+
+  ⌕ type to search
+    proj
+
+  ❯ fix the login bug
+    now · 886 bytes
+
+  Space to preview · Enter to resume · ctrl+a to show all projects · ctrl+b to only show current
+  branch · ctrl+r to rename · Esc to close";
+
+    /// Claude's own prompt once it runs, with a shell prompt that uses `❯` above.
+    const CLAUDE_PROMPT_SCREEN: &str = "\
+❯ claude
+ ▐▛███▛█   Claude Code v2.1.340
+▝▜██████▀  Opus 5.5 · API Usage Billing
+  1 more notice hidden (ctrl+o to expand)
+────────────────────────────────────────────────────────────
+❯ Try \"refactor <filepath>\"
+────────────────────────────────────────────────────────────
+  ⏵⏵ auto mode on (shift+tab to cycle) · ← for agents";
+
+    #[test]
+    fn the_blocking_startup_screens_are_named_with_their_text() {
+        use ApiClaudeStartupDialog::{BypassPermissions, Onboarding, ResumePicker};
+        let cases = [
+            (
+                ONBOARDING_THEME_SCREEN,
+                Onboarding,
+                "Choose the text style that looks best with your terminal To change this later, \
+                 run /theme [Auto (match terminal) | Dark mode | Light mode | \
+                 Dark mode (colorblind-friendly)]",
+            ),
+            (
+                ONBOARDING_LOGIN_SCREEN,
+                Onboarding,
+                "Select login method: [1. Claude account with subscription · Individual, Team, \
+                 or Enterprise | 2. Anthropic Console account · API usage billing | \
+                 3. 3rd-party platform · Bedrock, Microsoft Foundry, Google Vertex AI]",
+            ),
+            (
+                BYPASS_SCREEN,
+                BypassPermissions,
+                "WARNING: Claude Code running in Bypass Permissions mode [No, exit | Yes, I accept]",
+            ),
+            (
+                RESUME_SCREEN,
+                ResumePicker,
+                "Resume session [fix the login bug | now · 886 bytes]",
+            ),
+        ];
+        for (screen, dialog, text) in cases {
+            assert_eq!(
+                ApiClaudeStartupDialog::detect(screen),
+                Some(dialog),
+                "{screen}"
+            );
+            assert_eq!(
+                ApiClaudeStartupDialog::describe(screen).as_deref(),
+                Some(text)
+            );
+            assert!(!dialog.is_answerable());
+            assert!(!dialog.confirm_selected(screen));
+        }
+    }
+
+    #[test]
+    fn the_answerable_dialogs_are_described_too() {
+        assert_eq!(
+            ApiClaudeStartupDialog::describe(TRUST_SCREEN).as_deref(),
+            Some(
+                "Quick safety check: Is this a project you created or one you trust? [No, exit | Yes, I trust this folder]"
+            )
+        );
+        assert_eq!(
+            ApiClaudeStartupDialog::describe(CHANNELS_SCREEN).as_deref(),
+            Some(
+                "Channels: server:okena-remote [1. I am using this for local development | 2. Exit]"
+            )
+        );
+    }
+
+    #[test]
+    fn another_list_of_options_is_an_unknown_screen() {
+        let screen = "\
+────────────────────────────────────────
+ Use Claude Code's terminal setup?
+
+ ❯ 1. Yes, use recommended settings
+   2. No, maybe later with /terminal-setup";
+        assert_eq!(
+            ApiClaudeStartupDialog::detect(screen),
+            Some(ApiClaudeStartupDialog::Unknown)
+        );
+        assert_eq!(
+            ApiClaudeStartupDialog::describe(screen).as_deref(),
+            Some(
+                "Use Claude Code's terminal setup? [1. Yes, use recommended settings | 2. No, maybe later with /terminal-setup]"
+            )
+        );
+    }
+
+    #[test]
+    fn claudes_own_prompt_is_no_startup_screen() {
+        assert_eq!(ApiClaudeStartupDialog::detect(CLAUDE_PROMPT_SCREEN), None);
+        assert_eq!(ApiClaudeStartupDialog::detect("❯ claude\n"), None);
+    }
+
+    #[test]
+    fn a_screen_name_this_build_does_not_know_reads_as_unknown() {
+        let dialog: ApiClaudeStartupDialog =
+            serde_json::from_value(json!("a_future_screen")).expect("decodes");
+        assert_eq!(dialog, ApiClaudeStartupDialog::Unknown);
+        assert_eq!(
+            serde_json::to_value(ApiClaudeStartupDialog::BypassPermissions).expect("encodes"),
+            json!("bypass_permissions")
+        );
+    }
+
+    #[test]
+    fn startup_text_is_capped() {
+        let long = format!("{}\n❯ a\n  b", "x".repeat(5000));
+        let text = ApiClaudeStartupDialog::describe(&long).expect("described");
+        assert_eq!(text.chars().count(), STARTUP_TEXT_MAX_CHARS);
     }
 
     #[test]

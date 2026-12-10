@@ -219,14 +219,16 @@ pub fn cli_start(
             // with, and nothing here can see them. Carrying on would hand the
             // caller a session it may not have asked for (another `--resume`,
             // another permission mode), so refuse and say how to go on.
-            Launch::Resume if !claude_args.is_empty() => {
+            // Only a person can answer these; the first poll says which.
+            Launch::Resume(dialog) if is_blocking(dialog) => {}
+            Launch::Resume(_) if !claude_args.is_empty() => {
                 return Err(format!(
                     "{terminal_id}: a claude already waits on a start-up dialog here, with \
                      arguments start cannot check; rerun without `-- …` to resume it as it \
                      is, or exit it and rerun"
                 ));
             }
-            Launch::Resume => {}
+            Launch::Resume(_) => {}
         }
         let session = wait_until_connected(
             &token,
@@ -394,15 +396,15 @@ fn remote_settings(token: &str) -> Result<RemoteSettings, String> {
 #[derive(Debug, PartialEq)]
 enum Launch {
     Type,
-    Resume,
+    Resume(ApiClaudeStartupDialog),
 }
 
 fn launch(session: &ApiClaudeSession) -> Result<Launch, String> {
     if session.hooks_attached || session.channel_attached {
         return Err("a connected claude already runs here".into());
     }
-    if session.startup_dialog.is_some() {
-        return Ok(Launch::Resume);
+    if let Some(dialog) = session.startup_dialog {
+        return Ok(Launch::Resume(dialog));
     }
     match &session.foreground_command {
         Some(command) => Err(format!(
@@ -592,6 +594,15 @@ enum StartStep {
     Answer(ApiClaudeStartupDialog),
     /// The trust dialog is open and `--trust` was not given.
     NeedsTrust,
+    /// A screen only a person can answer.
+    Blocked(ApiClaudeStartupDialog),
+}
+
+/// A start-up screen `claude start` stops at at once. An unknown screen may
+/// be one that passes on its own, so start waits it out and names it on
+/// timeout.
+fn is_blocking(dialog: ApiClaudeStartupDialog) -> bool {
+    !dialog.is_answerable() && dialog != ApiClaudeStartupDialog::Unknown
 }
 
 fn start_step(session: &ApiClaudeSession, wait_for_channel: bool, trust: bool) -> StartStep {
@@ -602,9 +613,35 @@ fn start_step(session: &ApiClaudeSession, wait_for_channel: bool, trust: bool) -
     };
     match session.startup_dialog {
         _ if connected => StartStep::Connected,
-        None => StartStep::Wait,
+        None | Some(ApiClaudeStartupDialog::Unknown) => StartStep::Wait,
         Some(ApiClaudeStartupDialog::Trust) if !trust => StartStep::NeedsTrust,
+        Some(dialog) if is_blocking(dialog) => StartStep::Blocked(dialog),
         Some(dialog) => StartStep::Answer(dialog),
+    }
+}
+
+/// Why `claude start` stops at `dialog`, with the screen's `text` and how to
+/// go on.
+fn blocked_error(dialog: ApiClaudeStartupDialog, text: Option<&str>, terminal_id: &str) -> String {
+    let shown = text.map(|text| format!(" ({text})")).unwrap_or_default();
+    match dialog {
+        ApiClaudeStartupDialog::Onboarding => format!(
+            "claude waits on its first-run onboarding{shown}; finish it once in the terminal \
+             ({terminal_id}), or set \"hasCompletedOnboarding\": true and a \"theme\" in the \
+             .claude.json of its config directory before the start"
+        ),
+        ApiClaudeStartupDialog::BypassPermissions => format!(
+            "claude asks to accept Bypass Permissions mode{shown}; start does not accept it for \
+             you: answer it in the terminal ({terminal_id}), or start without \
+             --dangerously-skip-permissions"
+        ),
+        ApiClaudeStartupDialog::ResumePicker => format!(
+            "claude shows its session picker{shown}; start cannot pick a session: pick it in the \
+             terminal ({terminal_id}), or exit it and pass the id (-- --resume <id>)"
+        ),
+        _ => format!(
+            "claude waits on a start-up screen{shown}; answer it in the terminal ({terminal_id})"
+        ),
     }
 }
 
@@ -620,22 +657,31 @@ fn wait_until_connected(
 ) -> Result<ApiClaudeSession, String> {
     let deadline = Instant::now() + timeout;
     let mut last_key: Option<Instant> = None;
+    // The unknown screen the last poll found, named if the start times out.
+    let mut unknown_screen: Option<String> = None;
     loop {
         if Instant::now() > deadline {
-            let mut error = format!(
-                "claude did not connect within {}s; check the terminal (okena read {terminal_id})",
-                timeout.as_secs()
-            );
-            if typed_args {
-                error = format!("{error}\n{UNCONNECTED_ARGS_HINT}");
-            }
-            return Err(error);
+            return Err(connect_timeout_error(
+                terminal_id,
+                timeout,
+                unknown_screen.as_deref(),
+                typed_args,
+            ));
         }
         std::thread::sleep(START_POLL_INTERVAL);
         let session = fetch_session(token, terminal_id)?;
+        unknown_screen = (session.startup_dialog == Some(ApiClaudeStartupDialog::Unknown))
+            .then(|| session.startup_text.clone().unwrap_or_default());
         let dialog = match start_step(&session, wait_for_channel, trust) {
             StartStep::Connected => return Ok(session),
             StartStep::Wait => continue,
+            StartStep::Blocked(dialog) => {
+                return Err(blocked_error(
+                    dialog,
+                    session.startup_text.as_deref(),
+                    terminal_id,
+                ));
+            }
             StartStep::NeedsTrust => {
                 // A rerun with `--trust` resumes this claude, which already
                 // has the `--` arguments; repeating them would be refused.
@@ -664,6 +710,36 @@ fn wait_until_connected(
         });
         api_action(token, &body.to_string())?;
         last_key = Some(Instant::now());
+    }
+}
+
+/// The error of a start whose `claude` did not connect in time: the unknown
+/// screen it waits on, if the last poll found one, else a pointer to the
+/// terminal.
+fn connect_timeout_error(
+    terminal_id: &str,
+    timeout: Duration,
+    unknown_screen: Option<&str>,
+    typed_args: bool,
+) -> String {
+    let secs = timeout.as_secs();
+    let error = match unknown_screen {
+        Some("") => format!(
+            "claude did not connect within {secs}s: it waits on a start-up screen Okena does not \
+             know; answer it in the terminal (okena read {terminal_id})"
+        ),
+        Some(text) => format!(
+            "claude did not connect within {secs}s: it waits on a start-up screen Okena does not \
+             know ({text}); answer it in the terminal (okena read {terminal_id})"
+        ),
+        None => format!(
+            "claude did not connect within {secs}s; check the terminal (okena read {terminal_id})"
+        ),
+    };
+    if typed_args && unknown_screen.is_none() {
+        format!("{error}\n{UNCONNECTED_ARGS_HINT}")
+    } else {
+        error
     }
 }
 
@@ -949,6 +1025,10 @@ fn startup_dialog_label(dialog: Option<ApiClaudeStartupDialog>) -> &'static str 
     match dialog {
         Some(ApiClaudeStartupDialog::Trust) => "trust",
         Some(ApiClaudeStartupDialog::Channels) => "channels",
+        Some(ApiClaudeStartupDialog::Onboarding) => "onboarding",
+        Some(ApiClaudeStartupDialog::BypassPermissions) => "bypass_permissions",
+        Some(ApiClaudeStartupDialog::ResumePicker) => "resume_picker",
+        Some(ApiClaudeStartupDialog::Unknown) => "unknown",
         None => "-",
     }
 }
@@ -987,6 +1067,7 @@ fn show_lines(labeled: &LabeledSession) -> Vec<String> {
         format!("transcript\t{}", yes_no(s.has_transcript)),
         format!("queued\t{}", s.queued_prompts),
         format!("startup_dialog\t{}", startup_dialog_label(s.startup_dialog)),
+        format!("startup_text\t{}", s.startup_text.as_deref().unwrap_or("-")),
     ];
     for subagent in &s.running_subagents {
         lines.push(format!(
@@ -1160,6 +1241,7 @@ mod tests {
             }],
             pr_links: vec![],
             startup_dialog: None,
+            startup_text: None,
             foreground_command: None,
         }
     }
@@ -1267,6 +1349,14 @@ mod tests {
         assert!(lines.contains(&"startup_dialog\ttrust".to_string()));
         let lines = show_lines(&LabeledSession::new(&state, session("t1")));
         assert!(lines.contains(&"startup_dialog\t-".to_string()));
+        assert!(lines.contains(&"startup_text\t-".to_string()));
+
+        let mut unknown = session("t1");
+        unknown.startup_dialog = Some(ApiClaudeStartupDialog::Unknown);
+        unknown.startup_text = Some("Use terminal setup? [Yes | No]".into());
+        let lines = show_lines(&LabeledSession::new(&state, unknown));
+        assert!(lines.contains(&"startup_dialog\tunknown".to_string()));
+        assert!(lines.contains(&"startup_text\tUse terminal setup? [Yes | No]".to_string()));
     }
 
     const TRUST_SCREEN: &str = " Accessing workspace:\n ❯ No, exit\n   Yes, I trust this folder";
@@ -1442,7 +1532,10 @@ mod tests {
 
         let mut waiting = unconnected(Some("claude"));
         waiting.startup_dialog = Some(ApiClaudeStartupDialog::Trust);
-        assert_eq!(launch(&waiting), Ok(Launch::Resume));
+        assert_eq!(
+            launch(&waiting),
+            Ok(Launch::Resume(ApiClaudeStartupDialog::Trust))
+        );
 
         assert!(launch(&unconnected(Some("vim"))).is_err());
         // Claude that runs without Okena's hooks would take `claude` as a prompt.
@@ -1641,7 +1734,14 @@ mod tests {
         // A dialog of a starting claude is resumed without waiting.
         let mut waiting = unconnected(Some("claude"));
         waiting.startup_dialog = Some(ApiClaudeStartupDialog::Channels);
-        assert_eq!(run(vec![Ok(waiting)], 12), (Ok(Ok(Launch::Resume)), 1, 0));
+        assert_eq!(
+            run(vec![Ok(waiting)], 12),
+            (
+                Ok(Ok(Launch::Resume(ApiClaudeStartupDialog::Channels))),
+                1,
+                0
+            )
+        );
 
         // A probe that fails says why, instead of an old refusal.
         let (result, _, _) = run(vec![ok(Some("git")), Err("terminal not found".into())], 12);
@@ -1650,7 +1750,9 @@ mod tests {
 
     #[test]
     fn start_steps_follow_the_dialogs_and_the_connection() {
-        use ApiClaudeStartupDialog::{Channels, Trust};
+        use ApiClaudeStartupDialog::{
+            BypassPermissions, Channels, Onboarding, ResumePicker, Trust, Unknown,
+        };
         let mut session = unconnected(Some("claude"));
         assert_eq!(start_step(&session, true, false), StartStep::Wait);
 
@@ -1664,12 +1766,54 @@ mod tests {
             StartStep::Answer(Channels)
         );
 
+        // Only a person can answer these, `--trust` or not.
+        for dialog in [Onboarding, BypassPermissions, ResumePicker] {
+            session.startup_dialog = Some(dialog);
+            assert_eq!(start_step(&session, true, true), StartStep::Blocked(dialog));
+        }
+        // An unknown screen may pass on its own.
+        session.startup_dialog = Some(Unknown);
+        assert_eq!(start_step(&session, true, true), StartStep::Wait);
+
         session.startup_dialog = None;
         session.hooks_attached = true;
         assert_eq!(start_step(&session, true, false), StartStep::Wait);
         assert_eq!(start_step(&session, false, false), StartStep::Connected);
         session.channel_attached = true;
         assert_eq!(start_step(&session, true, false), StartStep::Connected);
+    }
+
+    #[test]
+    fn a_blocked_start_says_what_waits_and_how_to_go_on() {
+        let error = blocked_error(
+            ApiClaudeStartupDialog::ResumePicker,
+            Some("Resume session [fix the parser | add tests]"),
+            "t1",
+        );
+        assert!(error.contains("(Resume session [fix the parser | add tests])"));
+        assert!(error.contains("--resume <id>"));
+        assert!(error.contains("t1"));
+
+        let error = blocked_error(ApiClaudeStartupDialog::BypassPermissions, None, "t1");
+        assert!(error.contains("--dangerously-skip-permissions"));
+        assert!(!error.contains("()"));
+        let error = blocked_error(ApiClaudeStartupDialog::Onboarding, None, "t1");
+        assert!(error.contains("hasCompletedOnboarding"));
+    }
+
+    #[test]
+    fn a_start_that_times_out_names_the_unknown_screen() {
+        let timeout = Duration::from_secs(30);
+        let error =
+            connect_timeout_error("t1", timeout, Some("Use terminal setup? [Yes | No]"), true);
+        assert!(error.contains("does not know (Use terminal setup? [Yes | No])"));
+        assert!(error.contains("okena read t1"));
+        // The args hint is for a claude that started but never connected.
+        assert!(!error.contains(UNCONNECTED_ARGS_HINT));
+
+        let error = connect_timeout_error("t1", timeout, None, true);
+        assert!(error.contains("within 30s; check the terminal"));
+        assert!(error.contains(UNCONNECTED_ARGS_HINT));
     }
 
     fn turn_session(busy: Option<bool>) -> ApiClaudeSession {

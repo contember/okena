@@ -65,9 +65,17 @@ Before it connects, `claude` may wait on a start-up dialog: the folder-trust
 question, then the development-channels warning that Okena's own
 `--dangerously-load-development-channels` causes. While neither the hooks nor
 the channel are attached, a session read reads the pane's screen:
-`startup_dialog` names the dialog (`trust`, `channels` or `null`) only while
-`claude` is the foreground process, so a dialog left on screen by a `claude`
-that exited does not count (a dialog on screen costs a foreground probe).
+`startup_dialog` names the dialog only while `claude` is the foreground
+process, so a dialog left on screen by a `claude` that exited does not count (a
+dialog on screen costs a foreground probe). It is `trust`, `channels`,
+`onboarding` (the first-run theme or login screen), `bypass_permissions` (the
+`--dangerously-skip-permissions` warning), `resume_picker` (`--resume` without
+an id), `unknown` (another screen with a `❯` option list) or `null`.
+`startup_text` (at most 1000 characters) is the screen's question and options
+as `question [option | option]`, for any of them. A client older than a
+variant fails to parse a session that shows it, so new variants come with
+this field. `/v1/state` does not carry either: it would cost a foreground
+probe of every pane on every poll.
 `?probe_foreground=true` also reports that process as `foreground_command`
 (absent at a shell prompt).
 
@@ -93,7 +101,15 @@ preload's decision (`GUARDED_FLAGS` and `SUBCOMMANDS` in
 and after typed `--` arguments a connection timeout names them as one possible
 cause, next to a slow start. It accepts the
 channels warning; the trust dialog only with `--trust`, else it exits 1 and
-leaves the dialog open, and a second run with `--trust` resumes from it. A key
+leaves the dialog open, and a second run with `--trust` resumes from it. It
+answers nothing else: on `onboarding`, `bypass_permissions` or `resume_picker`
+it exits 1 at once with `startup_text` and what to do (finish onboarding once,
+or set `hasCompletedOnboarding` and `theme` in the config directory's
+`.claude.json`; answer the warning in the pane or start without
+`--dangerously-skip-permissions`; pick the session in the pane or pass
+`-- --resume <id>`), and leaves the screen open. An `unknown` screen may pass
+on its own, so it keeps waiting, and a timeout while one shows names its
+`startup_text`. A key
 is sent only when a fresh read of the screen still shows the dialog the session
 named: an arrow towards the confirming option, or Enter on it, at most one key
 per 700 ms. Once the channel is attached (with `claude_remote_channel` off:
@@ -121,7 +137,7 @@ answering a dialog never does.
 
 | Endpoint | Purpose |
 |---|---|
-| `GET /v1/claude/terminals/{id}?probe_foreground=` | Session: `session_id`, `hooks_attached`, `busy`, open `dialogs`, `running_subagents`, `pr_links`, `startup_dialog`, `foreground_command` |
+| `GET /v1/claude/terminals/{id}?probe_foreground=` | Session: `session_id`, `hooks_attached`, `busy`, open `dialogs`, `running_subagents`, `pr_links`, `startup_dialog`, `startup_text`, `foreground_command` |
 | `GET /v1/claude/sessions/{session_id}` | The session of the pane that runs it, same shape as above (`terminal_id` names the pane); `404` when no pane does |
 | `GET /v1/claude/terminals/{id}/transcript?cursor=&before=&session_id=&agent_id=` | Transcript page, see [Transcript](#transcript) |
 | `GET /v1/claude/terminals/{id}/subagents` | The session's subagents, see [Subagents](#subagents) |
