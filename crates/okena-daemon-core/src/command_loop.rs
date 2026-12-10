@@ -4648,7 +4648,13 @@ pub async fn daemon_command_loop(
                 probe_foreground,
                 read_screen,
             } => {
-                let terminal = terminals.lock().get(&terminal_id).cloned();
+                // A persisted pane nothing has touched since a restart is not
+                // spawned yet; a headless daemon has no view that would.
+                let terminal = {
+                    let app_settings = settings.lock().clone();
+                    let ws = workspace.lock();
+                    ensure_terminal(&terminal_id, &terminals, &*backend, &ws, &app_settings)
+                };
                 match terminal {
                     Some(terminal) => {
                         let info = ClaudeTerminalInfo {
@@ -7147,6 +7153,118 @@ mod tests {
                     unknown,
                     CommandResult::Err(ref error) if error == "terminal not found: missing"
                 ));
+
+                drop(bridge_tx);
+                handle.await.expect("loop task joins");
+            })
+            .await;
+    }
+
+    /// Reattaches every terminal it is asked to, recording the ids.
+    struct ReconnectingBackend {
+        reconnected: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl TerminalBackend for ReconnectingBackend {
+        fn transport(&self) -> Arc<dyn TerminalTransport> {
+            Arc::new(crate::test_support::StubTransport)
+        }
+
+        fn create_terminal(
+            &self,
+            _cwd: &str,
+            _shell: Option<&ShellType>,
+        ) -> anyhow::Result<String> {
+            anyhow::bail!("reconnecting backend: create_terminal not supported")
+        }
+
+        fn reconnect_terminal(
+            &self,
+            terminal_id: &str,
+            _cwd: &str,
+            _shell: Option<&ShellType>,
+        ) -> anyhow::Result<String> {
+            self.reconnected.lock().push(terminal_id.to_string());
+            Ok(terminal_id.to_string())
+        }
+
+        fn kill(&self, _terminal_id: &str) {}
+
+        fn capture_buffer(&self, _terminal_id: &str) -> Option<std::path::PathBuf> {
+            None
+        }
+
+        fn supports_buffer_capture(&self) -> bool {
+            false
+        }
+
+        fn is_remote(&self) -> bool {
+            false
+        }
+
+        fn get_shell_pid(&self, _terminal_id: &str) -> Option<u32> {
+            None
+        }
+
+        fn get_service_pids(&self, _terminal_id: &str) -> Vec<u32> {
+            Vec::new()
+        }
+    }
+
+    /// After a restart a headless daemon has spawned no pane; a Claude session
+    /// read must spawn a persisted one, as a screen read does, instead of
+    /// answering "terminal not found".
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn claude_terminal_info_spawns_a_persisted_pane() {
+        let mut h = harness();
+        let reconnected = Arc::new(Mutex::new(Vec::new()));
+        h.backend = Arc::new(ReconnectingBackend {
+            reconnected: reconnected.clone(),
+        });
+        h.workspace = Arc::new(Mutex::new(Workspace::new(
+            workspace_with_initialized_terminal("persisted"),
+        )));
+        let terminals = h.terminals.clone();
+        let (bridge_tx, bridge_rx) = bridge_channel();
+
+        let local = tokio::task::LocalSet::new();
+        local
+            .run_until(async move {
+                let handle = h.spawn_loop(bridge_rx);
+
+                let info = request(
+                    &bridge_tx,
+                    RemoteCommand::ClaudeTerminalInfo {
+                        terminal_id: "persisted".to_string(),
+                        probe_foreground: false,
+                        read_screen: true,
+                    },
+                    "ClaudeTerminalInfo persisted",
+                )
+                .await;
+                assert!(
+                    matches!(info, CommandResult::Ok(Some(_))),
+                    "expected the pane's info, got {info:?}"
+                );
+                assert_eq!(*reconnected.lock(), ["persisted"]);
+                assert!(terminals.lock().contains_key("persisted"));
+
+                // A terminal in no project's layout is still unknown.
+                let unknown = request(
+                    &bridge_tx,
+                    RemoteCommand::ClaudeTerminalInfo {
+                        terminal_id: "missing".to_string(),
+                        probe_foreground: false,
+                        read_screen: false,
+                    },
+                    "ClaudeTerminalInfo missing",
+                )
+                .await;
+                assert!(matches!(
+                    unknown,
+                    CommandResult::Err(ref error) if error == "terminal not found: missing"
+                ));
+                assert_eq!(*reconnected.lock(), ["persisted"]);
 
                 drop(bridge_tx);
                 handle.await.expect("loop task joins");

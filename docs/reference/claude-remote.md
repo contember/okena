@@ -111,7 +111,10 @@ is idle with nothing queued; `dialog` when a dialog waits for an answer;
 
 ## Client endpoints
 
-All take the bearer token. Errors have a plain-text body.
+All take the bearer token. Errors have a plain-text body. A terminal route
+spawns (or reattaches) a pane of the saved workspace that nothing has spawned
+yet, as `okena read` does: a headless daemon spawns no pane at start, so after
+a restart the first `claude start` or `claude show` brings it up.
 
 | Endpoint | Purpose |
 |---|---|
