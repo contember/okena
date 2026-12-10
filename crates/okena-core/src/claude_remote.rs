@@ -106,32 +106,79 @@ fn list_text(line: &str) -> (usize, &str) {
     (column, rest.trim_end())
 }
 
-/// Lines of `screen` that form the last selection list on it: the line Claude
-/// marks with `❯` and the lines next to it whose text starts in the same
-/// column (an unselected option is indented by the marker's width). Returns
-/// the index of the list's first line and its lines.
-fn option_list<'a>(lines: &[&'a str]) -> Option<(usize, Vec<&'a str>)> {
+/// The last selection list on a screen.
+struct OptionList {
+    /// Index of the list's first line.
+    first: usize,
+    /// Index of the line after its last.
+    end: usize,
+    options: Vec<String>,
+}
+
+/// The last selection list in `lines`: the line Claude marks with `❯` and
+/// the options next to it whose text starts in the same column (an unselected
+/// option is indented by the marker's width). A deeper line continues the
+/// option above it, which a narrow pane wrapped.
+fn option_list(lines: &[&str]) -> Option<OptionList> {
     let selected = lines
         .iter()
         .rposition(|line| line.trim_start().starts_with('❯'))?;
-    let (column, _) = list_text(lines[selected]);
-    let in_list = |line: &&str| {
+    let (column, text) = list_text(lines[selected]);
+    // An empty `❯` line is Claude's own prompt, not a choice.
+    if text.is_empty() {
+        return None;
+    }
+    // A list marks one line; another `❯` line is a shell prompt.
+    let belongs = |line: &str| {
         let (line_column, text) = list_text(line);
-        line_column == column && !text.is_empty()
+        !line.trim_start().starts_with('❯') && !text.is_empty() && line_column >= column
     };
-    let first = lines[..selected]
+    let mut first = selected;
+    while first > 0 && belongs(lines[first - 1]) {
+        first -= 1;
+    }
+    // A deeper line with no option above it is not part of the list.
+    while list_text(lines[first]).0 > column {
+        first += 1;
+    }
+    let mut end = selected + 1;
+    while end < lines.len() && belongs(lines[end]) {
+        end += 1;
+    }
+    let mut options: Vec<String> = Vec::new();
+    for line in &lines[first..end] {
+        let (line_column, text) = list_text(line);
+        match options.last_mut() {
+            Some(option) if line_column > column => {
+                option.push(' ');
+                option.push_str(text);
+            }
+            _ => options.push(text.to_string()),
+        }
+    }
+    Some(OptionList {
+        first,
+        end,
+        options,
+    })
+}
+
+/// The index of the last rule in `lines`.
+fn last_rule(lines: &[&str]) -> Option<usize> {
+    lines.iter().rposition(|line| is_rule(line))
+}
+
+/// The text between the last rule above a list (else the screen's top) and
+/// the list, its lines joined by spaces, so a title a narrow pane wrapped
+/// still reads whole.
+fn heading(above: &[&str]) -> String {
+    let start = last_rule(above).map_or(0, |rule| rule + 1);
+    above[start..]
         .iter()
-        .rposition(|line| !in_list(line))
-        .map_or(0, |before| before + 1);
-    let last = lines[selected..]
-        .iter()
-        .position(|line| !in_list(line))
-        .map_or(lines.len(), |after| selected + after);
-    let options = lines[first..last]
-        .iter()
-        .map(|line| list_text(line).1)
-        .collect();
-    Some((first, options))
+        .map(|line| line.trim())
+        .filter(|line| !line.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 /// A line drawn across a dialog: box-drawing or dash characters only.
@@ -146,7 +193,9 @@ fn is_rule(line: &str) -> bool {
 impl ApiClaudeStartupDialog {
     /// The dialog Claude shows on `screen` (a pane's visible text), if any.
     /// Callers read the screen only while `claude` runs in the foreground and
-    /// has not connected, so any list of options there is one of its screens.
+    /// has not connected. Other than the answerable dialogs, a screen is named
+    /// by its last list of options only, since text above it may be left from
+    /// an earlier program.
     pub fn detect(screen: &str) -> Option<Self> {
         let answerable = [Self::Trust, Self::Channels].into_iter().find(|dialog| {
             (dialog
@@ -159,26 +208,28 @@ impl ApiClaudeStartupDialog {
             return answerable;
         }
         let lines: Vec<&str> = screen.lines().collect();
-        let has_line = |text: &str| lines.iter().any(|line| line.trim() == text);
-        if screen.contains("Claude Code running in Bypass Permissions mode")
-            && lines
-                .iter()
-                .any(|line| option_text(line) == "Yes, I accept")
-        {
+        let list = option_list(&lines)?;
+        let has_option = |label: &str| list.options.iter().any(|option| option == label);
+        if has_option("No, exit") && has_option("Yes, I accept") {
             return Some(Self::BypassPermissions);
         }
-        if has_line("Resume session") && screen.contains("Enter to resume") {
+        let heading = heading(&lines[..list.first]);
+        if heading.starts_with("Resume session")
+            && lines[list.end..]
+                .iter()
+                .any(|line| line.contains("Enter to resume"))
+        {
             return Some(Self::ResumePicker);
         }
-        if screen.contains("Choose the text style that looks best with your terminal")
-            || has_line("Select login method:")
+        if heading.contains("Choose the text style that looks best with your terminal")
+            || heading.ends_with("Select login method:")
         {
             return Some(Self::Onboarding);
         }
-        // One `❯` line alone is Claude's own prompt, not a choice.
-        option_list(&lines)
-            .filter(|(_, options)| options.len() >= 2)
-            .map(|_| Self::Unknown)
+        // Claude draws a dialog under a rule, with its question above the
+        // options; its own input box has none, a shell no rule.
+        let dialog_shaped = last_rule(&lines[..list.first]).is_some() && !heading.is_empty();
+        (dialog_shaped && list.options.len() >= 2).then_some(Self::Unknown)
     }
 
     /// What a person would read on the dialog's screen: its question (the
@@ -187,9 +238,9 @@ impl ApiClaudeStartupDialog {
     /// when the screen shows no list of options.
     pub fn describe(screen: &str) -> Option<String> {
         let lines: Vec<&str> = screen.lines().collect();
-        let (first, options) = option_list(&lines)?;
-        let above = &lines[..first];
-        let question = match above.iter().rposition(|line| is_rule(line)) {
+        let list = option_list(&lines)?;
+        let above = &lines[..list.first];
+        let question = match last_rule(above) {
             Some(rule) => above[rule + 1..]
                 .iter()
                 .map(|line| line.trim())
@@ -213,7 +264,7 @@ impl ApiClaudeStartupDialog {
                 })
             }
         };
-        let options = options.join(" | ");
+        let options = list.options.join(" | ");
         let text = match question {
             Some(question) if !question.is_empty() => format!("{question} [{options}]"),
             _ => format!("[{options}]"),
@@ -611,10 +662,10 @@ mod tests {
         );
         assert!(ApiClaudeStartupDialog::Channels.confirm_selected(channels));
         // A cut too short to tell the label apart is not the trust dialog,
-        // only a list of options `claude start` leaves alone.
+        // and without a dialog's rule and question no screen at all.
         assert_eq!(
             ApiClaudeStartupDialog::detect(" ❯ No…\n   Yes, I trust this folder"),
-            Some(ApiClaudeStartupDialog::Unknown)
+            None
         );
     }
 
@@ -626,11 +677,16 @@ mod tests {
             Some(ApiClaudeStartupDialog::Channels)
         );
         assert!(ApiClaudeStartupDialog::Channels.confirm_selected(channels));
+        // The description joins the wrapped label.
+        assert_eq!(
+            ApiClaudeStartupDialog::describe(channels).as_deref(),
+            Some("[1. I am using this for local development | 2. Exit]")
+        );
         // A first line too short to tell the label apart is not the trust
-        // dialog, only a list of options `claude start` leaves alone.
+        // dialog, and without a dialog's rule and question no screen at all.
         assert_eq!(
             ApiClaudeStartupDialog::detect(" ❯ No, cont\n   inue\n   Yes, I trust this folder"),
-            Some(ApiClaudeStartupDialog::Unknown)
+            None
         );
     }
 
@@ -813,9 +869,97 @@ mod tests {
     }
 
     #[test]
+    fn an_unknown_screen_with_a_wrapped_option_is_described_whole() {
+        let screen = "\
+────────────────────────────────────────
+ Use Claude Code's terminal setup?
+
+ ❯ 1. Yes, use recommended
+      settings
+   2. No, maybe later";
+        assert_eq!(
+            ApiClaudeStartupDialog::detect(screen),
+            Some(ApiClaudeStartupDialog::Unknown)
+        );
+        assert_eq!(
+            ApiClaudeStartupDialog::describe(screen).as_deref(),
+            Some(
+                "Use Claude Code's terminal setup? [1. Yes, use recommended settings | 2. No, maybe later]"
+            )
+        );
+    }
+
+    #[test]
     fn claudes_own_prompt_is_no_startup_screen() {
         assert_eq!(ApiClaudeStartupDialog::detect(CLAUDE_PROMPT_SCREEN), None);
         assert_eq!(ApiClaudeStartupDialog::detect("❯ claude\n"), None);
+        // A multi-line prompt in Claude's input box, and the same without
+        // the box's rules.
+        let prompt = "❯ Explain the parser\n  and show examples";
+        let boxed = format!("────────────\n{prompt}\n────────────\n  ? for shortcuts");
+        for screen in [prompt, boxed.as_str()] {
+            assert_eq!(ApiClaudeStartupDialog::detect(screen), None, "{screen}");
+        }
+        // A prompt quoting a screen's title is no screen.
+        assert_eq!(
+            ApiClaudeStartupDialog::detect(
+                "❯ Explain Choose the text style that looks best with your terminal"
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn shell_history_is_no_startup_screen() {
+        for screen in [
+            "❯ cd proj\n❯ export X=1\n❯ ",
+            "❯ cd proj\n❯ claude",
+            "❯ git branch\n  main\n* fix\n❯ claude",
+        ] {
+            assert_eq!(ApiClaudeStartupDialog::detect(screen), None, "{screen}");
+            assert_ne!(
+                ApiClaudeStartupDialog::describe(screen).as_deref(),
+                Some("[]"),
+                "{screen}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_screen_left_by_an_exited_claude_does_not_name_the_new_one() {
+        // The bypass warning answered "No, exit", then a new claude without
+        // the flag drew its own prompt below.
+        let screen = format!(
+            "{BYPASS_SCREEN}\n$ claude\n ▐▛███▛█   Claude Code v2.1.340\n\
+             ────────────\n❯ \n────────────\n  ? for shortcuts"
+        );
+        assert_eq!(ApiClaudeStartupDialog::detect(&screen), None);
+        assert_eq!(ApiClaudeStartupDialog::describe(&screen), None);
+    }
+
+    #[test]
+    fn a_title_wrapped_by_a_narrow_pane_still_names_the_screen() {
+        let bypass = "\
+──────────────────────────────
+  WARNING: Claude Code running
+  in Bypass Permissions mode
+
+  ❯ No, exit
+    Yes, I accept";
+        assert_eq!(
+            ApiClaudeStartupDialog::detect(bypass),
+            Some(ApiClaudeStartupDialog::BypassPermissions)
+        );
+        let theme = "\
+ Choose the text style that looks
+ best with your terminal
+
+ ❯ ✔ Auto (match terminal)
+     Dark mode";
+        assert_eq!(
+            ApiClaudeStartupDialog::detect(theme),
+            Some(ApiClaudeStartupDialog::Onboarding)
+        );
     }
 
     #[test]

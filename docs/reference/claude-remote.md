@@ -70,7 +70,9 @@ process, so a dialog left on screen by a `claude` that exited does not count (a
 dialog on screen costs a foreground probe). It is `trust`, `channels`,
 `onboarding` (the first-run theme or login screen), `bypass_permissions` (the
 `--dangerously-skip-permissions` warning), `resume_picker` (`--resume` without
-an id), `unknown` (another screen with a `❯` option list) or `null`.
+an id), `unknown` (another list of options under a rule and a question) or
+`null`. Except for `trust` and `channels`, a screen is named by the last `❯`
+list on it only, since text above may be left by a program that exited.
 `startup_text` (at most 1000 characters) is the screen's question and options
 as `question [option | option]`, for any of them. A client older than a
 variant fails to parse a session that shows it, so new variants come with
@@ -102,14 +104,17 @@ and after typed `--` arguments a connection timeout names them as one possible
 cause, next to a slow start. It accepts the
 channels warning; the trust dialog only with `--trust`, else it exits 1 and
 leaves the dialog open, and a second run with `--trust` resumes from it. It
-answers nothing else: on `onboarding`, `bypass_permissions` or `resume_picker`
-it exits 1 at once with `startup_text` and what to do (finish onboarding once,
+answers nothing else: once `onboarding`, `bypass_permissions` or
+`resume_picker` has shown for 2 s (a new `claude` may not have drawn over one
+an exited `claude` left yet), it exits 1 with `startup_text` and what to do (finish onboarding once,
 or set `hasCompletedOnboarding` and `theme` in the config directory's
 `.claude.json`; answer the warning in the pane or start without
 `--dangerously-skip-permissions`; pick the session in the pane or pass
 `-- --resume <id>`), and leaves the screen open. An `unknown` screen may pass
 on its own, so it keeps waiting, and a timeout while one shows names its
-`startup_text`. A key
+`startup_text`. A pane that already shows an `unknown` screen before start
+types anything is refused, as a `claude` without Okena's hooks shows its own
+lists. A key
 is sent only when a fresh read of the screen still shows the dialog the session
 named: an arrow towards the confirming option, or Enter on it, at most one key
 per 700 ms. Once the channel is attached (with `claude_remote_channel` off:

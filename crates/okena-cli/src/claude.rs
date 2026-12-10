@@ -26,6 +26,10 @@ const KEY_SETTLE: Duration = Duration::from_millis(700);
 /// gives up (at [`START_POLL_INTERVAL`], about 3 s): a fresh pane's prompt may
 /// still run something short, like the `git` behind a branch indicator.
 const FOREGROUND_SETTLE_ATTEMPTS: u32 = 12;
+/// How long a screen only a person can answer must stay before `claude start`
+/// gives up: until a new `claude` draws, its pane may still show such a
+/// screen left by one that exited.
+const BLOCKED_SETTLE: Duration = Duration::from_secs(2);
 
 /// `okena claude ls [--json]`
 pub fn cli_ls(json_mode: bool) -> i32 {
@@ -215,12 +219,12 @@ pub fn cli_start(
                 });
                 api_action(&token, &run.to_string())?;
             }
+            // Only a person can answer these; the wait below says which.
+            Launch::Resume(dialog) if is_blocking(dialog) => {}
             // The waiting claude runs with whatever arguments it was started
             // with, and nothing here can see them. Carrying on would hand the
             // caller a session it may not have asked for (another `--resume`,
             // another permission mode), so refuse and say how to go on.
-            // Only a person can answer these; the first poll says which.
-            Launch::Resume(dialog) if is_blocking(dialog) => {}
             Launch::Resume(_) if !claude_args.is_empty() => {
                 return Err(format!(
                     "{terminal_id}: a claude already waits on a start-up dialog here, with \
@@ -403,8 +407,21 @@ fn launch(session: &ApiClaudeSession) -> Result<Launch, String> {
     if session.hooks_attached || session.channel_attached {
         return Err("a connected claude already runs here".into());
     }
-    if let Some(dialog) = session.startup_dialog {
-        return Ok(Launch::Resume(dialog));
+    match session.startup_dialog {
+        // May also be a claude that runs without Okena's hooks.
+        Some(ApiClaudeStartupDialog::Unknown) => {
+            let shown = session
+                .startup_text
+                .as_deref()
+                .map(|text| format!(" ({text})"))
+                .unwrap_or_default();
+            return Err(format!(
+                "claude runs in the foreground and shows a screen Okena does not know{shown}; \
+                 answer or exit it in the terminal"
+            ));
+        }
+        Some(dialog) => return Ok(Launch::Resume(dialog)),
+        None => {}
     }
     match &session.foreground_command {
         Some(command) => Err(format!(
@@ -620,6 +637,19 @@ fn start_step(session: &ApiClaudeSession, wait_for_channel: bool, trust: bool) -
     }
 }
 
+/// Since when the polls up to `step` have shown its blocking screen.
+fn blocked_since(
+    blocked: Option<(ApiClaudeStartupDialog, Instant)>,
+    step: &StartStep,
+    now: Instant,
+) -> Option<(ApiClaudeStartupDialog, Instant)> {
+    match (step, blocked) {
+        (StartStep::Blocked(dialog), Some((seen, since))) if seen == *dialog => Some((seen, since)),
+        (StartStep::Blocked(dialog), _) => Some((*dialog, now)),
+        _ => None,
+    }
+}
+
 /// Why `claude start` stops at `dialog`, with the screen's `text` and how to
 /// go on.
 fn blocked_error(dialog: ApiClaudeStartupDialog, text: Option<&str>, terminal_id: &str) -> String {
@@ -659,6 +689,8 @@ fn wait_until_connected(
     let mut last_key: Option<Instant> = None;
     // The unknown screen the last poll found, named if the start times out.
     let mut unknown_screen: Option<String> = None;
+    // The blocking screen the polls have shown since when.
+    let mut blocked: Option<(ApiClaudeStartupDialog, Instant)> = None;
     loop {
         if Instant::now() > deadline {
             return Err(connect_timeout_error(
@@ -672,15 +704,20 @@ fn wait_until_connected(
         let session = fetch_session(token, terminal_id)?;
         unknown_screen = (session.startup_dialog == Some(ApiClaudeStartupDialog::Unknown))
             .then(|| session.startup_text.clone().unwrap_or_default());
-        let dialog = match start_step(&session, wait_for_channel, trust) {
+        let step = start_step(&session, wait_for_channel, trust);
+        blocked = blocked_since(blocked, &step, Instant::now());
+        let dialog = match step {
             StartStep::Connected => return Ok(session),
             StartStep::Wait => continue,
             StartStep::Blocked(dialog) => {
-                return Err(blocked_error(
-                    dialog,
-                    session.startup_text.as_deref(),
-                    terminal_id,
-                ));
+                if blocked.is_some_and(|(_, since)| since.elapsed() >= BLOCKED_SETTLE) {
+                    return Err(blocked_error(
+                        dialog,
+                        session.startup_text.as_deref(),
+                        terminal_id,
+                    ));
+                }
+                continue;
             }
             StartStep::NeedsTrust => {
                 // A rerun with `--trust` resumes this claude, which already
@@ -736,7 +773,7 @@ fn connect_timeout_error(
             "claude did not connect within {secs}s; check the terminal (okena read {terminal_id})"
         ),
     };
-    if typed_args && unknown_screen.is_none() {
+    if typed_args {
         format!("{error}\n{UNCONNECTED_ARGS_HINT}")
     } else {
         error
@@ -1541,6 +1578,32 @@ mod tests {
         // Claude that runs without Okena's hooks would take `claude` as a prompt.
         assert!(launch(&unconnected(Some("claude"))).is_err());
         assert!(launch(&session("t1")).is_err());
+
+        // An unknown screen may be such a claude's own; it is named, not resumed.
+        let mut unknown = unconnected(Some("claude"));
+        unknown.startup_dialog = Some(ApiClaudeStartupDialog::Unknown);
+        unknown.startup_text = Some("Do you want to proceed? [1. Yes | 2. No]".into());
+        let refused = launch(&unknown).expect_err("refused");
+        assert!(refused.contains("(Do you want to proceed? [1. Yes | 2. No])"));
+    }
+
+    #[test]
+    fn a_blocking_screen_counts_from_the_first_poll_that_showed_it() {
+        use ApiClaudeStartupDialog::{BypassPermissions, ResumePicker};
+        let start = Instant::now();
+        let later = start + Duration::from_secs(1);
+        let first = blocked_since(None, &StartStep::Blocked(BypassPermissions), start);
+        assert_eq!(first, Some((BypassPermissions, start)));
+        assert_eq!(
+            blocked_since(first, &StartStep::Blocked(BypassPermissions), later),
+            Some((BypassPermissions, start))
+        );
+        // Another screen, or none in between, starts over.
+        assert_eq!(
+            blocked_since(first, &StartStep::Blocked(ResumePicker), later),
+            Some((ResumePicker, later))
+        );
+        assert_eq!(blocked_since(first, &StartStep::Wait, later), None);
     }
 
     #[test]
@@ -1808,8 +1871,7 @@ mod tests {
             connect_timeout_error("t1", timeout, Some("Use terminal setup? [Yes | No]"), true);
         assert!(error.contains("does not know (Use terminal setup? [Yes | No])"));
         assert!(error.contains("okena read t1"));
-        // The args hint is for a claude that started but never connected.
-        assert!(!error.contains(UNCONNECTED_ARGS_HINT));
+        assert!(error.contains(UNCONNECTED_ARGS_HINT));
 
         let error = connect_timeout_error("t1", timeout, None, true);
         assert!(error.contains("within 30s; check the terminal"));
