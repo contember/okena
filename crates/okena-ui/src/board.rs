@@ -11,6 +11,7 @@
 //! always the viewer's own.
 
 use gpui::*;
+use okena_core::api::ApiStatusBoard;
 use okena_core::theme::FolderColor;
 pub use okena_core::types::{BoardColumn, default_board_columns};
 use std::sync::LazyLock;
@@ -29,6 +30,21 @@ pub struct StatusBoard<'a> {
     /// The columns come from another daemon's snapshot, so this app's
     /// settings editor cannot change them.
     pub foreign: bool,
+}
+
+impl<'a> StatusBoard<'a> {
+    /// The board a daemon's snapshot carried, under the viewer's master
+    /// switch. Its "No status" position is clamped to its columns, so a
+    /// malformed snapshot cannot index past them.
+    pub fn from_daemon(enabled: bool, board: &'a ApiStatusBoard) -> Self {
+        Self {
+            enabled,
+            columns: &board.columns,
+            no_status_color: board.no_status_color,
+            no_status_at: board.no_status_at.min(board.columns.len()),
+            foreign: true,
+        }
+    }
 }
 
 impl StatusBoard<'_> {
@@ -102,4 +118,39 @@ pub fn status_color(
     cx: &App,
 ) -> Option<FolderColor> {
     status_board_for(connection_id, cx).status_color(status)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ApiStatusBoard, BoardColumn, FolderColor, StatusBoard};
+
+    fn daemon_board(no_status_at: usize) -> ApiStatusBoard {
+        ApiStatusBoard {
+            enabled: false,
+            columns: vec![BoardColumn::new("qa", "QA")],
+            no_status_color: FolderColor::Orange,
+            no_status_at,
+        }
+    }
+
+    #[test]
+    fn a_daemon_board_is_foreign_under_the_viewer_switch() {
+        let daemon = daemon_board(0);
+        let board = StatusBoard::from_daemon(true, &daemon);
+        assert!(
+            board.enabled,
+            "the master switch is the viewer's, not the daemon's"
+        );
+        assert!(board.foreign);
+        assert_eq!(board.columns, daemon.columns.as_slice());
+        assert_eq!(board.no_status_color, FolderColor::Orange);
+        assert_eq!(board.no_status_at, 0);
+        assert!(!StatusBoard::from_daemon(false, &daemon_board(0)).enabled);
+    }
+
+    #[test]
+    fn a_daemon_no_status_position_past_its_columns_is_clamped() {
+        let daemon = daemon_board(7);
+        assert_eq!(StatusBoard::from_daemon(true, &daemon).no_status_at, 1);
+    }
 }
