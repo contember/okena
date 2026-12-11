@@ -201,7 +201,9 @@ fn run_headless(listen_addr: Option<IpAddr>) -> anyhow::Result<()> {
 }
 
 fn main() {
-    if let Some(code) = okena_cli::agent::try_handle_report() {
+    let args: Vec<String> = std::env::args().collect();
+    let startup = okena_cli::StartupArgs::parse(&args);
+    if let Some(code) = okena_cli::agent::try_handle_report(&startup) {
         std::process::exit(code);
     }
     if let Err(error) = okena_remote_server::local::remember_current_executable() {
@@ -209,8 +211,8 @@ fn main() {
     }
 
     // Handle --version before initializing anything (used by updater validation)
-    if std::env::args().any(|a| a == "--version") {
-        println!("okena {}", okena_core::build_info::BUILD_INFO.version);
+    if startup.version {
+        okena_cli::print_version();
         return;
     }
 
@@ -231,23 +233,18 @@ fn main() {
 
     // An unknown or mistyped subcommand fails here, before profile resolution
     // and the start-up bookkeeping below write anything to the profile.
-    if let Some(exit_code) = okena_cli::reject_unparsable_args() {
+    if let Some(exit_code) = startup.reject_unparsable_args() {
         std::process::exit(exit_code);
     }
 
-    let args: Vec<String> = std::env::args().collect();
-
     // Handle --list-profiles before anything else
-    if args.iter().any(|a| a == "--list-profiles") {
+    if startup.list_profiles {
         profiles::list_profiles();
         return;
     }
 
     // Handle --new-profile <name>: create and launch with it
-    let new_profile_name: Option<String> = args
-        .iter()
-        .position(|a| a == "--new-profile")
-        .and_then(|pos| args.get(pos + 1).cloned());
+    let new_profile_name = startup.new_profile.clone();
 
     // Propagate the binary's version into okena-terminal so XTVERSION
     // responses identify as `okena(<version>)` rather than the library's
@@ -259,25 +256,12 @@ fn main() {
     okena_core::process::raise_fd_limit();
 
     // Parse --profile <id> (or --profile=<id>)
-    let profile_flag: Option<String> = args
-        .iter()
-        .position(|a| a == "--profile" || a.starts_with("--profile="))
-        .and_then(|pos| {
-            let a = &args[pos];
-            if let Some(val) = a.strip_prefix("--profile=") {
-                Some(val.to_string())
-            } else {
-                args.get(pos + 1).cloned()
-            }
-        });
+    let profile_flag = startup.profile.clone();
 
     // `claude-remote` runs as a Claude Code hook on every tool call, often
     // several at once: resolve the profile read-only and skip the start-up
     // bookkeeping below, which rewrites profile and version files.
-    if args
-        .get(1)
-        .is_some_and(|arg| arg == okena_cli::CLAUDE_REMOTE_SUBCOMMAND)
-    {
+    if startup.is_claude_remote() {
         match profiles::resolve_existing_profile(profile_flag) {
             Ok(paths) => profiles::init_profile(paths),
             Err(e) => {
@@ -285,7 +269,7 @@ fn main() {
                 std::process::exit(0);
             }
         }
-        std::process::exit(okena_cli::try_handle_cli().unwrap_or(0));
+        std::process::exit(startup.try_handle_cli().unwrap_or(0));
     }
 
     // If --new-profile was given, create the profile first then launch with it
@@ -387,7 +371,7 @@ fn main() {
 
     // Handle CLI subcommands after profile is initialized so that helpers like
     // discover_server() read the right profile's remote.json.
-    if let Some(exit_code) = okena_cli::try_handle_cli() {
+    if let Some(exit_code) = startup.try_handle_cli() {
         std::process::exit(exit_code);
     }
 

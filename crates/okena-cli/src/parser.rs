@@ -2,7 +2,7 @@
 //!
 //! [`Cli`] is the top-level parser; [`Command`] enumerates every subcommand.
 //! `try_handle_cli` claims every invocation that is not a GUI launch (see
-//! `cli_args`), so a mistyped or unknown subcommand fails here instead of
+//! `StartupArgs`), so a mistyped or unknown subcommand fails here instead of
 //! launching the GUI.
 
 use clap::{Parser, Subcommand};
@@ -107,6 +107,7 @@ pub enum Command {
 
     // ── Orientation ──────────────────────────────────────────────────────────
     /// Compact overview of windows, projects and layout
+    #[command(version = okena_core::build_info::BUILD_INFO.version.as_str())]
     Ls {
         /// Output JSON instead of the default plain text
         #[arg(long)]
@@ -979,6 +980,38 @@ mod tests {
                 .map(|e| e.kind())
                 .expect("version exits via an error");
             assert_eq!(kind, clap::error::ErrorKind::DisplayVersion, "{form}");
+        }
+    }
+
+    #[test]
+    fn version_flags_as_the_first_payload_token_are_forwarded() {
+        for flag in ["--version", "-V"] {
+            for command in ["run", "send"] {
+                let cli = Cli::try_parse_from(["okena", command, "t1", flag])
+                    .unwrap_or_else(|error| panic!("{command} must forward {flag}: {error}"));
+                let payload = match cli.command {
+                    Command::Run { command, .. } => command,
+                    Command::Send { text, .. } => text,
+                    _ => panic!("expected run or send"),
+                };
+                assert_eq!(payload, [flag]);
+            }
+            let cli = Cli::try_parse_from(["okena", "claude", "prompt", "t1", flag])
+                .unwrap_or_else(|error| panic!("claude prompt must forward {flag}: {error}"));
+            match cli.command {
+                Command::Claude {
+                    cmd: ClaudeCmd::Prompt { text, .. },
+                } => assert_eq!(text, [flag]),
+                _ => panic!("expected claude prompt"),
+            }
+            let cli = Cli::try_parse_from(["okena", "claude", "start", "t1", "--", flag])
+                .unwrap_or_else(|error| panic!("claude start must forward {flag}: {error}"));
+            match cli.command {
+                Command::Claude {
+                    cmd: ClaudeCmd::Start { claude_args, .. },
+                } => assert_eq!(claude_args, [flag]),
+                _ => panic!("expected claude start"),
+            }
         }
     }
 

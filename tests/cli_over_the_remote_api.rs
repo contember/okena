@@ -211,6 +211,78 @@ fn overview_terminals(overview: &serde_json::Value, project_id: &str) -> Vec<Str
 }
 
 #[test]
+fn run_forwards_startup_flags_as_shell_arguments() {
+    let daemon = Daemon::start();
+    daemon.ok(&[
+        "settings",
+        "set",
+        "default_shell",
+        r#"{"type":"Custom","path":"/bin/sh"}"#,
+    ]);
+    let workdir = daemon.root.join("home/argv-project");
+    std::fs::create_dir_all(&workdir).unwrap();
+    let project_id = daemon.ok(&["project", "add", workdir.to_str().unwrap()]);
+    let terminal_id = daemon.ok(&["term", "new", &project_id]);
+    let profile_index = daemon.profile_dir().join("../../profiles.json");
+    let before = std::fs::read(&profile_index).unwrap();
+
+    let payload = [
+        "--version",
+        "--profile",
+        "payload-profile",
+        "--new-profile",
+        "payload-new-profile",
+        "--list-profiles",
+        "--headless",
+        "--ui-owned",
+    ];
+    let mut args = vec![
+        "run",
+        "--wait",
+        "--timeout",
+        "15",
+        &terminal_id,
+        "printf",
+        r"'cli-arg=<%s>\r\n'",
+    ];
+    args.extend(payload);
+    let output = daemon.ok(&args);
+    let printed: Vec<_> = output
+        .lines()
+        .filter_map(|line| line.trim_end().strip_prefix("cli-arg=<")?.strip_suffix('>'))
+        .collect();
+    assert_eq!(printed, payload, "shell output: {output:?}");
+    assert_eq!(
+        std::fs::read(&profile_index).unwrap(),
+        before,
+        "run arguments must leave the profile index unchanged"
+    );
+}
+
+#[test]
+fn leading_profile_flags_override_the_environment_for_cli_commands() {
+    let daemon = Daemon::start();
+    for args in [
+        &["--profile", "default", "ls", "--json"][..],
+        &["--profile=default", "ls", "--json"],
+    ] {
+        let output = Daemon::command(&daemon.root)
+            .env("OKENA_PROFILE", "missing-profile")
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "`okena {}` failed: {}",
+            args.join(" "),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let overview: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert!(overview["projects"].is_array());
+    }
+}
+
+#[test]
 fn a_null_puts_a_setting_back_to_its_default() {
     let daemon = Daemon::start();
     let default_font_size = daemon.ok(&["settings", "show", "font_size"]);
