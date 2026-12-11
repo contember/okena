@@ -14,8 +14,8 @@ the GUI; profile flags after that path still work because relaunches append them
 Any other word selects clap, with every later argument preserved. Unknown commands
 exit 2. `okena --profile work ls` selects `work`, while `--profile`, `--new-profile`,
 `--list-profiles` and `--version` in `run`/`send`/Claude payloads never select
-application startup behavior. The `ls` subcommand also accepts version flags for
-compatibility; version exits retain the stable `okena <version>` output.
+application startup behavior. `okena --version` and `okena -V` print the stable
+`okena <version>` line; a subcommand has no version flag of its own.
 
 When changing clap global flags, test `--version` and `-V` as the **first** payload
 token of `run`, `send` and `claude prompt`, as well as after a program/text token.

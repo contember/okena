@@ -74,21 +74,11 @@ pub fn print_version() {
 fn print_parse_error(e: &clap::Error) -> i32 {
     // clap formats help/usage and version into the error; print it and use
     // exit code 2 for genuine parse errors (0 for --help/--version).
-    if e.kind() == clap::error::ErrorKind::DisplayVersion {
-        // Subcommand versions would otherwise print a name such as `okena-ls`.
-        print_version();
-    } else {
-        let _ = e.print();
-    }
+    let _ = e.print();
     match e.kind() {
         clap::error::ErrorKind::DisplayHelp | clap::error::ErrorKind::DisplayVersion => 0,
         _ => 2,
     }
-}
-
-#[cfg(test)]
-fn cli_args(args: &[String]) -> Option<Vec<String>> {
-    StartupArgs::parse(args).cli_args
 }
 
 fn is_subcommand(name: &str) -> bool {
@@ -710,14 +700,14 @@ fn api_action(token: &str, body: &str) -> Result<String, String> {
 
 #[cfg(test)]
 mod gate_tests {
-    use super::{cli_args, is_subcommand};
+    use super::{StartupArgs, is_subcommand};
 
     fn claimed(args: &[&str]) -> Option<Vec<String>> {
         let args: Vec<String> = std::iter::once("okena")
             .chain(args.iter().copied())
             .map(String::from)
             .collect();
-        cli_args(&args)
+        StartupArgs::parse(&args).cli_args
     }
 
     #[test]

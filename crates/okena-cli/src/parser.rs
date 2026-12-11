@@ -107,7 +107,6 @@ pub enum Command {
 
     // ── Orientation ──────────────────────────────────────────────────────────
     /// Compact overview of windows, projects and layout
-    #[command(version = okena_core::build_info::BUILD_INFO.version.as_str())]
     Ls {
         /// Output JSON instead of the default plain text
         #[arg(long)]
