@@ -7,10 +7,9 @@ use std::io::Read as _;
 
 /// Handle hooks before either binary performs startup bookkeeping. Profile
 /// discovery is read-only and a hook outside an Okena pane is a silent no-op.
-pub fn try_handle_report() -> Option<i32> {
+pub fn try_handle_report(startup: &crate::StartupArgs) -> Option<i32> {
     use clap::Parser as _;
-    let args: Vec<String> = std::env::args().collect();
-    let filtered = crate::cli_args(&args)?;
+    let filtered = startup.cli_args.as_ref()?;
     if filtered.get(1).map(String::as_str) != Some("agent")
         || filtered.get(2).map(String::as_str) != Some("report")
     {
@@ -24,8 +23,8 @@ pub fn try_handle_report() -> Option<i32> {
     }
     let result = (|| {
         let cli =
-            crate::parser::Cli::try_parse_from(&filtered).map_err(|error| error.to_string())?;
-        let profile = profile_flag(&args);
+            crate::parser::Cli::try_parse_from(filtered).map_err(|error| error.to_string())?;
+        let profile = startup.profile.clone();
         let paths = okena_core::profiles::resolve_existing_profile(profile)
             .map_err(|error| error.to_string())?;
         okena_core::profiles::init_profile(paths);
@@ -35,22 +34,6 @@ pub fn try_handle_report() -> Option<i32> {
         eprintln!("okena agent report: {error}");
     }
     Some(0)
-}
-
-fn profile_flag(args: &[String]) -> Option<String> {
-    let mut args = args.iter().skip(1);
-    while let Some(arg) = args.next() {
-        if arg == "--profile" {
-            return args.next().cloned();
-        }
-        if let Some(id) = arg.strip_prefix("--profile=") {
-            return Some(id.into());
-        }
-        if arg == "agent" {
-            break;
-        }
-    }
-    None
 }
 
 /// A hook must never block the agent on missing Okena, invalid input or an older
@@ -145,26 +128,6 @@ mod tests {
     use super::*;
 
     const ID: &str = "3b9c1f2a-4d5e-6f70-8a9b-0c1d2e3f4a5b";
-
-    #[test]
-    fn explicit_profile_is_resolved_before_the_hook_command() {
-        for (args, expected) in [
-            (
-                vec!["okena", "--profile", "agent", "agent", "report", "codex"],
-                Some("agent"),
-            ),
-            (
-                vec!["okena", "--profile=test", "agent", "report", "codex"],
-                Some("test"),
-            ),
-            (vec!["okena", "agent", "report", "codex"], None),
-        ] {
-            assert_eq!(
-                profile_flag(&args.into_iter().map(str::to_string).collect::<Vec<_>>()).as_deref(),
-                expected
-            );
-        }
-    }
 
     #[test]
     fn hook_forwards_only_identity_fields_and_keeps_subagent_marker() {

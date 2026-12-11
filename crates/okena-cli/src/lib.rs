@@ -5,7 +5,10 @@ pub mod commands;
 pub mod parser;
 pub mod register;
 pub mod resolve;
+mod startup;
 pub mod status;
+
+pub use startup::StartupArgs;
 
 use clap::Parser as _;
 use okena_core::process::is_process_alive;
@@ -33,42 +36,39 @@ pub struct CliConfig {
     pub registered_at: u64,
 }
 
-/// Try to handle a CLI subcommand. Returns `Some(exit_code)` if a subcommand
-/// was matched (caller should exit), or `None` to continue with GUI startup.
-///
-/// Gating: see [`cli_args`]. Unclaimed arguments (none, GUI flags such as
-/// `--profile`, `--headless`, macOS' `-psn_…`, or a path dropped onto the app)
-/// return `None` so GUI launch and profile handling in `main.rs` stay untouched.
-pub fn try_handle_cli() -> Option<i32> {
-    let args = cli_args(&std::env::args().collect::<Vec<_>>())?;
-    match Cli::try_parse_from(&args) {
-        Ok(cli) => Some(dispatch(cli)),
-        Err(e) => Some(print_parse_error(&e)),
+impl StartupArgs {
+    /// Dispatch the CLI tail after the caller initializes the selected profile.
+    /// `None` leaves GUI/daemon startup to the caller.
+    pub fn try_handle_cli(&self) -> Option<i32> {
+        let args = self.cli_args.as_ref()?;
+        match Cli::try_parse_from(args) {
+            Ok(cli) => Some(dispatch(cli)),
+            // Claude hooks and channel servers must never fail Claude.
+            Err(e) if self.is_claude_remote() => {
+                let _ = e.print();
+                Some(0)
+            }
+            Err(e) => Some(print_parse_error(&e)),
+        }
+    }
+
+    /// Reject invalid CLI invocations before any profile writes. Help and
+    /// version are clap early exits too. Claude's helpers use a read-only,
+    /// fail-open path in the caller, including with leading global options.
+    pub fn reject_unparsable_args(&self) -> Option<i32> {
+        let args = self.cli_args.as_ref()?;
+        if self.is_claude_remote() {
+            return None;
+        }
+        Cli::try_parse_from(args)
+            .err()
+            .map(|e| print_parse_error(&e))
     }
 }
 
-/// Exit code for arguments the CLI claims but clap rejects (an unknown or
-/// mistyped subcommand), after printing clap's message; `None` otherwise.
-/// `main` calls this before it touches the profile, so a command an older
-/// build does not know changes nothing on disk. `--help` and `--version` are
-/// clap "errors" too and come out here with exit 0.
-pub fn reject_unparsable_args() -> Option<i32> {
-    let args = cli_args(&std::env::args().collect::<Vec<_>>())?;
-    // `claude-remote` runs as Claude's hook and must exit 0 on any failure,
-    // never block Claude; main gives it its own read-only path.
-    if args.get(1).map(String::as_str) == Some(CLAUDE_REMOTE_SUBCOMMAND) {
-        return None;
-    }
-    Cli::try_parse_from(&args)
-        .err()
-        .map(|e| print_parse_error(&e))
-}
-
-/// Whether this process's arguments are a CLI invocation rather than a GUI
-/// launch (see [`cli_args`]). The headless `okena-cli` bin uses it to refuse a
-/// GUI launch before it touches the profile.
-pub fn is_cli_invocation() -> bool {
-    cli_args(&std::env::args().collect::<Vec<_>>()).is_some()
+/// The stable version line used by startup and updater binary validation.
+pub fn print_version() {
+    println!("okena {}", okena_core::build_info::BUILD_INFO.version);
 }
 
 fn print_parse_error(e: &clap::Error) -> i32 {
@@ -79,103 +79,6 @@ fn print_parse_error(e: &clap::Error) -> i32 {
         clap::error::ErrorKind::DisplayHelp | clap::error::ErrorKind::DisplayVersion => 0,
         _ => 2,
     }
-}
-
-/// The GUI's own flags and whether each takes a value: everything `main.rs`,
-/// the daemon spawn and Okena's relaunches (restart, profile switch, revert)
-/// pass to the binary. Only the profile flags also come as `--flag=value`.
-const GUI_FLAGS: &[(&str, bool)] = &[
-    ("--profile", true),
-    ("--new-profile", true),
-    ("--list-profiles", false),
-    ("--headless", false),
-    (okena_remote_server::local::UI_OWNED_FLAG, false),
-    ("--listen", true),
-    ("--remote", false),
-    (okena_remote_server::local::AWAIT_PID_FLAG, true),
-    (
-        okena_remote_server::local::COMPLETE_CONFIG_RESTORE_FLAG,
-        false,
-    ),
-    (okena_remote_server::local::REVERT_TARGET_EXE_FLAG, true),
-];
-
-/// The arguments for clap when `args` (as `std::env::args`, the program
-/// first) are a CLI invocation, `None` when they launch the GUI.
-///
-/// Flags never decide on their own: a relaunch may pass an older binary a flag
-/// it does not know yet (an update revert), and that must still start the
-/// daemon or GUI. So a word right after an unknown flag counts as that flag's
-/// value, and only the first word after that decides. A path (a folder
-/// dropped onto the app, `okena .`, or a relative name that exists and is not
-/// a subcommand) launches the GUI as before; any other word is the CLI's, so
-/// an unknown or mistyped subcommand fails with clap's error and exit 2
-/// instead of starting a second instance.
-///
-/// Only what comes before that word is filtered: the GUI's flags (main reads
-/// the profile from them, so `okena --profile work ls` runs `ls` in profile
-/// `work`), empty arguments and `-psn_…`. From the subcommand on, clap gets
-/// every argument as it was, so the text `okena run`, `send` or `claude prompt`
-/// pass on is never changed.
-pub(crate) fn cli_args(args: &[String]) -> Option<Vec<String>> {
-    let mut clap_args = vec![args.first().cloned().unwrap_or_else(|| "okena".into())];
-    let mut after_unknown_flag = false;
-    let mut rest = args.iter().skip(1);
-    while let Some(arg) = rest.next() {
-        if arg.is_empty() || arg.starts_with("-psn_") {
-            after_unknown_flag = false;
-            continue;
-        }
-        if let Some(takes_value) = gui_flag(arg) {
-            if takes_value {
-                rest.next();
-            }
-            after_unknown_flag = false;
-            continue;
-        }
-        let help = matches!(arg.as_str(), "-h" | "--help" | "-V" | "--version");
-        if !help && arg.starts_with('-') {
-            clap_args.push(arg.clone());
-            after_unknown_flag = !arg.contains('=');
-            continue;
-        }
-        if !help && after_unknown_flag {
-            clap_args.push(arg.clone());
-            after_unknown_flag = false;
-            continue;
-        }
-        if !help && looks_like_path(arg) {
-            return None;
-        }
-        clap_args.push(arg.clone());
-        clap_args.extend(rest.cloned());
-        return Some(clap_args);
-    }
-    None
-}
-
-/// `Some(takes_a_separate_value)` when `arg` is one of [`GUI_FLAGS`]. Only
-/// `--profile` also comes as `--profile=<id>`, the one form main reads.
-fn gui_flag(arg: &str) -> Option<bool> {
-    if let Some((name, _)) = arg.split_once('=') {
-        return (name == "--profile").then_some(false);
-    }
-    GUI_FLAGS
-        .iter()
-        .find(|(name, _)| *name == arg)
-        .map(|&(_, takes_value)| takes_value)
-}
-
-/// A path rather than a subcommand: subcommand names never contain a path
-/// separator, and `.`, `..` or a Windows drive (`C:`) are paths on their own.
-/// A bare name counts when it exists and is not a subcommand (`okena src`).
-fn looks_like_path(arg: &str) -> bool {
-    arg.contains('/')
-        || arg.contains('\\')
-        || arg == "."
-        || arg == ".."
-        || (arg.len() == 2 && arg.ends_with(':') && arg.as_bytes()[0].is_ascii_alphabetic())
-        || (!is_subcommand(arg) && std::path::Path::new(arg).exists())
 }
 
 fn is_subcommand(name: &str) -> bool {
@@ -797,14 +700,14 @@ fn api_action(token: &str, body: &str) -> Result<String, String> {
 
 #[cfg(test)]
 mod gate_tests {
-    use super::{cli_args, is_subcommand};
+    use super::{StartupArgs, is_subcommand};
 
     fn claimed(args: &[&str]) -> Option<Vec<String>> {
         let args: Vec<String> = std::iter::once("okena")
             .chain(args.iter().copied())
             .map(String::from)
             .collect();
-        cli_args(&args)
+        StartupArgs::parse(&args).cli_args
     }
 
     #[test]

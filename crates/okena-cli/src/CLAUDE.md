@@ -1,17 +1,29 @@
 # cli/ — Command-line interface
 
 `okena <subcommand>` controls a running daemon over the remote HTTP API
-(`crates/okena-remote-server/`). Entry point is `try_handle_cli()`, called early in `main.rs`
-*before* GUI startup. The gate (`cli_args`) never decides on a flag (a relaunch
-may hand an older binary a flag it does not know yet; a word right after an
-unknown flag counts as its value). Before the first word it drops the GUI's own
-flags (`GUI_FLAGS`, with their values); that word decides: a path (a dropped
-folder, `okena .`, an existing name that is not a subcommand) launches the GUI,
-any other word goes to clap with everything after it unchanged, so an unknown
-subcommand fails with exit 2 instead of starting a GUI and `okena run` text is
-never filtered. `okena --profile work ls` runs `ls` in that profile. `main.rs` calls `reject_unparsable_args()` (which
-leaves `claude-remote` alone, it must exit 0) before it resolves the profile, so
-a rejected command writes nothing to it.
+(`crates/okena-remote-server/`). Both binaries compute `StartupArgs::parse` once
+before startup bookkeeping. It extracts application profile/version options and
+keeps the CLI tail untouched. The same result supplies `reject_unparsable_args()`
+(before profile writes) and `try_handle_cli()` (after profile initialization).
+
+The gate in `startup.rs` never decides on a flag: a relaunch may hand an older
+binary a flag it does not know yet, and a word right after an unknown flag counts
+as its value. Before the first command it drops `GUI_FLAGS` and their values.
+A path (a dropped folder, `okena .`, or an existing non-subcommand name) selects
+the GUI; profile flags after that path still work because relaunches append them.
+Any other word selects clap, with every later argument preserved. Unknown commands
+exit 2. `okena --profile work ls` selects `work`, while `--profile`, `--new-profile`,
+`--list-profiles` and `--version` in `run`/`send`/Claude payloads never select
+application startup behavior. `okena --version` and `okena -V` print the stable
+`okena <version>` line; a subcommand has no version flag of its own.
+
+When changing clap global flags, test `--version` and `-V` as the **first** payload
+token of `run`, `send` and `claude prompt`, as well as after a program/text token.
+A known flag can take precedence before a trailing positional has started, even
+with `allow_hyphen_values`; do not propagate application version flags into payloads.
+
+`claude-remote` is recognized at that command boundary, including after supported global
+options. It resolves profiles read-only and exits 0 on parse failures.
 
 `agent report` is also handled before startup bookkeeping. Outside a pane it
 exits silently; inside one it resolves an existing profile without updating
@@ -23,9 +35,10 @@ the normal read-only CLI path to inspect the remembered conversation.
 
 | File | Purpose |
 |------|---------|
-| `lib.rs` | The gate + `dispatch(Cli)`. HTTP/token infra: `discover_server`, `ensure_token`, `api_get`/`api_post_json`/`api_action`, `CliConfig` load/save. |
+| `lib.rs` | CLI preflight/dispatch methods on `StartupArgs` + `dispatch(Cli)`. HTTP/token infra: `discover_server`, `ensure_token`, `api_get`/`api_post_json`/`api_action`, `CliConfig` load/save. |
 | `agent.rs` | Native root-session hook reporting and read-only identity diagnostics; early fail-open hook gate. |
-| `parser.rs` | clap `Cli` parser + `Command`/`*Cmd` subcommand enums. The gate needs no list of subcommand names; `cli_args` and `GUI_FLAGS` live in `lib.rs`. |
+| `parser.rs` | clap `Cli` parser + `Command`/`*Cmd` subcommand enums. |
+| `startup.rs` | Shared application/CLI boundary, `StartupArgs`, and `GUI_FLAGS`; subcommand names come from clap. |
 | `resolve.rs` | Pure, unit-tested resolvers over a parsed `StateResponse`. No I/O. |
 | `commands.rs` | Command implementations — build an `ActionRequest` JSON body, POST it, render the result. |
 | `skill.md` | The agent skill, `include_str!`-embedded into `commands.rs` and emitted by `skill show` / written by `skill install`. Keep it concise — it's a reference, not a manual. |
