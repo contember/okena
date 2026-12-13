@@ -330,6 +330,10 @@ overview has no canvas.
 - **Per window:** card positions and the view are kept per window.
 - **Refresh:** maps and links are read again every 3 seconds.
 
+The pan/zoom transform and edge curves (`okena_core::canvas`) and the pointer's
+drag state machine and edge painting (`views/canvas_kit.rs`) are shared with
+the [agent studio](agent-studio.md).
+
 ## The `project-map` skill
 
 What a map contains, and how an agent finds it, is prose in an Agent Skill

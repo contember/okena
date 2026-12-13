@@ -348,7 +348,7 @@ mod tests {
         let reporting = super::defaults::partial_body("reporting").expect("reporting partial");
         for flow in Flow::all()
             .iter()
-            .filter(|f| f.sent_within().is_none() && !f.is_nudge())
+            .filter(|f| f.sent_within().is_none() && !f.is_nudge() && !f.is_headless())
         {
             let filled: Vars = flow
                 .variables()
@@ -490,11 +490,17 @@ mod tests {
         let expected = |flow: Flow| match flow {
             TaskStart | TasksStart | TaskCoordinate | TasksCoordinate | TaskVerify => Some("opus"),
             TaskBreakDown | TaskCreate | TaskRefine | SpecDraft | DocumentRefine
-            | KnowledgeDraft | FreeformDraft | ProjectScan | ProjectsScan | MachineSetup => {
+            | KnowledgeDraft | FreeformDraft | ProjectScan | ProjectsScan | MachineSetup
+            | TestEnvDetect => {
                 Some("sonnet")
             }
-            // Building an extension is implementation work, not a helper.
-            ExtensionBuild => Some("opus"),
+            // Building an extension is implementation work, not a helper;
+            // shaping a spec decides the work of every agent after it.
+            ExtensionBuild | SpecBuild | SessionToSpec => Some("opus"),
+            SessionToTask => Some("sonnet"),
+            // Classifying a session is a lookup, run headless on every
+            // unlinked session once: the cheapest model.
+            SpecDetect => Some("haiku"),
             // The orchestrator runs the model its settings name, else the CLI's.
             AgentSession | Orchestrator => None,
             // Sent into a session already running on its own model.
@@ -1004,6 +1010,35 @@ mod tests {
             &vars(&[("machine", "devbox"), ("mode", "act")]),
         );
         assert_eq!(b.text(), "Watch devbox in act.");
+    }
+
+    #[test]
+    fn the_test_env_detect_brief_keeps_template_braces_and_names_the_tools() {
+        let b = brief(
+            Flow::TestEnvDetect,
+            &[],
+            &vars(&[
+                ("project", "webapp"),
+                ("path", "/p/webapp"),
+                ("repo", "github.com/acme/webapp"),
+                ("current", "okena has nothing yet."),
+                ("example", "test_env:\n  default_backend: dev"),
+            ]),
+        );
+        assert!(b.rendered.is_complete(), "{:?}", b.rendered.unknown);
+        for needle in [
+            "`github.com/acme/webapp`",
+            "okena has nothing yet.",
+            "`{{port}}`",
+            "`{{backend_url}}`",
+            "okena_test_env_propose",
+            "okena_test_env_start",
+            "okena_test_env_status",
+            "`done: true`",
+            "default_backend: dev",
+        ] {
+            assert!(b.text().contains(needle), "missing {needle}: {}", b.text());
+        }
     }
 
     #[test]

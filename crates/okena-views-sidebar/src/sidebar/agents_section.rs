@@ -19,7 +19,7 @@ use okena_ui::tokens::ui_text_ms;
 
 use super::{Sidebar, SidebarList, SidebarProjectInfo};
 
-use crate::agent_card::{CardState, card_state, subtree_summary};
+use crate::agent_card::{CardEmphasis, CardState, card_state, subtree_summary};
 use crate::drag::{AgentDrag, AgentDragView};
 use crate::item_widgets::sidebar_rename_input;
 use okena_core::api::ActionRequest;
@@ -91,6 +91,12 @@ pub(super) struct SessionRow {
     pub(super) repos: Vec<(String, String)>,
     /// Whether it is its machine's orchestrator, which the list keeps on top.
     pub(super) orchestrator: bool,
+    /// How long ago it was last active ("5 min ago"); set by the Active view,
+    /// which is ordered by it.
+    pub(super) last_active: Option<String>,
+    /// The OpenSpec change it is linked to, for the spec chip beside the
+    /// ticket chip. `None` without one, or when the subtitle names it.
+    pub(super) spec: Option<String>,
 }
 
 /// A project heading in the Agents list: the repo, and the agent groups
@@ -230,7 +236,6 @@ impl Sidebar {
             depth: 0,
             pinned: false,
             focused: focused_id == Some(p.id.as_str()),
-            subtitle,
             card: card_state(running, activity),
             status,
             tokens: p.agent_usage.as_ref().and_then(|usage| usage.tokens_short()),
@@ -243,6 +248,14 @@ impl Sidebar {
                 p.purpose(),
                 Some(okena_core::harness::AgentPurpose::Orchestrator)
             ),
+            last_active: None,
+            spec: p
+                .agent
+                .as_ref()
+                .and_then(|a| a.spec.as_ref())
+                .and_then(|l| l.change.clone())
+                .filter(|c| subtitle.as_deref() != Some(c.as_str())),
+            subtitle,
         }
     }
 
@@ -579,6 +592,10 @@ impl Sidebar {
             .map(|s| format!("{title}\n{s}").into());
         let hover_fill = okena_ui::theme::with_alpha(t.bg_hover, 1.0);
         let picking = self.picks_overview(cx);
+        // The same three tiers as a card, on a line: the dot's strength, and
+        // an idle line dimmed until pointed at.
+        let emphasis = CardEmphasis::of_state(row.card);
+        let dim = (!focused && emphasis.opacity < 1.0).then_some(emphasis.opacity);
 
         h_flex()
             .id(SharedString::from(format!("agent-session-{id}")))
@@ -594,7 +611,8 @@ impl Sidebar {
             .when(focused, |d| {
                 d.bg(okena_ui::theme::with_alpha(t.button_primary_bg, 0.08))
             })
-            .when(!focused, |d| d.hover(move |s| s.bg(hover_fill)))
+            .when_some(dim, |d, dim| d.opacity(dim))
+            .when(!focused, |d| d.hover(move |s| s.bg(hover_fill).opacity(1.0)))
             .when(picking, |d| {
                 d.when(!row.info.show_in_overview, |d| d.opacity(0.6))
                     .child(self.render_overview_check(row, cx))
@@ -604,7 +622,7 @@ impl Sidebar {
                     .flex_shrink_0()
                     .size(px(6.0))
                     .rounded_full()
-                    .bg(rgb(state_color)),
+                    .bg(okena_ui::theme::with_alpha(state_color, emphasis.bar_alpha)),
             )
             .children(key.map(|key| {
                 div()
@@ -674,7 +692,7 @@ impl Sidebar {
             .into_any_element()
     }
 
-    fn render_agent_card(
+    pub(super) fn render_agent_card(
         &self,
         row: &SessionRow,
         nested: bool,
@@ -729,15 +747,21 @@ impl Sidebar {
         // border over a faint primary wash, and stays exactly that under the
         // pointer: hovering what is already selected should not look like a
         // second, different state.
-        let status_bar = okena_ui::theme::with_alpha(state_color, 0.9);
+        //
+        // How strongly the card is drawn follows its tier (needs you, working,
+        // idle): an agent that wants you carries a strong bar, a wash and a
+        // status edge; a working one a clear bar and a light wash; an idle
+        // one is dimmed until pointed at. See `CardEmphasis`.
+        let emphasis = CardEmphasis::of_state(row.card);
+        let status_bar = okena_ui::theme::with_alpha(state_color, emphasis.bar_alpha);
         // A pinned card is one you chose to keep in view, so it stands a step
         // above the rest: a primary-tinted edge and wash, short of the
         // selected card's.
         let pinned = row.pinned && !nested;
         let border = if focused {
             okena_ui::theme::with_alpha(t.button_primary_bg, 0.7)
-        } else if attention {
-            okena_ui::theme::with_alpha(state_color, 0.45)
+        } else if let Some(edge) = emphasis.edge_alpha {
+            okena_ui::theme::with_alpha(state_color, edge)
         } else if pinned {
             okena_ui::theme::with_alpha(t.button_primary_bg, 0.35)
         } else {
@@ -745,11 +769,16 @@ impl Sidebar {
         };
         let fill = if focused {
             okena_ui::theme::with_alpha(t.button_primary_bg, 0.06)
+        } else if emphasis.tint_alpha > 0.0 {
+            okena_ui::theme::with_alpha(state_color, emphasis.tint_alpha)
         } else if pinned {
             okena_ui::theme::with_alpha(t.button_primary_bg, 0.035)
         } else {
             okena_ui::theme::with_alpha(t.bg_secondary, 1.0)
         };
+        // The selected card is never dimmed: it is the one you are on.
+        let dim = (!focused && emphasis.opacity < 1.0).then_some(emphasis.opacity);
+        let last_active = row.last_active.clone();
         // Unselected cards answer the pointer with the list's usual hover
         // fill and a firmer edge; the selected one does not change.
         let hover_fill = okena_ui::theme::with_alpha(t.bg_hover, 1.0);
@@ -772,8 +801,10 @@ impl Sidebar {
             .bg(fill)
             // Left out of the overview, it steps back in the list that picks it.
             .when(picking && !row.info.show_in_overview, |d| d.opacity(0.6))
+            // An idle agent steps back; pointing at it brings it forward.
+            .when_some(dim, |d, dim| d.opacity(dim))
             .when(!focused, |d| {
-                d.hover(move |s| s.bg(hover_fill).border_color(hover_border))
+                d.hover(move |s| s.bg(hover_fill).border_color(hover_border).opacity(1.0))
             })
             .child(
                 div()
@@ -811,6 +842,7 @@ impl Sidebar {
                             .min_w_0()
                             .truncate()
                             .text_size(okena_ui::tokens::ui_text(13.0, cx))
+                            .when(emphasis.bold_title, |d| d.font_weight(FontWeight::SEMIBOLD))
                             .text_color(rgb(t.text_primary))
                             .child(title)
                             .into_any_element()
@@ -836,6 +868,19 @@ impl Sidebar {
                     .items_center()
                     .gap(px(6.0))
                     .child(self.render_agent_badge(row, kind_color, cx))
+                    .children(row.spec.as_ref().map(|change| {
+                        let t = theme(cx);
+                        div()
+                            .flex_shrink_0()
+                            .max_w(px(120.0))
+                            .truncate()
+                            .px(px(5.0))
+                            .rounded(px(3.0))
+                            .bg(okena_ui::theme::with_alpha(t.term_cyan, 0.15))
+                            .text_size(ui_text_ms(cx))
+                            .text_color(rgb(t.term_cyan))
+                            .child(format!("spec {change}"))
+                    }))
                     .child(
                         div()
                             .flex_shrink_0()
@@ -845,10 +890,19 @@ impl Sidebar {
                                 d.bg(okena_ui::theme::with_alpha(state_color, 0.2))
                             })
                             .text_size(ui_text_ms(cx))
-                            .text_color(rgb(state_color))
+                            // Secondary to the bar and the card's emphasis:
+                            // coloured only when it is asking for you.
+                            .text_color(rgb(if attention { state_color } else { t.text_muted }))
                             .child(row.card.label()),
                     )
                     .child(div().flex_1())
+                    .children(last_active.map(|ago| {
+                        div()
+                            .flex_shrink_0()
+                            .text_size(ui_text_ms(cx))
+                            .text_color(rgb(t.text_muted))
+                            .child(ago)
+                    }))
                     .children(memory.map(|memory| {
                         div()
                             .flex_shrink_0()
@@ -1105,12 +1159,23 @@ impl Sidebar {
     /// whose card wants you.
     pub(super) fn agent_step_order(&self, waiting_only: bool, cx: &App) -> Vec<String> {
         let workspace = self.workspace.read(cx);
-        self.live_agent_order(workspace)
+        // The Active view steps in the order it shows.
+        let order: Vec<String> = if self.agent_list_view(cx).is_active()
+            && !self.active_agents_order.is_empty()
+        {
+            self.active_agents_step_order()
+        } else {
+            self.live_agent_order(workspace)
+                .into_iter()
+                .map(|placed| placed.id)
+                .collect()
+        };
+        order
             .into_iter()
-            .filter(|placed| {
+            .filter(|id| {
                 !waiting_only
                     || workspace
-                        .project(&placed.id)
+                        .project(id)
                         .and_then(|p| Some((p, p.agent_role()?)))
                         .is_some_and(|(p, role)| {
                             self.live_session_row(p, role, workspace, None)
@@ -1118,7 +1183,6 @@ impl Sidebar {
                                 .wants_attention()
                         })
             })
-            .map(|placed| placed.id)
             .collect()
     }
 

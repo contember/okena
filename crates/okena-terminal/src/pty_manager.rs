@@ -1386,9 +1386,11 @@ impl PtyManager {
         terminal_id: &str,
     ) -> Vec<(String, Option<String>)> {
         let launch_env = self.launch_env.lock().clone();
+        // With what the launch's own environment arguments set (an agent
+        // configured through its environment, see `okena_core::env_arg`).
         terminal_launch_environment(
             &launch_env(plan.project_id.as_deref()),
-            &plan.environment,
+            &crate::brief_file::launch_environment(plan),
             terminal_id,
         )
     }

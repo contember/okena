@@ -36,7 +36,12 @@ docker_compose:                  # Optional, see below
     - db
 ```
 
-A third key, `worktree_setup:`, is not about services: it lists the files, ports
+A third key, `test_env:`, describes how to start a test environment of a
+checkout (frontend, backend, shared backends, preview deployment). Okena runs
+one as services named `test-env: <component>`, which an `okena.yaml` reload
+leaves alone. See [Test environments](test-environments.md).
+
+A fourth key, `worktree_setup:`, is not about services: it lists the files, ports
 and secret files a new worktree of the repository gets. See
 [Worktree setup](worktrees.md#worktree-setup). The ports it assigns are in the
 environment of a worktree's services, so a service can listen on `$PORT` without

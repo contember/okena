@@ -52,7 +52,7 @@ impl AgentSessionPanel {
     }
 
     /// A small bordered button for the PR strip and the top bar.
-    fn pill_button(
+    pub(super) fn pill_button(
         &self,
         id: impl Into<ElementId>,
         icon: Option<&'static str>,
@@ -236,6 +236,12 @@ impl AgentSessionPanel {
     /// in the order the ⋯ menu lists them. Empty when there is nothing to do.
     fn menu_entries(&self, info: &AgentSessionInfo, cx: &App) -> Vec<(String, &'static str, String, bool)> {
         let mut entries = Vec::new();
+        entries.push((
+            "studio".to_string(),
+            "icons/network.svg",
+            "Open studio".to_string(),
+            false,
+        ));
         if !info.closed() {
             if info.resumable {
                 entries.push((
@@ -288,6 +294,27 @@ impl AgentSessionPanel {
             ));
         }
         entries
+    }
+
+    /// One click to the studio: this session and everything around it.
+    fn render_studio_button(&self, cx: &mut Context<Self>) -> AnyElement {
+        let t = theme(cx);
+        okena_ui::icon_button::icon_button_sized(
+            SharedString::from(format!("agent-panel-studio-{}", self.project_id)),
+            "icons/network.svg",
+            24.0,
+            14.0,
+            &t,
+        )
+        .tooltip(|window, cx| {
+            gpui_component::tooltip::Tooltip::new("Open studio: this agent and everything around it")
+                .build(window, cx)
+        })
+        .on_click(cx.listener(|this, _, _window, cx| {
+            cx.stop_propagation();
+            this.open_studio(false, cx);
+        }))
+        .into_any_element()
     }
 
     /// The ⋯ button that opens the session's menu, with the menu when open.
@@ -386,6 +413,7 @@ impl AgentSessionPanel {
             "stop" => self.stop_agent(cx),
             "start" => self.restart_agent(cx),
             "close" => self.close_session(cx),
+            "studio" => self.open_studio(false, cx),
             // Two steps on purpose: this removes checkouts. The defaults come
             // back every time it opens.
             "delete" => self.pending_delete = Some(DeleteChoice::default()),
@@ -720,6 +748,7 @@ impl AgentSessionPanel {
                                 .child(activity.label()),
                         ),
                 )
+                .child(self.render_studio_button(cx))
                 .when(!self.menu_entries(info, cx).is_empty(), |row| {
                     row.child(self.render_menu_button(info, cx))
                 })
@@ -747,8 +776,16 @@ impl AgentSessionPanel {
                     .child(h_flex().min_w_0().gap(px(4.0)).flex_wrap().children(facts))
                     // Where the panel has its own header, the ⋯ menu is in the
                     // title row; here it sits with the facts.
-                    .when(!embedded && !self.menu_entries(info, cx).is_empty(), |row| {
-                        row.child(self.render_menu_button(info, cx))
+                    .when(!embedded, |row| {
+                        row.child(
+                            h_flex()
+                                .flex_shrink_0()
+                                .gap(px(2.0))
+                                .child(self.render_studio_button(cx))
+                                .when(!self.menu_entries(info, cx).is_empty(), |row| {
+                                    row.child(self.render_menu_button(info, cx))
+                                }),
+                        )
                     }),
             )
             .child(
@@ -788,6 +825,10 @@ impl AgentSessionPanel {
         // the one thing on this panel that is blocking work.
         if let Some(attention) = self.render_attention(info, cx) {
             body = body.child(attention);
+        }
+        // The OpenSpec change it is on, with what the change needs from you.
+        if let Some(spec) = self.render_spec(cx) {
+            body = body.child(spec);
         }
 
         // What a closed agent last said, since nothing is running to show it:
@@ -852,6 +893,11 @@ impl AgentSessionPanel {
                     body = body.child(self.related_agent_row(child, cx));
                 }
             }
+        }
+
+        // ── Where to try it (test_env.rs) ────────────────────────────────────
+        if !info.closed() {
+            body = body.child(self.render_test_env(cx));
         }
 
         // ── Where the work lands ─────────────────────────────────────────────
@@ -1020,7 +1066,8 @@ impl AgentSessionPanel {
                     .child(status)
                     .into_any_element()
             }))
-            .children(self.render_attention(info, cx));
+            .children(self.render_attention(info, cx))
+            .children(self.render_spec_line(cx));
         if self.density.allows_delete()
             && let Some(choice) = self.pending_delete
         {
@@ -1038,6 +1085,10 @@ impl AgentSessionPanel {
                     .text_color(rgb(t.text_muted))
                     .child(facts.join(" · ")),
             );
+        }
+        // Where to try it (test_env.rs), before the pull requests.
+        if !info.closed() {
+            body = body.children(self.render_test_env_compact(cx));
         }
         let loop_on = (!info.closed())
             .then(|| info.assets.iter().position(crate::views::components::is_open_pr))
@@ -1556,6 +1607,7 @@ impl Render for AgentSessionPanel {
                 .child(self.note("This session is gone.", cx));
         };
         self.fetch_task_states(&info.assets, cx);
+        self.poll_spec(cx);
 
         // The floating card: sized to what it says, not to the column.
         if self.summary && !self.density.has_header() {

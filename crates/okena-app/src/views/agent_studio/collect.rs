@@ -1,0 +1,317 @@
+//! The studio's input, gathered from the workspace mirror and what the studio
+//! read from the daemon. Everything that decides what is shown is in
+//! `okena_core::agent_studio`; this only translates.
+
+use crate::views::agent_session::{AgentSessionInfo, RelatedAgent, SessionActivity};
+use crate::workspace::state::Workspace;
+use okena_app_core::workspace::actions::execute::{sessions_on_change, spec_link_of};
+use okena_core::agent_activity::AgentActivity;
+use okena_core::agent_studio::{
+    AgentFacts, ProjectFacts, RelatedSession, Relation, ServiceFacts, SpecFacts, StudioFacts,
+    StudioInput, TaskFacts, WorktreeFacts, model_from_args,
+};
+use okena_core::harness::AgentState;
+use okena_core::spec_work::TicketFacts;
+use okena_core::tasks::Task;
+use okena_terminal::TerminalsRegistry;
+use std::collections::HashMap;
+
+/// What the panel's activity says, as the daemon's word for it.
+fn activity_of(info: &AgentSessionInfo) -> AgentActivity {
+    if !info.running {
+        return AgentActivity::Stopped;
+    }
+    info.live.unwrap_or(AgentActivity::Working)
+}
+
+fn related_activity(activity: &SessionActivity) -> AgentActivity {
+    match activity {
+        SessionActivity::Stopped => AgentActivity::Stopped,
+        SessionActivity::Waiting { .. } => AgentActivity::Waiting,
+        SessionActivity::Running => AgentActivity::Working,
+        SessionActivity::NeedsAttention { reason } => match reason {
+            AgentState::NeedsInput => AgentActivity::NeedsInput,
+            AgentState::ReadyForReview => AgentActivity::ReadyForReview,
+            AgentState::Blocked => AgentActivity::Blocked,
+            _ => AgentActivity::Unknown,
+        },
+    }
+}
+
+/// The model the session's agent pane was launched with, when it said.
+fn launch_model(ws: &Workspace, project_id: &str) -> Option<String> {
+    let project = ws.project(project_id)?;
+    let terminal = project.layout.as_ref()?.agent_terminal_id()?;
+    match project.terminal_shell(&terminal) {
+        okena_terminal::shell_config::ShellType::Custom { args, .. } => model_from_args(&args),
+        _ => None,
+    }
+}
+
+/// Whether `started_by` names `project_id`, however each is prefixed: a
+/// remote session's ids are prefixed by its connection in this mirror.
+fn same_session(started_by: &str, project_id: &str) -> bool {
+    started_by == project_id
+        || project_id.ends_with(&format!(":{started_by}"))
+        || started_by.ends_with(&format!(":{project_id}"))
+}
+
+/// Build the studio's input for `project_id`, or `None` when it is gone.
+pub(super) fn collect(
+    ws: &Workspace,
+    terminals: &TerminalsRegistry,
+    project_id: &str,
+    facts: Option<&StudioFacts>,
+    tickets: &HashMap<String, Task>,
+) -> Option<StudioInput> {
+    let info = AgentSessionInfo::collect(ws, terminals, project_id)?;
+    let project = ws.project(project_id)?;
+
+    let branch = info
+        .workspaces
+        .iter()
+        .find_map(|w| w.branch.clone())
+        .or_else(|| {
+            ws.remote_snapshot(project_id)
+                .and_then(|s| s.git_status.as_ref())
+                .and_then(|g| g.branch.clone())
+        });
+    let usage = info.usage.as_ref().and_then(|u| {
+        let parts: Vec<String> = [u.tokens_label(), u.cost_label()]
+            .into_iter()
+            .flatten()
+            .collect();
+        (!parts.is_empty()).then(|| parts.join(" · "))
+    });
+    let agent = AgentFacts {
+        project_id: info.project_id.clone(),
+        name: info.name.clone(),
+        activity: Some(activity_of(&info)),
+        reported: info.reported,
+        status: info.status.clone(),
+        question: info.question.clone(),
+        suggestions: info.suggestions.clone(),
+        agent: info.agent.clone(),
+        model: launch_model(ws, project_id),
+        branch,
+        kind: info.kind.label().to_string(),
+        subject: info.subject(),
+        closed: info.closed(),
+        idle: info.idle.clone(),
+        usage,
+    };
+
+    // ── Other sessions: by ticket, by who started whom, by change ──
+    let mut related: Vec<RelatedSession> = Vec::new();
+    let mut seen: Vec<String> = vec![project_id.to_string()];
+    let push = |related: &mut Vec<RelatedSession>,
+                seen: &mut Vec<String>,
+                id: &str,
+                relation: Relation,
+                key: Option<String>,
+                group: Option<u32>| {
+        if seen.iter().any(|s| s == id) {
+            return;
+        }
+        let Some(other) = AgentSessionInfo::collect(ws, terminals, id) else {
+            return;
+        };
+        seen.push(id.to_string());
+        related.push(RelatedSession {
+            project_id: id.to_string(),
+            name: other.name.clone(),
+            key: key.or_else(|| other.tasks.first().map(|t| t.display_key.clone())),
+            activity: related_activity(&other.activity()),
+            relation,
+            group,
+            status: other.status.clone(),
+        });
+    };
+    let related_agent = |a: &RelatedAgent| (a.project_id.clone(), a.key.clone());
+    if let Some((id, key)) = info.parent.as_ref().map(related_agent) {
+        push(&mut related, &mut seen, &id, Relation::Parent, key, None);
+    }
+    if let Some(starter) = project.started_by.as_deref()
+        && let Some(p) = ws.projects().iter().find(|p| same_session(starter, &p.id))
+    {
+        push(
+            &mut related,
+            &mut seen,
+            &p.id.clone(),
+            Relation::Parent,
+            None,
+            None,
+        );
+    }
+    for (id, key) in info.children.iter().map(related_agent) {
+        push(&mut related, &mut seen, &id, Relation::Child, key, None);
+    }
+    let started: Vec<String> = ws
+        .projects()
+        .iter()
+        .filter(|p| p.closed_at.is_none())
+        .filter(|p| {
+            p.started_by
+                .as_deref()
+                .is_some_and(|s| same_session(s, project_id))
+        })
+        .map(|p| p.id.clone())
+        .collect();
+    for id in started {
+        push(&mut related, &mut seen, &id, Relation::Child, None, None);
+    }
+
+    // ── The change, and who else is on it ──
+    let link = spec_link_of(ws.projects(), project_id).map(|(l, _)| l);
+    let on_change = link
+        .as_ref()
+        .and_then(|l| l.change.as_deref())
+        .map(|change| sessions_on_change(ws.projects(), change))
+        .unwrap_or_default();
+    for s in &on_change {
+        push(
+            &mut related,
+            &mut seen,
+            &s.project_id,
+            Relation::SpecPeer,
+            s.link.ticket.clone(),
+            s.link.group,
+        );
+    }
+    let spec = facts.filter(|f| f.spec.link.is_some()).map(|f| SpecFacts {
+        tickets: f
+            .spec
+            .ticket_keys()
+            .iter()
+            .filter_map(|k| tickets.get(k))
+            .map(|t| TicketFacts {
+                key: t.display_key.clone(),
+                state: t.state,
+                labels: t.labels.clone(),
+            })
+            .collect(),
+        own_group: f
+            .spec
+            .link
+            .as_ref()
+            .and_then(|l| l.group)
+            .or_else(|| link.as_ref().and_then(|l| l.group)),
+        waiting_sessions: on_change.iter().filter(|s| s.waiting).count(),
+        status: f.spec.clone(),
+    });
+
+    // ── Project and checkouts ──
+    let repo_id = info
+        .workspaces
+        .iter()
+        .filter_map(|w| ws.project(&w.project_id))
+        .find_map(|p| {
+            p.worktree_info
+                .as_ref()
+                .map(|wi| wi.parent_project_id.clone())
+        })
+        .or_else(|| project.repo_ids.first().cloned())
+        .or_else(|| {
+            project
+                .worktree_info
+                .as_ref()
+                .map(|wi| wi.parent_project_id.clone())
+        });
+    let repo = repo_id
+        .as_deref()
+        .and_then(|id| ws.project(id))
+        .map(|p| ProjectFacts {
+            project_id: p.id.clone(),
+            name: p.name.clone(),
+            path: p.path.clone(),
+        });
+    let worktrees: Vec<WorktreeFacts> = info
+        .workspaces
+        .iter()
+        .map(|w| WorktreeFacts {
+            project_id: w.project_id.clone(),
+            name: w.name.clone(),
+            repo: w.repo.clone(),
+            branch: w.branch.clone(),
+        })
+        .collect();
+
+    let tasks: Vec<TaskFacts> = info
+        .tasks
+        .iter()
+        .map(|t| {
+            let known = tickets.get(&t.display_key);
+            TaskFacts {
+                key: t.display_key.clone(),
+                title: t.title.clone(),
+                url: Some(t.url.clone()).filter(|u| !u.is_empty()),
+                state: known.map(|k| k.state),
+                labels: known.map(|k| k.labels.clone()).unwrap_or_default(),
+            }
+        })
+        .collect();
+    // ── Services in the session's own directory and its checkouts ──
+    let mut services = Vec::new();
+    let checkouts = std::iter::once((project_id.to_string(), info.name.clone())).chain(
+        info.workspaces
+            .iter()
+            .map(|w| (w.project_id.clone(), w.name.clone())),
+    );
+    for (id, name) in checkouts {
+        if let Some(snapshot) = ws.remote_snapshot(&id) {
+            for s in &snapshot.services {
+                services.push(ServiceFacts {
+                    name: s.name.clone(),
+                    status: s.status.clone(),
+                    ports: s.ports.clone(),
+                    checkout: name.clone(),
+                });
+            }
+        }
+    }
+
+    Some(StudioInput {
+        agent,
+        related,
+        project: repo,
+        worktrees,
+        tasks,
+        spec,
+        wireframes: facts.map(|f| f.wireframes.clone()).unwrap_or_default(),
+        assets: info.assets.clone(),
+        looped: info.looped.clone(),
+        runs: project.verification_runs.clone(),
+        test_envs: project
+            .agent
+            .as_ref()
+            .map(|a| a.test_envs.clone())
+            .unwrap_or_default(),
+        services,
+    })
+}
+
+/// Who a change's studio is about: the session that shaped the change (on it
+/// with no group of its own), else `asking`.
+pub(super) fn change_owner(ws: &Workspace, asking: &str) -> String {
+    let Some(change) = spec_link_of(ws.projects(), asking).and_then(|(l, _)| l.change) else {
+        return asking.to_string();
+    };
+    sessions_on_change(ws.projects(), &change)
+        .into_iter()
+        .find(|s| s.link.group.is_none() && s.link.ticket.is_none())
+        .map(|s| s.project_id)
+        .unwrap_or_else(|| asking.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::same_session;
+
+    #[test]
+    fn a_starter_is_matched_with_or_without_its_connection_prefix() {
+        assert!(same_session("s1", "s1"));
+        assert!(same_session("s1", "remote:devbox:s1"));
+        assert!(same_session("remote:devbox:s1", "s1"));
+        assert!(!same_session("s1", "s10"));
+    }
+}

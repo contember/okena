@@ -89,6 +89,24 @@ pub enum Flow {
     /// This machine's orchestrator: the one session that sees and steers
     /// every other one.
     Orchestrator,
+    /// Taking an idea through a repository's own OpenSpec process — its
+    /// `/build` skill when it has one — from the New task form, with the
+    /// sources attached. Apart from [`Flow::SpecDraft`], which fills in a
+    /// change okena already scaffolded: here the process picks the change.
+    SpecBuild,
+    /// okena's own session that works out how a repository runs for testing
+    /// and proposes its `test_env:` (`docs/reference/test-environments.md`).
+    TestEnvDetect,
+    /// Finding the spec work a session belongs to when its branches, tickets
+    /// and files name none: a small model reads what the session did and
+    /// answers with JSON. Run headless — it never writes into the session.
+    SpecDetect,
+    /// Turning a session's work into an OpenSpec change after the fact: what
+    /// was built, what is left, the Linear project and tickets, the merged
+    /// work filed as done.
+    SessionToSpec,
+    /// Turning a session's work into one Linear ticket, its PRs attached.
+    SessionToTask,
 }
 
 impl Flow {
@@ -122,6 +140,11 @@ impl Flow {
             Flow::LoopStalled => "loop-stalled",
             Flow::MachineSetup => "machine-setup",
             Flow::Orchestrator => "orchestrator",
+            Flow::SpecBuild => "spec-build",
+            Flow::TestEnvDetect => "test-env-detect",
+            Flow::SpecDetect => "spec-detect",
+            Flow::SessionToSpec => "session-to-spec",
+            Flow::SessionToTask => "session-to-task",
         }
     }
 
@@ -152,6 +175,11 @@ impl Flow {
             Flow::LoopStalled => "Loop: stalled",
             Flow::MachineSetup => "Set up a machine",
             Flow::Orchestrator => "Orchestrator",
+            Flow::SpecBuild => "Start a spec (OpenSpec)",
+            Flow::TestEnvDetect => "Detect a test environment",
+            Flow::SpecDetect => "Find a session's spec work",
+            Flow::SessionToSpec => "Turn a session into a spec",
+            Flow::SessionToTask => "Turn a session into a task",
         }
     }
 
@@ -304,6 +332,65 @@ impl Flow {
                 // The map entries, specs and knowledge picked at launch.
                 "context",
             ],
+            Flow::SpecBuild => &[
+                "title",
+                // `Type: feature`, as a block; empty when not given.
+                "kind",
+                // The description typed, as a block.
+                "description",
+                // The sources, under the `spec-sources` partial; empty when
+                // none were attached.
+                "sources",
+                "root_path",
+                // How to run the process here: the `spec-build-skill` partial
+                // when the repository has its own `/build`, else
+                // `spec-build-cli`.
+                "workflow",
+                "context",
+            ],
+            Flow::TestEnvDetect => &[
+                "project",
+                // The main checkout's directory.
+                "path",
+                // `github.com/owner/name`, else the path.
+                "repo",
+                // What okena runs today, worded by Rust: the okena.yaml or
+                // proposed config to improve, a guess, or nothing.
+                "current",
+                // The gold example, a whole okena.yaml.
+                "example",
+            ],
+            Flow::SpecDetect => &[
+                // The session's name, and its brief as a block.
+                "session",
+                "brief",
+                // Its branches, touched files and PRs, one per line.
+                "branches",
+                "files",
+                "prs",
+                // The end of its agent's screen.
+                "screen",
+                // Open changes okena knows, and the person's Linear tickets,
+                // one per line.
+                "changes",
+                "tickets",
+            ],
+            Flow::SessionToSpec => &[
+                "session",
+                // The session's id, for `okena_report_spec` on it.
+                "session_id",
+                // What it did: branches, commits, PRs, tickets, as blocks.
+                "work",
+                "root_path",
+                // The repository's process: `spec-build-skill` or
+                // `spec-build-cli`, as for `spec-build`.
+                "workflow",
+            ],
+            Flow::SessionToTask => &[
+                "session",
+                "session_id",
+                "work",
+            ],
         }
     }
 
@@ -333,6 +420,11 @@ impl Flow {
             Flow::LoopStalled,
             Flow::MachineSetup,
             Flow::Orchestrator,
+            Flow::SpecBuild,
+            Flow::TestEnvDetect,
+            Flow::SpecDetect,
+            Flow::SessionToSpec,
+            Flow::SessionToTask,
         ]
     }
 
@@ -344,6 +436,12 @@ impl Flow {
             Flow::TaskVerify => Some(Flow::TaskStart),
             _ => None,
         }
+    }
+
+    /// A prompt run headless, whose answer okena reads from its output: it
+    /// has no session to report from, so it is not told how.
+    pub const fn is_headless(self) -> bool {
+        matches!(self, Flow::SpecDetect)
     }
 
     /// Whether this is a message into a session that is already running,

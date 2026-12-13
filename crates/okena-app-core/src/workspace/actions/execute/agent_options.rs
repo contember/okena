@@ -74,6 +74,7 @@ pub(super) fn option_args(
             }
             &o.extra_args
         }
+        "opencode" => return opencode_args(settings, model),
         _ => return Vec::new(),
     };
     if let (Some(model), Some(flag)) = (
@@ -91,6 +92,40 @@ pub(super) fn option_args(
             .filter(|a| !a.is_empty())
             .map(str::to_string),
     );
+    args
+}
+
+/// OpenCode's options. Its TUI has no model flag, so the model goes in the
+/// inline config it reads from `OPENCODE_CONFIG_CONTENT`, which only a private
+/// server reads — hence `--standalone` on every launch. A private server also
+/// inherits the pane's environment, which okena's MCP server and status plugin
+/// need (`OKENA_TERMINAL_ID`); the shared background service does not.
+///
+/// The model is the launch's, else the default model in settings. One the
+/// person put in the extra arguments is theirs and is left alone.
+fn opencode_args(settings: &AppSettings, model: Option<&str>) -> Vec<String> {
+    let o = &settings.harness.agents.opencode;
+    let extra: Vec<String> = o
+        .extra_args
+        .iter()
+        .map(|a| a.trim())
+        .filter(|a| !a.is_empty())
+        .map(str::to_string)
+        .collect();
+    let mut args = vec!["--standalone".to_string()];
+    if o.auto_approve {
+        args.push("--auto".into());
+    }
+    let model = model
+        .or(o.model.as_deref())
+        .map(str::trim)
+        .filter(|m| !m.is_empty());
+    if let Some(model) = model
+        && okena_core::opencode::model_in(&extra).is_none()
+    {
+        args.push(okena_core::opencode::model_arg(model));
+    }
+    args.extend(extra.into_iter().filter(|a| a != "--standalone"));
     args
 }
 
@@ -240,6 +275,47 @@ mod tests {
         assert_eq!(option_args("codex", &s, Some("gpt-5")), ["-m", "o3"]);
         s.harness.agents.copilot.extra_args = vec!["--model=gpt-5".into()];
         assert_eq!(option_args("copilot", &s, Some("x")), ["--model=gpt-5"]);
+    }
+
+    #[test]
+    fn opencode_runs_on_a_private_server_with_its_options() {
+        let mut s = AppSettings::default();
+        assert_eq!(option_args("opencode", &s, None), ["--standalone"]);
+        s.harness.agents.opencode.auto_approve = true;
+        s.harness.agents.opencode.extra_args = vec!["--standalone".into(), "--x".into()];
+        assert_eq!(
+            option_args("/opt/homebrew/bin/opencode", &s, None),
+            ["--standalone", "--auto", "--x"]
+        );
+    }
+
+    #[test]
+    fn opencode_gets_its_model_through_its_config() {
+        let mut s = AppSettings::default();
+        let args = option_args("opencode", &s, Some("openai/gpt-5"));
+        assert_eq!(args[0], "--standalone");
+        assert_eq!(
+            okena_core::env_arg::parse(&args[1]),
+            Some(("OPENCODE_CONFIG_CONTENT", r#"{"model":"openai/gpt-5"}"#))
+        );
+        assert!(!args.iter().any(|a| a == "--model"), "{args:?}");
+        // The default model in settings, when the launch names none.
+        s.harness.agents.opencode.model = Some("anthropic/claude-x".into());
+        let args = option_args("opencode", &s, None);
+        assert_eq!(
+            okena_core::opencode::model_in(&args).as_deref(),
+            Some("anthropic/claude-x")
+        );
+        // The launch's model wins over the default.
+        let args = option_args("opencode", &s, Some("openai/gpt-5"));
+        assert_eq!(
+            okena_core::opencode::model_in(&args).as_deref(),
+            Some("openai/gpt-5")
+        );
+        // A model in the extra arguments is the person's.
+        s.harness.agents.opencode.extra_args = vec!["--model".into(), "x/y".into()];
+        let args = option_args("opencode", &s, Some("openai/gpt-5"));
+        assert_eq!(args, ["--standalone", "--model", "x/y"]);
     }
 
     #[test]

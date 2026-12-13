@@ -1438,6 +1438,11 @@ impl Render for WindowView {
                     this.step_agent(1, true, cx);
                 },
             ))
+            .on_action(cx.listener(
+                |this, _: &crate::keybindings::ToggleActiveAgents, _window, cx| {
+                    this.toggle_active_agents(cx);
+                },
+            ))
             // The focused agent session's controls.
             .on_action(cx.listener(|this, _: &crate::keybindings::RestartAgentSession, window, cx| {
                 this.run_session_command(
@@ -2193,6 +2198,16 @@ impl Render for WindowView {
                                     .flex()
                                     .flex_row()
                                     .map(|d| match self.active_harness_pane(cx) {
+                                        // The studio covers whatever is
+                                        // under it, and gives it back on
+                                        // close.
+                                        _ if let Some(studio) = self.agent_studio.clone() => {
+                                            if std::mem::take(&mut self.focus_agent_studio) {
+                                                let handle = studio.read(cx).focus_handle().clone();
+                                                window.focus(&handle, cx);
+                                            }
+                                            d.child(studio)
+                                        }
                                         Some(pane) => d.child(pane),
                                         None if let Some(pane) = self.active_extension_pane(cx) => {
                                             d.child(pane)

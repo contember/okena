@@ -84,17 +84,43 @@ fn resolve(program: &str, args: &[String]) -> Option<(String, Vec<String>)> {
     return inline(program, args);
 }
 
-/// `plan` with any brief reference resolved, or `None` when it has none — the
-/// ordinary case, which spawns exactly as before.
+/// `plan` with any brief reference resolved and its environment arguments
+/// (`okena_core::env_arg`) moved out of argv into its environment, or `None`
+/// when it has neither — the ordinary case, which spawns exactly as before.
 pub fn resolve_plan(plan: &TerminalLaunchPlan) -> Option<TerminalLaunchPlan> {
-    let route = match &plan.route {
-        ShellType::Custom { path, args } => {
-            resolve(path, args).map(|(path, args)| ShellType::Custom { path, args })
+    let mut environment = plan.environment.clone();
+    let mut changed = false;
+    let mut take_env = |args: &[String]| -> Vec<String> {
+        let (rest, env) = okena_core::env_arg::split(args);
+        if !env.is_empty() {
+            changed = true;
+            for (name, value) in env {
+                environment.retain(|(existing, _)| *existing != name);
+                environment.push((name, value));
+            }
         }
+        rest
+    };
+    let route_parts = match &plan.route {
+        ShellType::Custom { path, args } => Some((path.clone(), take_env(args))),
         _ => None,
     };
-    let command = plan.initial_command.as_ref().and_then(|c| {
-        resolve(&c.program, &c.args).map(|(program, args)| TerminalLaunchCommand { program, args })
+    let command_parts = plan
+        .initial_command
+        .as_ref()
+        .map(|c| (c.program.clone(), take_env(&c.args)));
+    let route = route_parts.and_then(|(path, args)| {
+        let before = args.clone();
+        match resolve(&path, &args) {
+            Some((path, args)) => Some(ShellType::Custom { path, args }),
+            None if changed => Some(ShellType::Custom { path, args: before }),
+            None => None,
+        }
+    });
+    let command = command_parts.and_then(|(program, args)| match resolve(&program, &args) {
+        Some((program, args)) => Some(TerminalLaunchCommand { program, args }),
+        None if changed => Some(TerminalLaunchCommand { program, args }),
+        None => None,
     });
     if route.is_none() && command.is_none() {
         return None;
@@ -102,9 +128,18 @@ pub fn resolve_plan(plan: &TerminalLaunchPlan) -> Option<TerminalLaunchPlan> {
     Some(TerminalLaunchPlan {
         route: route.unwrap_or_else(|| plan.route.clone()),
         initial_command: command.or_else(|| plan.initial_command.clone()),
-        environment: plan.environment.clone(),
+        environment,
         project_id: plan.project_id.clone(),
     })
+}
+
+/// The environment `plan` launches with: its own, plus what its environment
+/// arguments set. What a spawn hands the process and a session backend.
+pub fn launch_environment(plan: &TerminalLaunchPlan) -> Vec<(String, String)> {
+    match resolve_plan(plan) {
+        Some(resolved) => resolved.environment,
+        None => plan.environment.clone(),
+    }
 }
 
 #[cfg(all(test, not(windows)))]
@@ -114,6 +149,56 @@ mod tests {
 
     fn strings(v: &[&str]) -> Vec<String> {
         v.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn env_arguments_leave_argv_and_reach_the_environment() {
+        let plan = TerminalLaunchPlan::for_shell(ShellType::Custom {
+            path: "opencode".into(),
+            args: vec![
+                "--standalone".into(),
+                okena_core::env_arg::arg("OPENCODE_CONFIG", "/p/oc.json"),
+                "--prompt".into(),
+                "hi".into(),
+            ],
+        })
+        .with_environment(vec![("OPENCODE_CONFIG".into(), "old".into())]);
+        let resolved = resolve_plan(&plan).expect("resolved");
+        match &resolved.route {
+            ShellType::Custom { path, args } => {
+                assert_eq!(path, "opencode");
+                assert_eq!(args, &strings(&["--standalone", "--prompt", "hi"]));
+            }
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(
+            resolved.environment,
+            [("OPENCODE_CONFIG".to_string(), "/p/oc.json".to_string())]
+        );
+        assert_eq!(launch_environment(&plan), resolved.environment);
+    }
+
+    #[test]
+    fn env_arguments_and_a_brief_reference_resolve_together() {
+        let brief = reference(Path::new("/p/agent-briefs/1.md"));
+        let plan = TerminalLaunchPlan::for_shell(ShellType::Custom {
+            path: "opencode".into(),
+            args: vec![
+                "--prompt".into(),
+                brief,
+                okena_core::env_arg::arg("A", "1"),
+            ],
+        });
+        let resolved = resolve_plan(&plan).expect("resolved");
+        match &resolved.route {
+            ShellType::Custom { path, args } => {
+                assert_eq!(path, "/bin/sh");
+                assert!(!args.iter().any(|a| a.starts_with("@okena-env:")), "{args:?}");
+                assert_eq!(args.last().map(String::as_str), Some("--prompt"));
+            }
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(resolved.environment, [("A".to_string(), "1".to_string())]);
     }
 
     #[test]

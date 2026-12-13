@@ -139,3 +139,207 @@ anything in another.
 
 Reading and writing are confined to discovered origins. A key the daemon did
 not discover is refused, and so is a path that resolves outside its origin.
+
+## Spec work
+
+A repository can carry its own OpenSpec process as agent skills. Take a
+repository whose `.claude/skills/idea/SKILL.md` files an idea as a Backlog
+bullet, and whose `.claude/skills/build/SKILL.md` interviews, writes
+`openspec/changes/<id>/` on a `spec/<id>` branch, creates a Linear project
+with one ticket per task group (`## N.` in `tasks.md`) plus a Verify ticket,
+and dispatches an agent per ticket. Linear owns status, owner and
+dates; `openspec/` owns why and what. okena starts that process, hands it its
+sources, and shows where each change stands on the agents working on it.
+
+### Starting a change from a task
+
+**Tasks → New** has a **Ticket / OpenSpec change** switch. As a change, the form
+asks for:
+
+- **Repository:** a healthy spec origin; a project's own root is listed first.
+- **Type:** `feature`, `bug`, `refactor`, `infra`, or left to the agent.
+- **Sources:** links one per line, or pasted text. Each line that is a URL on
+  its own is a link, told apart by host (Granola, Slack, Notion, Linear, GitHub,
+  other); every run of other lines is one pasted note.
+
+**Start the spec** sends `spec_build_start`. The agent runs in the root, briefed
+by the [`spec-build`](knowledge.md#flows) flow:
+
+| The root has | The brief says |
+|---|---|
+| `.claude/skills/build/SKILL.md` | Run `/build` with the idea and sources and follow the skill, running OpenSpec as it says (`scripts/openspec.sh` when the repository pins the CLI there). The skill dispatches with okena's intake labels (`okena:build`, `okena:build-n-merge`); the brief has the agent check the intake with `--dry-run` and say when a trigger is missing. |
+| no `/build` | Interview, `openspec new change`, write the artifacts from `openspec instructions`, split `tasks.md` into independent groups, validate, then file one task per group with okena's task tools and start an agent per group. |
+
+okena calls no Slack, Notion, Granola or Linear API for the sources. The brief
+lists each link with the connector to read it with, and quotes pasted notes
+(cut at 16 000 characters, saying so). It also says that in the change and the
+tickets a source is a link in the proposal's `## Source` section, never quoted
+content. okena does not scaffold the change: the process picks its id.
+
+### The link
+
+A session's change is agent-reported state on the session
+(`AgentSessionState::spec`): the root, the change id, a working title, the
+group and ticket it builds, the Linear project, the Verify ticket, and a phase
+(`shaping`, `building`, `testing`, `done`).
+
+| Set by | When |
+|---|---|
+| `spec_build_start` | At start: the root, the title, phase `shaping`. |
+| Starting work on a ticket | The ticket's description names the change (``Part of OpenSpec change `<id>` `` or `openspec/changes/<id>/`, as `/build`'s agent brief does): the change, the ticket, phase `building`. |
+| `okena_report_spec` (MCP) | The agent, whenever it learns something: only the fields given change, an empty string clears one. |
+| A Library **New change** | The scaffolded change (`spec_change`). |
+
+A session with no link of its own is on the change of the session that started
+it (`started_by`, up the chain), without its parent's group and ticket.
+`okena_list_sessions` carries each session's link, so the orchestrator sees
+which change each agent is on.
+
+A session nobody linked is linked by **detection** (next section), or by the
+person from its panel. `SpecLink::source` records how ("branch spec/add-login",
+"ticket ENG-5053", "detected by an agent", "you") and the panel shows it.
+
+### Detection
+
+When a session's panel shows and the session has no link and nothing has looked
+yet (`spec_detect::should_detect`), the client posts `spec_detect`. The daemon
+marks the session `running` (the panel says "Detecting…"), then, off its loop
+and workspace lock:
+
+1. **First pass, deterministic** (`okena_core::spec_detect::detect`), first
+   match wins:
+   1. a branch `spec/<id>` (the session's checkouts, pushed branches, PR
+      branches);
+   2. a worktree path `…/worktrees/spec-<id>`;
+   3. the session's goal naming a change;
+   4. a linked task whose Linear ticket belongs to a change;
+   5. a ticket key in a branch name (`eng-5053-…` → `ENG-5053`) whose ticket
+      belongs to one;
+   6. files touched under `openspec/changes/<id>/` (most files wins, archive
+      skipped);
+   7. a PR's title or body naming a change, then a ticket of one;
+   8. failing all, the first ticket found that has a Linear project: linked to
+      the ticket and project, with no change.
+
+   A ticket "belongs to" a change when its description has ``Part of OpenSpec
+   change `<id>` `` (or `openspec/changes/<id>/`), or a ticket in its Linear
+   project does. Each key is looked up once. A match is linked at once, with
+   **Undo**.
+2. **Classifier**, only when the first pass found nothing, once per session on
+   its own and again on **Detect**: the `spec-detect` flow rendered with the
+   session's goal, branches, touched files, PR text, the last 150 lines of its
+   agent's screen, the open changes okena knows (on disk and
+   `origin/spec/*`) and the person's open Linear tickets, run headless as
+   `claude -p --model haiku` (two-minute cap) in the session's directory. It
+   never types into the session. Its JSON answer (`spec_detect::verdict`):
+   confidence ≥ 0.8 links automatically with Undo; ≥ 0.45 is a suggestion
+   ("Looks like change X — Link / Dismiss"); lower is nothing. A change id not
+   among the known changes is at most a suggestion.
+
+A guess never replaces a link the agent or the person made. What detection did
+is kept on the session as `AgentSessionState::spec_detect` (`running`,
+`linked`, `suggested`, `not_found`, `dismissed`, `failed`). Undo turns the link
+back into a suggestion; unlinking or dismissing stops detection from running
+again on its own.
+
+### Linking by hand, and making tracked work of a session
+
+The actions below are the placeholder's primary button and text links, or
+entries in the section's ⋯ menu (see [On the session panel](#on-the-session-panel)).
+
+| Action | What it does |
+|---|---|
+| **Link existing…** | `spec_candidates`: open changes in the session's roots and every root another session's spec names, and the person's open Linear tickets by project. Picking a ticket links its ticket, project and, when known, change (`spec_link_set` completes a ticket-only link from Linear). |
+| **Create spec from this session** | `spec_from_session` with `mode: spec`: a new session on the `session-to-spec` flow in the OpenSpec root (the session's checkouts first, then other sessions' spec roots), briefed with the session's branches, commits, PRs and tickets and the repository's own process (`/build` or the CLI). It writes the change after the fact (done work as a group, the rest as groups), creates the Linear project and tickets with merged work filed Done and its PRs attached, and links the original session with `okena_report_spec` and `session`. |
+| **Make this a task** | `spec_from_session` with `mode: task`: the `session-to-task` flow drafts one Linear ticket from the work, files it with its PRs, sets it Done or In Review, links the session, and offers a project and spec. |
+| **Detect** | `spec_detect` with `again`: both passes again. |
+
+`okena_report_spec` takes an optional `session` (another session's id), which is
+how those agents link the session they were started for.
+
+### Where else a change shows
+
+- **Sidebar agent cards** carry a `spec <id>` chip next to the ticket chip.
+- **Tasks view rows** carry the task's change and the agents on it (`3 agents ·
+  1 waiting`, names in the tooltip): from the task's own brief, else a session
+  linked to that ticket, else a session linked to its Linear project
+  (`task_change`).
+- **Agents on this change** on the panel lists every open session whose link,
+  automatic or not, or whose starter's link, is on the change.
+
+### On the session panel
+
+Every agent session has a **SPEC** section on its panel; a session on a change
+also has one line on the column's summary card. For a linked session,
+`spec_change_status` reads the change for it, off the
+daemon's workspace lock, looking in this order:
+
+1. `<root>/.claude/worktrees/spec-<id>/openspec/changes/<id>/` (the `/build`
+   spec worktree);
+2. `<root>/openspec/changes/<id>/`;
+3. `git show origin/spec/<id>:openspec/changes/<id>/…`, for a change pushed but
+   not merged;
+4. `<root>/openspec/changes/archive/*-<id>/`.
+
+The roots are the link's root, the session's directory, and the repositories
+its worktrees were cut from. The change is read every 30 s while shown, and at
+once when the link changes; ticket states every minute.
+
+The section is a heading (**SPEC**, with a ⋯ menu) over one card
+(`okena_core::spec_card` decides what it holds and offers):
+
+- **Title row:** a kind icon (a change, or a ticket when there is no change),
+  the proposal's title clamped to two lines, and the phase as a coloured chip
+  (`shaping`, `building`, `testing`, `done`; none for a link with no change).
+  Clicking the title opens the change, else the Linear project, else the
+  ticket.
+- **Identifier chips**, each a link, its full name and state on hover: the
+  change id opens its `proposal.md` in the Library (in the root it was read
+  from; nothing while it is only on `origin/spec/<id>`); the ticket opens in
+  Linear, or in the Tasks view when okena has not fetched it; the Linear
+  project opens its page when a fetched ticket carries it; the Verify ticket
+  like a ticket. A ticket labelled `needs-you` or `failed` is amber.
+- A link with no change says "No OpenSpec change yet · Create spec".
+- **Progress:** ticked and total tasks, then one row per group (a `Cancelled:`
+  group struck through, this session's group highlighted) with its ticket and
+  bar; a row opens its ticket.
+
+Under the card: "Linked from <source>" in muted text, with **Undo** as a text
+link only when detection made the link, then the other open agents on the
+change (a click opens one). The ⋯ menu holds the rest: Open change, Open in
+Linear, Change link…, Undo auto-link, Make this a task (when there is no
+ticket), Detect again, Unlink. A session on its starter's change shows the
+card with "via the session that started it" and only the Open entries.
+
+The unlinked placeholder is one card: a sentence (not linked; looking…; no
+match found; detection failed), one primary button, and the other actions as
+text links. The primary is **Link…** (the picker), or **Link** when detection
+has a suggestion ("Looks like change X", its reason and confidence, with
+Dismiss as a text link). While detection runs there is no action.
+
+On the column's summary card the link is one chip: the phase chip, the title
+cut with an ellipsis, tasks done/total, the whole title and anything that
+needs a person on hover, a border in amber or red when it does; a click opens
+what the title opens. The studio is opened from the panel header's studio
+icon, not from this section.
+
+`tasks.md` groups are read as `/build` writes them: a `## N. Title` heading, then
+plain `- Linear:`, `- Touches:`, `- Proves:`, `- Model:` and `- Cancelled:`
+bullets, then `- [ ]` / `- [x]` tasks. Tasks above the first heading form one
+group of their own.
+
+### Needs attention
+
+The section's first line, when the change needs a person, most urgent first:
+
+| Line | When |
+|---|---|
+| Needs your input | An open ticket has `okena:needs-you` or `cmd-twr:needs-you`, or an agent on the change reported `needs_input` or `blocked`. |
+| Agent failed | An open ticket has `okena:failed` or `cmd-twr:failed`. |
+| Ready to test | Every group's ticket is closed (with no ticket state, every task ticked), or the agent reported phase `testing`, and the Verify ticket is not closed. |
+| Tested: run `/build` to archive | The Verify ticket is done and the change is not archived. |
+
+The sidebar and notifications learn the same through the agents themselves: the
+`spec-build` brief tells the agent to report `needs_input` for an interview
+question and `ready_for_review` when the change is ready to test, which flags
+the session as any agent report does ([agent-status.md](agent-status.md)).

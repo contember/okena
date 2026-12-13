@@ -219,6 +219,53 @@ fn tool_definitions() -> Value {
             }
         },
         {
+            "name": "okena_report_spec",
+            "description":
+                "Say which OpenSpec change this session works on and where it \
+                 stands. okena shows the change on this session's panel and on \
+                 every session working on it (sub-agents included), reads its \
+                 tasks.md progress and its Linear tickets, and flags the change \
+                 when a ticket needs a person or it is ready to test. Send only \
+                 what changed; the rest is kept. Call it as soon as you pick or \
+                 learn the change id, again when the Linear project and tickets \
+                 exist, and when the phase moves.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "change": {
+                        "type": "string",
+                        "description": "The change id: its directory under openspec/changes/."
+                    },
+                    "root": {
+                        "type": "string",
+                        "description": "Absolute path of the repository holding openspec/, when it is not this session's directory."
+                    },
+                    "title": { "type": "string", "description": "The change's title." },
+                    "group": {
+                        "type": "integer",
+                        "description": "The task group (`## N.` in tasks.md) this session builds."
+                    },
+                    "ticket": { "type": "string", "description": "That group's ticket key, e.g. ENG-123." },
+                    "linear_project": { "type": "string", "description": "The change's Linear project URL." },
+                    "verify_ticket": { "type": "string", "description": "The Verify ticket's key." },
+                    "phase": {
+                        "type": "string",
+                        "enum": ["shaping", "building", "testing", "done"],
+                        "description":
+                            "shaping: interview and change; building: tickets dispatched; \
+                             testing: built, the Verify ticket waits for a person; done: archived."
+                    },
+                    "session": {
+                        "type": "string",
+                        "description":
+                            "Another session's id, to link that session instead of this one: \
+                             when your brief asks you to turn a session's work into a spec or a task."
+                    }
+                },
+                "additionalProperties": false
+            }
+        },
+        {
             "name": "okena_list_subtasks",
             "description":
                 "List the sub-tasks of a task — every child, including ones \
@@ -465,8 +512,8 @@ fn tool_definitions() -> Value {
                     "agent": {
                         "type": "string",
                         "description":
-                            "The agent CLI to launch: `claude`, `copilot` or \
-                             `codex`. Not a model or a role. Leave it out to run \
+                            "The agent CLI to launch: `claude`, `copilot`, \
+                             `codex` or `opencode`. Not a model or a role. Leave it out to run \
                              the one okena is configured with."
                     }
                 },
@@ -685,7 +732,131 @@ fn tool_definitions() -> Value {
     if let (Some(all), Value::Array(more)) = (tools.as_array_mut(), session_tool_definitions()) {
         all.extend(more);
     }
+    if let (Some(all), Value::Array(more)) = (tools.as_array_mut(), test_env_tool_definitions()) {
+        all.extend(more);
+    }
     tools
+}
+
+/// Test environments: a dev server (or preview deployment) of this session's
+/// checkout that a person opens to try the change.
+/// `docs/reference/test-environments.md`.
+fn test_env_tool_definitions() -> Value {
+    json!([
+        {
+            "name": "okena_test_env_start",
+            "description":
+                "Start a test environment of this session's checkout so a person can try \
+                 your change, and get its URL to tell them. Okena runs what the checkout's \
+                 okena.yaml `test_env:` says (else what its detection session found) on \
+                 ports of its own; when it does not know yet, it opens its own detection \
+                 session and starts the environment once that is done (state \
+                 `waiting_for_agent`). The links also show in the session panel. \
+                 `backend` picks `local` (run the backend too) or a shared backend such as \
+                 `dev` or `staging` (frontend only); `target: preview` asks GitHub for a \
+                 preview deployment instead.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "backend": {
+                        "type": "string",
+                        "description": "`local`, or a shared backend named in test_env (e.g. dev, staging). Default: the repository's default."
+                    },
+                    "target": {
+                        "type": "string",
+                        "enum": ["machine", "preview"],
+                        "description": "`machine` (default): on the machine running this session. `preview`: a preview deployment."
+                    },
+                    "checkout": {
+                        "type": "string",
+                        "description": "Which checkout, by project id or name, when the session has several."
+                    }
+                },
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "okena_test_env_report",
+            "description":
+                "Tell okena where you started a server yourself, so the person sees a \
+                 one-click row in the session panel. Call it once per address (the web \
+                 app, the API). Use the URL a browser opens.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "url": { "type": "string", "description": "http(s) URL to open." },
+                    "role": {
+                        "type": "string",
+                        "description": "What it is: `web` (default), `api`, `preview`, or a word of yours."
+                    },
+                    "label": { "type": "string", "description": "Short row label, e.g. `Web`, `API`, `Storybook`. Default from role." },
+                    "tags": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "Short words shown beside it, e.g. the backend it talks to: `dev`, `staging`, `local`."
+                    },
+                    "description": { "type": "string", "description": "One line shown when the row is hovered." },
+                    "checkout": { "type": "string", "description": "Which checkout, when the session has several." }
+                },
+                "required": ["url"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "okena_test_env_status",
+            "description":
+                "This session's test environments, their links and services' state, and \
+                 what each checkout offers (backends, preview). `refresh` re-reads \
+                 preview addresses from GitHub.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "refresh": { "type": "boolean" }
+                },
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "okena_test_env_propose",
+            "description":
+                "For okena's test-env detection session: hand okena the repository's \
+                 `test_env:` YAML (the block, or a whole okena.yaml). okena checks it and \
+                 plans every mode, and answers with every problem found, or keeps it for \
+                 the repository. Verify each mode with okena_test_env_start / _status / \
+                 _stop, then call again with `done: true` (config may be left out) to \
+                 finish; environments waiting on the detection then start.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "config": { "type": "string", "description": "The test_env YAML." },
+                    "done": { "type": "boolean", "description": "Detection is finished." },
+                    "verified": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "The modes (backends: local, dev, staging) you started and saw healthy."
+                    },
+                    "notes": {
+                        "type": "string",
+                        "description": "What a person must do once (a login, a file to create), or what you left out."
+                    }
+                },
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "okena_test_env_stop",
+            "description": "Stop this session's test environment. A preview stays deployed. `remove` also takes it off the session's panel (for one whose process is gone).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "target": { "type": "string", "enum": ["machine", "preview"] },
+                    "checkout": { "type": "string" },
+                    "remove": { "type": "boolean" }
+                },
+                "additionalProperties": false
+            }
+        }
+    ])
 }
 
 /// The tools for seeing and steering other sessions. Any session may read;
@@ -921,6 +1092,7 @@ fn call_tool(params: &Value) -> Result<Value, Value> {
         "okena_whoami" => whoami(),
         "okena_list_projects" => list_projects(),
         "okena_report_status" => report_status(&args),
+        "okena_report_spec" => report_spec(&args),
         "okena_list_subtasks" => list_subtasks(&args),
         "okena_list_containers" => list_containers(),
         "okena_create_task" => create_task(&args),
@@ -938,6 +1110,11 @@ fn call_tool(params: &Value) -> Result<Value, Value> {
         "okena_test_step_start" => test_step_start(&args),
         "okena_test_step_result" => test_step_result(&args),
         "okena_test_run_finish" => test_run_finish(&args),
+        "okena_test_env_start" => test_env_tool("test_env_start", &args),
+        "okena_test_env_report" => test_env_tool("test_env_report", &args),
+        "okena_test_env_status" => test_env_tool("test_env_status", &args),
+        "okena_test_env_stop" => test_env_tool("test_env_stop", &args),
+        "okena_test_env_propose" => test_env_tool("test_env_propose", &args),
         "okena_extension_tools" => extension_tools(),
         "okena_extension_query" => extension_query(&args),
         "okena_extension_action" => extension_action(&args),
@@ -1098,6 +1275,47 @@ fn report_status(args: &Value) -> Result<Value, String> {
         .to_string(),
     )?;
     Ok(json!({ "ok": true, "project_id": session.project.id }))
+}
+
+/// Tell okena which OpenSpec change this session is on. Only the fields
+/// given are sent, so the daemon keeps the rest.
+fn report_spec(args: &Value) -> Result<Value, String> {
+    let spec = spec_args(args)?;
+    let project_id = match str_arg(args, "session") {
+        Some(id) => id.to_string(),
+        None => current_session()?.project.id,
+    };
+    action(&json!({
+        "action": "agent_report_spec",
+        "project_id": project_id,
+        "spec": spec,
+    }))
+}
+
+/// The `okena_report_spec` arguments as a `SpecLink`, checked.
+fn spec_args(args: &Value) -> Result<Value, String> {
+    let mut spec = serde_json::Map::new();
+    for key in ["change", "root", "title", "ticket", "linear_project", "verify_ticket"] {
+        if let Some(v) = args.get(key) {
+            let v = v.as_str().ok_or(format!("`{key}` must be a string"))?;
+            spec.insert(key.into(), json!(v.trim()));
+        }
+    }
+    if let Some(g) = args.get("group") {
+        let g = g.as_u64().ok_or("`group` must be a positive number")?;
+        spec.insert("group".into(), json!(g));
+    }
+    if let Some(p) = args.get("phase") {
+        let phase = p
+            .as_str()
+            .and_then(okena_core::spec_work::SpecPhase::from_id)
+            .ok_or("`phase` must be shaping, building, testing or done")?;
+        spec.insert("phase".into(), json!(phase));
+    }
+    if spec.is_empty() {
+        return Err("say at least one thing: `change`, `phase`, `ticket`…".into());
+    }
+    Ok(Value::Object(spec))
 }
 
 /// Move a session to another space: this one unless `project_id` names
@@ -2160,6 +2378,172 @@ fn test_run_finish(args: &Value) -> Result<Value, String> {
     report_run("agent_test_run_finish", run_finish_fields(args)?)
 }
 
+// ─── Test environments ───────────────────────────────────────────────────────
+
+/// The daemon action behind a test-env tool, for the session `project_id`.
+/// Arguments are checked first, so a malformed call is told what is wrong
+/// without a round trip.
+fn test_env_body(action: &str, args: &Value, project_id: &str) -> Result<Value, String> {
+    let mut body = json!({ "action": action, "project_id": project_id });
+    if let Some(checkout) = str_arg(args, "checkout") {
+        body["checkout_id"] = json!(checkout);
+    }
+    match action {
+        "test_env_start" | "test_env_stop" => {
+            let target = str_arg(args, "target").unwrap_or("machine");
+            if !["machine", "preview"].contains(&target) {
+                return Err("`target` is machine or preview".to_string());
+            }
+            body["target"] = json!(target);
+            if action == "test_env_stop" && args.get("remove").and_then(|v| v.as_bool()) == Some(true) {
+                body["remove"] = json!(true);
+            }
+            if action == "test_env_start"
+                && let Some(backend) = str_arg(args, "backend")
+            {
+                body["backend"] = json!(backend);
+            }
+        }
+        "test_env_report" => {
+            let url = str_arg(args, "url").ok_or("`url` is required: the address to open")?;
+            body["url"] = json!(url);
+            for key in ["label", "role", "description"] {
+                if let Some(value) = str_arg(args, key) {
+                    body[key] = json!(value);
+                }
+            }
+            if let Some(tags) = args.get("tags") {
+                let tags: Vec<String> = serde_json::from_value(tags.clone())
+                    .map_err(|_| "`tags` is a list of strings".to_string())?;
+                body["tags"] = json!(tags);
+            }
+        }
+        "test_env_propose" => {
+            let config = str_arg(args, "config");
+            let done = args.get("done").and_then(Value::as_bool).unwrap_or(false);
+            if config.is_none() && !done {
+                return Err("`config` is required unless `done` is true".to_string());
+            }
+            if let Some(config) = config {
+                body["config"] = json!(config);
+            }
+            body["done"] = json!(done);
+            if let Some(verified) = args.get("verified") {
+                let verified: Vec<String> = serde_json::from_value(verified.clone())
+                    .map_err(|_| "`verified` is a list of mode names".to_string())?;
+                body["verified"] = json!(verified);
+            }
+            if let Some(notes) = str_arg(args, "notes") {
+                body["notes"] = json!(notes);
+            }
+        }
+        "test_env_status" => {
+            body["refresh"] = json!(args.get("refresh").and_then(Value::as_bool).unwrap_or(false));
+        }
+        other => return Err(format!("unknown test-env action {other}")),
+    }
+    Ok(body)
+}
+
+fn test_env_tool(action_name: &str, args: &Value) -> Result<Value, String> {
+    let session = current_session()?;
+    let body = test_env_body(action_name, args, &session.project.id)?;
+    action(&body)
+}
+
+#[cfg(test)]
+mod test_env_tests {
+    use super::*;
+
+    #[test]
+    fn a_start_names_the_session_its_target_and_backend() {
+        let body = test_env_body(
+            "test_env_start",
+            &json!({"backend": "staging", "checkout": "web"}),
+            "s1",
+        )
+        .unwrap();
+        assert_eq!(
+            body,
+            json!({"action": "test_env_start", "project_id": "s1", "checkout_id": "web",
+                   "target": "machine", "backend": "staging"})
+        );
+        // It decodes as the daemon's action.
+        let action: okena_core::api::ActionRequest = serde_json::from_value(body).unwrap();
+        assert!(matches!(action, okena_core::api::ActionRequest::TestEnvStart { .. }));
+    }
+
+    #[test]
+    fn a_bad_call_is_refused_before_anything_is_sent() {
+        assert!(test_env_body("test_env_start", &json!({"target": "cloud"}), "s1").is_err());
+        assert!(test_env_body("test_env_report", &json!({}), "s1").is_err());
+        let report = test_env_body("test_env_report", &json!({"url": "http://x:1"}), "s1").unwrap();
+        let action: okena_core::api::ActionRequest = serde_json::from_value(report).unwrap();
+        assert!(matches!(action, okena_core::api::ActionRequest::TestEnvReport { .. }));
+        let status = test_env_body("test_env_status", &json!({}), "s1").unwrap();
+        assert_eq!(status["refresh"], json!(false));
+        assert!(test_env_body("test_env_report", &json!({"url": "http://x:1", "tags": "dev"}), "s1").is_err());
+        assert!(test_env_body("test_env_propose", &json!({}), "s1").is_err());
+    }
+
+    #[test]
+    fn a_report_carries_its_role_tags_and_description() {
+        let body = test_env_body(
+            "test_env_report",
+            &json!({"url": "http://x:1", "role": "api", "tags": ["staging"], "description": "d"}),
+            "s1",
+        )
+        .unwrap();
+        let action: okena_core::api::ActionRequest = serde_json::from_value(body).unwrap();
+        let okena_core::api::ActionRequest::TestEnvReport { role, tags, description, .. } = action
+        else {
+            panic!("a report");
+        };
+        assert_eq!(role.as_deref(), Some("api"));
+        assert_eq!(tags, ["staging"]);
+        assert_eq!(description.as_deref(), Some("d"));
+    }
+
+    #[test]
+    fn a_proposal_carries_its_yaml_or_only_finishes() {
+        let body = test_env_body(
+            "test_env_propose",
+            &json!({"config": "components: []", "verified": ["dev"]}),
+            "d1",
+        )
+        .unwrap();
+        let action: okena_core::api::ActionRequest = serde_json::from_value(body).unwrap();
+        assert!(matches!(
+            action,
+            okena_core::api::ActionRequest::TestEnvPropose { done: false, ref verified, .. }
+                if verified == &["dev"]
+        ));
+        let body = test_env_body("test_env_propose", &json!({"done": true}), "d1").unwrap();
+        let action: okena_core::api::ActionRequest = serde_json::from_value(body).unwrap();
+        assert!(matches!(
+            action,
+            okena_core::api::ActionRequest::TestEnvPropose { config: None, done: true, .. }
+        ));
+    }
+
+    #[test]
+    fn every_test_env_tool_is_listed() {
+        let tools = tool_definitions();
+        for name in [
+            "okena_test_env_start",
+            "okena_test_env_report",
+            "okena_test_env_status",
+            "okena_test_env_stop",
+            "okena_test_env_propose",
+        ] {
+            assert!(
+                tools.as_array().unwrap().iter().any(|t| t["name"] == name),
+                "{name}"
+            );
+        }
+    }
+}
+
 // ─── Launch context ──────────────────────────────────────────────────────────
 //
 // Both carry only the terminal, never a project list: the daemon works out the
@@ -2616,11 +3000,17 @@ mod tests {
                 "okena_notify",
                 "okena_read_session",
                 "okena_register_asset",
+                "okena_report_spec",
                 "okena_report_status",
                 "okena_set_task_state",
                 "okena_start_session",
                 "okena_start_work",
                 "okena_stop_session",
+                "okena_test_env_propose",
+                "okena_test_env_report",
+                "okena_test_env_start",
+                "okena_test_env_status",
+                "okena_test_env_stop",
                 "okena_test_plan",
                 "okena_test_run_finish",
                 "okena_test_step_result",
@@ -2638,6 +3028,18 @@ mod tests {
             );
             assert_eq!(t["inputSchema"]["type"], "object");
         }
+    }
+
+    #[test]
+    fn spec_args_send_only_what_was_said() {
+        let spec = super::spec_args(&json!({ "change": " add-x ", "phase": "Archived", "group": 2 }))
+            .expect("valid");
+        assert_eq!(spec, json!({ "change": "add-x", "phase": "done", "group": 2 }));
+        // What the daemon receives is a SpecLink.
+        let link: okena_core::spec_work::SpecLink = serde_json::from_value(spec).expect("link");
+        assert_eq!(link.group, Some(2));
+        assert!(super::spec_args(&json!({})).is_err());
+        assert!(super::spec_args(&json!({ "phase": "later" })).is_err());
     }
 
     #[test]

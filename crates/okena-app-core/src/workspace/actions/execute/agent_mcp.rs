@@ -15,6 +15,11 @@
 //! checked-in config or leave an untracked file dirtying every `git status`.
 //! And never into the agent's own settings: editing `~/.claude/settings.json`
 //! or Codex's config would change every agent the user runs, okena's or not.
+//!
+//! OpenCode has neither a config flag nor hooks. It reads an extra config file
+//! from `OPENCODE_CONFIG`, layered over the user's own, so okena writes one
+//! holding its MCP server and a small status plugin and hands the path over as
+//! an environment argument ([`okena_core::env_arg`]).
 
 use okena_workspace::settings::AppSettings;
 use serde_json::json;
@@ -195,6 +200,86 @@ fn codex_notify(exe: &str) -> String {
     )
 }
 
+/// Where OpenCode's okena config and plugin are written, under the profile.
+const OPENCODE_CONFIG_FILE: &str = "agent-opencode.json";
+const OPENCODE_PLUGIN_DIR: &str = "agent-opencode-plugin";
+
+/// The status plugin's source. `__OKENA_EXE__` becomes the binary's path as
+/// a JavaScript string.
+const OPENCODE_PLUGIN_SOURCE: &str = include_str!("opencode/okena-status-plugin.js");
+
+/// The plugin's source with this binary's path in it.
+fn opencode_plugin_source(exe: &str) -> String {
+    OPENCODE_PLUGIN_SOURCE.replace(
+        "__OKENA_EXE__",
+        &serde_json::Value::String(exe.to_string()).to_string(),
+    )
+}
+
+/// The OpenCode config okena layers over the user's: its MCP server, and the
+/// status plugin in `plugin_dir`. OpenCode v2 spelling (`mcp.servers`,
+/// `plugins`), checked against `https://opencode.ai/config.json`. A plugin
+/// entry is a directory; a plain absolute path, not a `file://` URL, so a
+/// profile under `Application Support` needs no escaping.
+fn opencode_config(exe: &str, plugin_dir: &Path) -> serde_json::Value {
+    json!({
+        "$schema": "https://opencode.ai/config.json",
+        "mcp": {
+            "servers": {
+                "okena": { "type": "local", "command": [exe, "mcp"] }
+            }
+        },
+        "plugins": [plugin_dir.to_string_lossy()],
+    })
+}
+
+/// Write OpenCode's okena config and plugin into the profile, and return the
+/// argument that hands the config over. Empty when anything could not be
+/// written: OpenCode then starts without okena's tools.
+fn opencode_injection(exe: &Path) -> Vec<String> {
+    let Some(root) = okena_core::profiles::try_current().map(|p| p.root.clone()) else {
+        return Vec::new();
+    };
+    opencode_injection_in(&root, &exe.to_string_lossy())
+}
+
+fn opencode_injection_in(root: &Path, exe: &str) -> Vec<String> {
+    let plugin_dir = root.join(OPENCODE_PLUGIN_DIR);
+    let written = std::fs::create_dir_all(&plugin_dir)
+        .and_then(|()| {
+            std::fs::write(
+                plugin_dir.join("package.json"),
+                serde_json::to_string_pretty(&json!({
+                    "name": "okena-opencode-status",
+                    "version": "1.0.0",
+                    "type": "module",
+                    "main": "index.js",
+                }))
+                .map_err(std::io::Error::other)?,
+            )
+        })
+        .and_then(|()| std::fs::write(plugin_dir.join("index.js"), opencode_plugin_source(exe)))
+        .and_then(|()| {
+            let config = root.join(OPENCODE_CONFIG_FILE);
+            std::fs::write(
+                &config,
+                serde_json::to_string_pretty(&opencode_config(exe, &plugin_dir))
+                    .map_err(std::io::Error::other)?,
+            )
+            .map(|()| config)
+        });
+    match written {
+        Ok(config) => vec![okena_core::env_arg::arg(
+            okena_core::opencode::CONFIG_FILE_VAR,
+            &config.to_string_lossy(),
+        )],
+        Err(e) => {
+            log::warn!("[tasks] could not write OpenCode's okena config: {e}");
+            Vec::new()
+        }
+    }
+}
+
 /// Extra arguments that wire okena into `agent`: its MCP server and its status
 /// hooks.
 ///
@@ -211,6 +296,11 @@ pub(super) fn injection_args(agent: &str, settings: &AppSettings) -> Vec<String>
     let exe = cli_exe(exe);
     // A launch command can be a path; the flags belong to the program.
     let agent = okena_core::agents::command_name(agent);
+    // MCP server and status plugin in one config; there is no MCP flag for
+    // `agent_mcp_args` to override.
+    if agent == "opencode" {
+        return opencode_injection(&exe);
+    }
     let mut args = mcp_args(&agent, &exe, settings);
     args.extend(status_args(&agent, &exe));
     args
@@ -233,8 +323,14 @@ fn cli_exe(exe: std::path::PathBuf) -> std::path::PathBuf {
 /// Used by the Agents view to report whether a running session actually has
 /// okena's tools, rather than assuming every agent it launched does.
 pub fn args_have_mcp(args: &[String]) -> bool {
-    args.iter()
-        .any(|a| a.ends_with("agent-mcp.json") || a.starts_with("mcp_servers.okena."))
+    args.iter().any(|a| {
+        a.ends_with("agent-mcp.json")
+            || a.starts_with("mcp_servers.okena.")
+            || okena_core::env_arg::parse(a).is_some_and(|(name, value)| {
+                name == okena_core::opencode::CONFIG_FILE_VAR
+                    && value.ends_with(OPENCODE_CONFIG_FILE)
+            })
+    })
 }
 
 #[cfg(test)]
@@ -320,6 +416,57 @@ mod tests {
             "-c".into(),
             r#"mcp_servers.okena.command="/x/okena""#.into()
         ]));
+    }
+
+    #[test]
+    fn opencode_gets_one_config_with_okenas_server_and_plugin() {
+        let dir = tempfile::tempdir().unwrap();
+        let args = super::opencode_injection_in(dir.path(), "/opt/My Okena/okena");
+        assert_eq!(args.len(), 1, "{args:?}");
+        let (name, path) = okena_core::env_arg::parse(&args[0]).expect("env arg");
+        assert_eq!(name, "OPENCODE_CONFIG");
+        assert!(args_have_mcp(&args));
+        let config: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+        assert_eq!(
+            config["mcp"]["servers"]["okena"],
+            serde_json::json!({"type": "local", "command": ["/opt/My Okena/okena", "mcp"]})
+        );
+        let plugin = std::path::PathBuf::from(config["plugins"][0].as_str().unwrap());
+        assert!(plugin.is_absolute());
+        let package: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(plugin.join("package.json")).unwrap())
+                .unwrap();
+        assert_eq!(package["main"], "index.js");
+        let source = std::fs::read_to_string(plugin.join("index.js")).unwrap();
+        assert!(source.contains(r#"const OKENA = "/opt/My Okena/okena";"#), "{source}");
+        assert!(!source.contains("__OKENA_EXE__"));
+    }
+
+    #[test]
+    fn the_opencode_plugin_maps_its_events_to_okenas_signals() {
+        let source = super::opencode_plugin_source(r#"C:\okena "x".exe"#);
+        // A path is a JavaScript string literal, escapes and all.
+        assert!(source.contains(r#"const OKENA = "C:\\okena \"x\".exe";"#), "{source}");
+        assert!(source.contains("export default {"));
+        assert!(source.contains(r#"id: "okena.status""#));
+        for (event, signal) in [
+            ("session.execution.started", "turn-started"),
+            ("session.execution.succeeded", "turn-ended"),
+            ("permission.asked", "needs-input"),
+            ("form.created", "needs-input"),
+            ("permission.replied", "tool"),
+        ] {
+            let at = source.find(&format!(r#"case "{event}""#)).expect(event);
+            let next = source[at..].find("signal(").map(|i| at + i).expect(event);
+            assert!(
+                source[next..].starts_with(&format!(r#"signal("{signal}""#)),
+                "{event} -> {}",
+                &source[next..next + 30]
+            );
+        }
+        assert!(source.contains(r#"["agent", "report", "opencode"]"#));
+        assert!(source.contains(r#"hook_event_name: "SessionStart""#));
     }
 
     #[test]

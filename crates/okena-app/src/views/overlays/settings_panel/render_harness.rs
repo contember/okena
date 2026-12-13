@@ -18,10 +18,11 @@ use super::components::*;
 
 /// Agents okena can launch and recognize.
 ///
-/// Deliberately only the two whose MCP config flag has been verified against
-/// their actual CLI — offering an agent okena cannot wire up would produce
-/// sessions that silently lack its tools.
-const AGENTS: &[&str] = &["claude", "copilot"];
+/// Deliberately only those whose MCP wiring has been verified against their
+/// actual CLI — offering an agent okena cannot wire up would produce sessions
+/// that silently lack its tools. OpenCode takes it through its config
+/// (`OPENCODE_CONFIG`), checked against `opencode` 2.5.
+const AGENTS: &[&str] = &["claude", "copilot", "opencode"];
 
 const EXTRA_ARGS_DESC: &str = "One argument per line. Added to every launch and restart of \
                                this agent, before its brief.";
@@ -277,6 +278,38 @@ impl SettingsPanel {
                         "Extra arguments",
                         EXTRA_ARGS_DESC,
                         &self.harness_codex_extra_args_input,
+                        &t,
+                        true,
+                        cx,
+                    )),
+            )
+            .child(section_header("OpenCode", &t, cx))
+            .child(
+                section_container(&t)
+                    .child(self.render_toggle(
+                        "harness-opencode-auto",
+                        "Approve permissions its config does not deny (--auto)",
+                        agents.opencode.auto_approve,
+                        false,
+                        |state, val, cx| state.set_opencode_auto_approve(val, cx),
+                        cx,
+                    ))
+                    .child(hook_input_row(
+                        "harness-opencode-model",
+                        "Default model",
+                        "provider/model, as `opencode models` lists them. Used when the \
+                         brief's template and the launch pick none. Empty leaves it to \
+                         OpenCode's own config.",
+                        &self.harness_opencode_model_input,
+                        &t,
+                        true,
+                        cx,
+                    ))
+                    .child(hook_input_row(
+                        "harness-opencode-extra-args",
+                        "Extra arguments",
+                        EXTRA_ARGS_DESC,
+                        &self.harness_opencode_extra_args_input,
                         &t,
                         true,
                         cx,

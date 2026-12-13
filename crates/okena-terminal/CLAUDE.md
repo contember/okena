@@ -14,7 +14,7 @@ Wraps `alacritty_terminal` for ANSI processing and `portable-pty` for cross-plat
 | `pane_scope.rs` | Per-pane systemd user scope with `MemoryHigh`/`MemoryMax`/`MemorySwapMax` (Linux): `PaneMemoryLimits` (the `pane_memory` setting), the `env … systemd-run --user --scope` launcher prefixed to a new pane's program (inside dtach/tmux/screen, never around the session client), and adoption of an unscoped dtach session on reattach via `busctl` `StartTransientUnit` with `PIDs`. `ScopeRunner` is probed once per process (off-thread via `warm_up`) with the launcher's exact argv; `OOMPolicy` (>= 253) and `--expand-environment=no` (>= 254, later releases otherwise expand `$` in the pane's argv) follow `systemd-run --version`; scopes stay off when the daemon is outside `user@<uid>.service` without linger, because logind stops the user manager, and every scope, at logout. |
 | `input.rs` | Key-to-bytes conversion. DECCKM cursor mode handling. Platform-specific modifier mappings. |
 | `backend.rs` | Terminal backend abstraction. |
-| `brief_file.rs` | An agent's opening brief handed over from a file: `@okena-brief-file:<path>` in the launch args is resolved at spawn by a `/bin/sh` wrapper, so the session backend's command does not grow with the brief (tmux refuses more than ~16 KB). Windows/WSL read it back into argv. |
+| `brief_file.rs` | An agent's opening brief handed over from a file: `@okena-brief-file:<path>` in the launch args is resolved at spawn by a `/bin/sh` wrapper, so the session backend's command does not grow with the brief (tmux refuses more than ~16 KB). Windows/WSL read it back into argv. Also takes `@okena-env:NAME=VALUE` arguments (`okena_core::env_arg`) out of argv into the launch's environment (`launch_environment`), which is how OpenCode is handed its config. |
 | `process.rs` | Process spawning utilities. |
 | `checkout_env.rs` | Variables that belong to a checkout (a worktree's ports), recorded against its root and looked up by working directory. `PtyManager` adds them to `launch_environment` for a pane starting inside one; `okena-hooks` adds them to hook environments. Written by the daemon (`okena-workspace/src/worktree_setup.rs`). |
 
@@ -100,7 +100,7 @@ ESC ] 9001 ; st=<working|blocked|done|idle|clear> [ ; tid=<terminal-id> ] [ ; ms
   by `agent` id through the gpui-free `okena_core::agent_harness` registry
   (impls live in `okena-agent-harnesses` — deliberately NOT the `okena-ext-*`
   crates, which pull gpui and so cannot be linked by the headless daemon). A
-  non-UUID `session_id` is dropped, and `agent` / `transcript_path` are bounded
+  `session_id` that is neither a UUID nor an OpenCode `ses_` id is dropped, and `agent` / `transcript_path` are bounded
   (see `agent_session.rs`) because they are the only agent-status fields that
   reach disk. The three reserved keys are **stripped** from the display labels
   after capture, so session identity is absent from remote status snapshots.

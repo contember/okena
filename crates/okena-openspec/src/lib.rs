@@ -19,10 +19,12 @@ pub mod files;
 mod git;
 pub mod lock;
 pub mod paths;
+pub mod progress;
 pub mod registry;
 pub mod root;
 pub mod setup;
 pub mod tree;
+pub mod workflow;
 
 pub use paths::OpenSpecDirs;
 

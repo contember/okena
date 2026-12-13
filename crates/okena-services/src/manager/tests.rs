@@ -1298,6 +1298,7 @@ fn prepared_reload_does_not_probe_the_project_path() {
         PreparedProjectConfig::Loaded {
             config: Some(OkenaProjectConfig {
                 worktree_setup: Default::default(),
+                test_env: None,
                 services: vec![ServiceDefinition {
                     name: "prepared".into(),
                     command: "echo prepared".into(),
@@ -1343,6 +1344,7 @@ fn reload_replaces_docker_name_collision_with_okena_service() {
         PreparedProjectConfig::Loaded {
             config: Some(OkenaProjectConfig {
                 worktree_setup: Default::default(),
+                test_env: None,
                 services: vec![ServiceDefinition {
                     name: key.1.clone(),
                     command: "bun run dev".into(),
@@ -1450,6 +1452,7 @@ fn initial_okena_launch_applies_service_environment_and_main_project() {
             PreparedProjectConfig::Loaded {
                 config: Some(OkenaProjectConfig {
                     worktree_setup: Default::default(),
+                    test_env: None,
                     services: vec![ServiceDefinition {
                         name: "web".into(),
                         command: "bun run dev".into(),
@@ -1534,6 +1537,7 @@ fn starting_launch_completes_after_same_project_reload() {
     let prepared = || PreparedProjectConfig::Loaded {
         config: Some(OkenaProjectConfig {
             worktree_setup: Default::default(),
+            test_env: None,
             services: vec![definition.clone()],
             docker_compose: None,
         }),
@@ -1637,6 +1641,7 @@ fn reload_drains_restart_while_pid_lookup_is_pending() {
                 PreparedProjectConfig::Loaded {
                     config: Some(OkenaProjectConfig {
                         worktree_setup: Default::default(),
+                        test_env: None,
                         services: vec![ServiceDefinition {
                             name: key.1.clone(),
                             command: "echo web".into(),
@@ -1850,4 +1855,83 @@ fn a_stale_launch_keeps_the_model_of_the_launch_that_replaced_it() {
             "the stale launch must not release the replacement's model"
         );
     }));
+}
+
+fn test_env_definition(name: &str) -> ServiceDefinition {
+    ServiceDefinition {
+        name: name.to_string(),
+        command: "echo serve".to_string(),
+        cwd: ".".to_string(),
+        env: HashMap::from([("PORT".to_string(), "41000".to_string())]),
+        auto_start: false,
+        restart_on_crash: false,
+        restart_delay_ms: 1000,
+    }
+}
+
+#[test]
+fn a_test_env_needs_the_project_loaded_and_its_prefix() {
+    let mut manager = manager();
+    let mut cx = RecordingCx::default();
+    assert!(
+        manager
+            .start_test_env_services("project", vec![test_env_definition("test-env: web")], &mut cx)
+            .is_err()
+    );
+    manager.project_paths.insert("project".into(), "/repo".into());
+    let err = manager
+        .start_test_env_services("project", vec![test_env_definition("web")], &mut cx)
+        .unwrap_err();
+    assert!(err.contains("web"), "{err}");
+    assert!(manager.test_env_service_names("project").is_empty());
+}
+
+#[test]
+fn a_test_env_survives_an_okena_yaml_reload_and_replaces_its_own_set() {
+    let project = ProjectDir::with_config("services:\n  - name: db\n    command: echo db\n");
+    let path = project.path();
+    let mut manager = manager();
+    let mut cx = RecordingCx::default();
+    manager.load_project_services("project", "project", &path, &HashMap::new(), &mut cx);
+    manager
+        .start_test_env_services(
+            "project",
+            vec![
+                test_env_definition("test-env: web"),
+                test_env_definition("test-env: api"),
+            ],
+            &mut cx,
+        )
+        .expect("start");
+    assert_eq!(
+        manager.test_env_service_names("project"),
+        ["test-env: api", "test-env: web"]
+    );
+
+    project.write_config("services: []\n");
+    manager.reload_project_services("project", &path, &mut cx);
+    let names: Vec<String> = manager
+        .services_for_project("project")
+        .iter()
+        .map(|s| s.definition.name.clone())
+        .collect();
+    assert!(!names.contains(&"db".to_string()), "{names:?}");
+    assert_eq!(
+        manager.test_env_service_names("project"),
+        ["test-env: api", "test-env: web"]
+    );
+
+    // Starting again with fewer drops the one no longer planned.
+    manager
+        .start_test_env_services("project", vec![test_env_definition("test-env: web")], &mut cx)
+        .expect("restart");
+    assert_eq!(manager.test_env_service_names("project"), ["test-env: web"]);
+
+    // Removing never touches an okena.yaml service.
+    manager.remove_test_env_services(
+        "project",
+        &["test-env: web".to_string(), "db".to_string()],
+        &mut cx,
+    );
+    assert!(manager.test_env_service_names("project").is_empty());
 }

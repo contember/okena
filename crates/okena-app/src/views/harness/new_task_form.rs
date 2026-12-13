@@ -46,6 +46,8 @@ pub(crate) struct NewTaskForm {
     /// launcher can say which of the two is in flight.
     pub drafting: bool,
     pub error: Option<String>,
+    /// Starting it through OpenSpec instead of filing a ticket.
+    pub spec: super::spec_task::SpecTaskForm,
 }
 
 impl HarnessPane {
@@ -65,12 +67,15 @@ impl HarnessPane {
                 creating: false,
                 drafting: false,
                 error: None,
+                spec: Default::default(),
             });
             self.tasks
                 .new_task_title
                 .update(cx, |i, cx| i.set_value("", cx));
             self.tasks.new_task_body.clear();
+            self.tasks.new_task_sources.clear();
             self.load_containers(cx);
+            self.load_spec_roots(cx);
         }
         cx.notify();
     }
@@ -404,10 +409,16 @@ impl HarnessPane {
                             )),
                     )
                     .child(self.task_form_hint(
-                        "Fill in what you know. An agent can draft the rest \
-                         from the title, or you can file it as it stands.",
+                        if form.spec.on {
+                            "An agent takes it through the repository's OpenSpec \
+                             process: interview, change, tickets, agents."
+                        } else {
+                            "Fill in what you know. An agent can draft the rest \
+                             from the title, or you can file it as it stands."
+                        },
                         cx,
-                    )),
+                    ))
+                    .child(self.render_task_mode(cx)),
             )
             .child(
                 v_flex()
@@ -434,16 +445,22 @@ impl HarnessPane {
                         self.tasks.new_task_body.render(220.0, cx),
                     ),
             )
-            .child(
-                v_flex()
-                    .gap(px(6.0))
-                    .child(self.task_form_label("Kind", cx))
-                    .child(kinds),
-            );
+            .when(!form.spec.on, |b| {
+                b.child(
+                    v_flex()
+                        .gap(px(6.0))
+                        .child(self.task_form_label("Kind", cx))
+                        .child(kinds),
+                )
+            });
+        if form.spec.on {
+            body = body.child(self.render_spec_fields(cx));
+        }
 
         // Only where there is a choice: a single team is chosen rather than
-        // presented.
-        if form.containers.len() > 1 {
+        // presented. A spec files its tickets where the repository's own
+        // process says.
+        if form.containers.len() > 1 && !form.spec.on {
             let mut teams = h_flex().gap(px(6.0)).flex_wrap();
             for container in &form.containers {
                 let selected = form.container_id.as_deref() == Some(container.id.as_str());
@@ -495,6 +512,19 @@ impl HarnessPane {
 
         if let Some(err) = form.error.clone() {
             body = body.child(self.error_banner(err, cx));
+        }
+
+        if form.spec.on {
+            body = body.child(self.render_spec_launcher(cx));
+            return v_flex()
+                .id("new-task-form")
+                .w(relative(share))
+                .min_w_0()
+                .h_full()
+                .border_l_1()
+                .border_color(rgb(t.border))
+                .child(body)
+                .into_any_element();
         }
 
         let creating = form.creating;

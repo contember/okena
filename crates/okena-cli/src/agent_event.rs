@@ -21,6 +21,9 @@ pub fn run(signal: &str, payload: Option<&str>) -> i32 {
     if signal == "statusline" {
         return status_line();
     }
+    if signal == "usage" {
+        return usage(payload);
+    }
     let stdin = matches!(signal, "needs-input" | "tool")
         .then(read_stdin)
         .flatten();
@@ -63,6 +66,39 @@ fn status_line() -> i32 {
         eprintln!("okena agent-event: {e}");
     }
     0
+}
+
+/// `usage <json>`: a session's running cost, from an agent that reports it
+/// itself — okena's OpenCode plugin, at the end of each turn, as
+/// `{"cost_usd": <number>}`.
+fn usage(payload: Option<&str>) -> i32 {
+    let Ok(terminal_id) = std::env::var("OKENA_TERMINAL_ID") else {
+        return 0;
+    };
+    let Some(report) = payload.and_then(|p| reported_cost(&terminal_id, p)) else {
+        return 0;
+    };
+    if let Err(e) = super::ensure_token()
+        .and_then(|token| super::api_action(&token, &report.to_string()).map(|_| ()))
+    {
+        eprintln!("okena agent-event: {e}");
+    }
+    0
+}
+
+/// The usage report a `usage` payload makes, or `None` without a finite,
+/// non-negative cost.
+fn reported_cost(terminal_id: &str, payload: &str) -> Option<Value> {
+    let cost = serde_json::from_str::<Value>(payload)
+        .ok()?
+        .get("cost_usd")?
+        .as_f64()
+        .filter(|c| c.is_finite() && *c >= 0.0)?;
+    Some(serde_json::json!({
+        "action": "agent_usage_report",
+        "terminal_id": terminal_id,
+        "cost_usd": cost,
+    }))
 }
 
 /// The usage report a status line input makes: the cost Claude has counted
@@ -388,8 +424,35 @@ fn post(
 #[cfg(test)]
 mod tests {
     use super::{
-        interpret, own_status_line, push_dir, pushed_from, settings_files, usage_report,
+        interpret, own_status_line, push_dir, pushed_from, reported_cost, settings_files,
+        usage_report,
     };
+
+    #[test]
+    fn opencodes_plugin_signals_mean_what_claudes_hooks_do() {
+        // The plugin sends no hook JSON: an empty stdin is still a question.
+        assert_eq!(
+            interpret("needs-input", Some(""), None),
+            Some(AgentHookEvent::NeedsInput)
+        );
+        assert_eq!(
+            interpret("turn-started", Some(""), None),
+            Some(AgentHookEvent::TurnStarted)
+        );
+        assert_eq!(interpret("tool", Some(""), None), Some(AgentHookEvent::ToolActivity));
+        assert_eq!(interpret("turn-ended", Some(""), None), Some(AgentHookEvent::TurnEnded));
+    }
+
+    #[test]
+    fn a_reported_cost_becomes_a_usage_report() {
+        let report = reported_cost("t-1", r#"{"cost_usd":0.25}"#).expect("report");
+        assert_eq!(report["action"], "agent_usage_report");
+        assert_eq!(report["terminal_id"], "t-1");
+        assert_eq!(report["cost_usd"], 0.25);
+        for bad in ["", "{}", r#"{"cost_usd":"x"}"#, r#"{"cost_usd":-1}"#, "nope"] {
+            assert!(reported_cost("t-1", bad).is_none(), "{bad}");
+        }
+    }
     use okena_core::agent_activity::AgentHookEvent;
     use serde_json::Value;
 

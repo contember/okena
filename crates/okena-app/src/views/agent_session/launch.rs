@@ -40,6 +40,12 @@ const KNOWN_AGENTS: &[KnownAgent] = &[
         icon: "icons/agent-codex.svg",
         accent: 0x10A37F,
     },
+    KnownAgent {
+        command: "opencode",
+        label: "OpenCode",
+        icon: "icons/agent-opencode.svg",
+        accent: 0x4F8EF7,
+    },
 ];
 
 /// The option for `command`: the known agent's look — matched by program
@@ -137,7 +143,7 @@ mod tests {
     fn the_configured_agent_leads() {
         assert_eq!(
             offered_commands(Some("copilot")),
-            ["copilot", "claude", "codex"]
+            ["copilot", "claude", "codex", "opencode"]
         );
     }
 
@@ -145,7 +151,7 @@ mod tests {
     fn an_unknown_configured_agent_is_still_offered() {
         assert_eq!(
             offered_commands(Some("aider")),
-            ["aider", "claude", "copilot", "codex"]
+            ["aider", "claude", "copilot", "codex", "opencode"]
         );
     }
 
@@ -153,13 +159,13 @@ mod tests {
     fn a_configured_path_to_a_known_agent_stands_in_for_it() {
         assert_eq!(
             offered_commands(Some("/opt/bin/claude")),
-            ["/opt/bin/claude", "copilot", "codex"]
+            ["/opt/bin/claude", "copilot", "codex", "opencode"]
         );
     }
 
     #[test]
     fn a_blank_configured_agent_offers_the_known_ones() {
-        assert_eq!(offered_commands(Some("  ")), ["claude", "copilot", "codex"]);
-        assert_eq!(offered_commands(None), ["claude", "copilot", "codex"]);
+        assert_eq!(offered_commands(Some("  ")), ["claude", "copilot", "codex", "opencode"]);
+        assert_eq!(offered_commands(None), ["claude", "copilot", "codex", "opencode"]);
     }
 }

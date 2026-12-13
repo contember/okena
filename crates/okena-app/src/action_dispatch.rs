@@ -1248,6 +1248,83 @@ fn strip_remote_ids(action: ActionRequest, connection_id: &str) -> ActionRequest
             // The starting session is an okena-side id too.
             started_by: started_by.map(|id| s(&id)),
         },
+        ActionRequest::TestEnvStart {
+            project_id,
+            checkout_id,
+            backend,
+            target,
+        } => ActionRequest::TestEnvStart {
+            project_id: s(&project_id),
+            checkout_id: checkout_id.map(|id| s(&id)),
+            backend,
+            target,
+        },
+        ActionRequest::TestEnvStop {
+            project_id,
+            checkout_id,
+            target,
+            remove,
+        } => ActionRequest::TestEnvStop {
+            project_id: s(&project_id),
+            checkout_id: checkout_id.map(|id| s(&id)),
+            target,
+            remove,
+        },
+        ActionRequest::TestEnvReport {
+            project_id,
+            url,
+            label,
+            checkout_id,
+            role,
+            tags,
+            description,
+        } => ActionRequest::TestEnvReport {
+            project_id: s(&project_id),
+            url,
+            label,
+            checkout_id: checkout_id.map(|id| s(&id)),
+            role,
+            tags,
+            description,
+        },
+        ActionRequest::TestEnvStatus {
+            project_id,
+            refresh,
+        } => ActionRequest::TestEnvStatus {
+            project_id: s(&project_id),
+            refresh,
+        },
+        ActionRequest::TestEnvDetect {
+            project_id,
+            checkout_id,
+            start,
+            backend,
+        } => ActionRequest::TestEnvDetect {
+            project_id: s(&project_id),
+            checkout_id: checkout_id.map(|id| s(&id)),
+            start,
+            backend,
+        },
+        ActionRequest::TestEnvPropose {
+            project_id,
+            config,
+            done,
+            verified,
+            notes,
+        } => ActionRequest::TestEnvPropose {
+            project_id: s(&project_id),
+            config,
+            done,
+            verified,
+            notes,
+        },
+        ActionRequest::TestEnvSave {
+            project_id,
+            checkout_id,
+        } => ActionRequest::TestEnvSave {
+            project_id: s(&project_id),
+            checkout_id: checkout_id.map(|id| s(&id)),
+        },
         ActionRequest::AgentRegisterAsset {
             project_id,
             kind,
@@ -2066,6 +2143,65 @@ fn strip_remote_ids(action: ActionRequest, connection_id: &str) -> ActionRequest
         | ActionRequest::GetWorktreeSetup { .. }
         | ActionRequest::SetWorktreeSetup { .. }
         | ActionRequest::WorktreeSetupSyncSecrets { .. }) => a,
+        ActionRequest::AgentReportSpec { project_id, spec } => ActionRequest::AgentReportSpec {
+            project_id: s(&project_id),
+            spec,
+        },
+        ActionRequest::SpecChangeStatus { project_id } => ActionRequest::SpecChangeStatus {
+            project_id: s(&project_id),
+        },
+        ActionRequest::AgentStudio { project_id } => ActionRequest::AgentStudio {
+            project_id: s(&project_id),
+        },
+        ActionRequest::SpecDetect { project_id, again } => ActionRequest::SpecDetect {
+            project_id: s(&project_id),
+            again,
+        },
+        ActionRequest::SpecLinkSet { project_id, link } => ActionRequest::SpecLinkSet {
+            project_id: s(&project_id),
+            link,
+        },
+        ActionRequest::SpecDetectAnswer { project_id, answer } => {
+            ActionRequest::SpecDetectAnswer {
+                project_id: s(&project_id),
+                answer,
+            }
+        }
+        ActionRequest::SpecCandidates { project_id } => ActionRequest::SpecCandidates {
+            project_id: s(&project_id),
+        },
+        ActionRequest::SpecFromSession {
+            project_id,
+            mode,
+            root,
+            agent_command,
+            model,
+        } => ActionRequest::SpecFromSession {
+            project_id: s(&project_id),
+            mode,
+            root,
+            agent_command,
+            model,
+        },
+        ActionRequest::SpecBuildStart {
+            root,
+            title,
+            description,
+            sources,
+            kind,
+            agent_command,
+            model,
+            context,
+        } => ActionRequest::SpecBuildStart {
+            root,
+            title,
+            description,
+            sources,
+            kind,
+            agent_command,
+            model,
+            context: strip_context_refs(context, s),
+        },
     }
 }
 

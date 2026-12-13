@@ -11,8 +11,10 @@ mod context;
 mod docker;
 mod lifecycle;
 mod port_detection;
+mod test_env;
 
 pub use context::{ServiceAsyncCx, ServiceCx, ServiceHandle};
+pub use test_env::is_test_env_service;
 
 use crate::config::ServiceDefinition;
 use okena_terminal::TerminalsRegistry;

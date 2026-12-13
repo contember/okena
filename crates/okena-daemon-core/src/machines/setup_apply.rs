@@ -567,6 +567,7 @@ fn extra_args<'a>(settings: &'a AppSettings, agent: &str) -> &'a [String] {
         "claude" => &agents.claude.extra_args,
         "codex" => &agents.codex.extra_args,
         "copilot" => &agents.copilot.extra_args,
+        "opencode" => &agents.opencode.extra_args,
         _ => &[],
     }
 }
@@ -613,7 +614,32 @@ fn plan_agent(file: &SetupFile, state: &BoxState, out: &mut Vec<Planned>) -> Res
     }
     if let Some(model) = &file.agent.model {
         let title = "Agent model".to_string();
-        if AGENTS_WITH_OPTIONS.contains(&agent.as_str()) {
+        if agent == "opencode" {
+            // OpenCode's TUI has no model flag: its default model is a setting
+            // of its own, handed over through its config at launch.
+            let current = settings.harness.agents.opencode.model.as_deref();
+            out.push(if current == Some(model.as_str()) {
+                Planned::new(
+                    "agent.model",
+                    "agent",
+                    title,
+                    "already set".into(),
+                    StepState::Done,
+                )
+            } else {
+                settings_step(
+                    state,
+                    "agent.model",
+                    "agent",
+                    title,
+                    json!({"harness": {"agents": {"opencode": {"model": model}}}}),
+                    format!(
+                        "{} (harness.agents.opencode.model)",
+                        replaces(current, model)
+                    ),
+                )?
+            });
+        } else if AGENTS_WITH_OPTIONS.contains(&agent.as_str()) {
             let current = extra_args(settings, &agent);
             let mut options = serde_json::Map::new();
             options.insert(
@@ -1017,8 +1043,12 @@ pub fn export(state: &BoxState, identity: &Identity) -> Result<SetupFile, String
             .permission_mode
             .map(|mode| mode.cli_value().to_string());
     }
-    file.agent.model = model_in(extra_args(settings, &agent))
-        .filter(|model| !model.starts_with('-') && model.split_whitespace().count() == 1);
+    file.agent.model = if agent == "opencode" {
+        settings.harness.agents.opencode.model.clone()
+    } else {
+        model_in(extra_args(settings, &agent))
+    }
+    .filter(|model| !model.starts_with('-') && model.split_whitespace().count() == 1);
     file.tasks.provider = state.task_kinds.first().cloned();
     file.automations = export_automations(state, identity)?;
     file.validate()
@@ -2117,6 +2147,26 @@ mod tests {
         // A tracker okena does not connect to.
         let jira = file(json!({"version": 1, "tasks": {"provider": "jira"}}));
         assert_eq!(machine.plan(&jira).steps[0].state, StepState::Blocked);
+    }
+
+    #[test]
+    fn opencodes_model_is_its_default_model_setting() {
+        let machine = FakeBox::new();
+        let team = file(json!({"version": 1,
+            "agent": {"command": "opencode", "model": "anthropic/claude-sonnet-4-5"}}));
+        let applied = apply(&team, &machine).expect("applies");
+        assert_eq!(step(&applied, "agent.model").state, StepState::Done);
+        let settings = machine.settings();
+        assert_eq!(
+            settings.harness.agents.opencode.model.as_deref(),
+            Some("anthropic/claude-sonnet-4-5")
+        );
+        assert!(settings.harness.agents.opencode.extra_args.is_empty());
+        // Planned again: nothing left to do.
+        assert_eq!(
+            step(&machine.plan(&team), "agent.model").state,
+            StepState::Done
+        );
     }
 
     #[test]

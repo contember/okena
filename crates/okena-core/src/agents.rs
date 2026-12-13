@@ -16,7 +16,7 @@ use crate::shell::ShellType;
 /// Matched against the session's custom-shell command and its terminal title.
 /// Deliberately a short, explicit list: a broad pattern would sweep in ordinary
 /// shells and make the view untrustworthy.
-pub const AGENT_COMMANDS: &[&str] = &["claude", "copilot", "codex"];
+pub const AGENT_COMMANDS: &[&str] = &["claude", "copilot", "codex", "opencode"];
 
 /// Shells a session can be left on. Launched as a session's command they are
 /// a plain shell, not an agent okena does not know.
@@ -100,6 +100,7 @@ pub fn display_name(command: &str) -> String {
         "claude" => "Claude".to_string(),
         "codex" => "Codex".to_string(),
         "copilot" => "Copilot".to_string(),
+        "opencode" => "OpenCode".to_string(),
         other => {
             let mut chars = other.chars();
             chars
@@ -136,6 +137,10 @@ mod tests {
         assert_eq!(
             detect_agent(&custom(r"C:\tools\codex.exe"), None).as_deref(),
             Some("codex")
+        );
+        assert_eq!(
+            detect_agent(&custom("/opt/homebrew/bin/opencode"), None).as_deref(),
+            Some("opencode")
         );
     }
 
@@ -217,6 +222,7 @@ mod tests {
     fn agents_are_named_for_a_reader() {
         assert_eq!(display_name("claude"), "Claude");
         assert_eq!(display_name("codex"), "Codex");
+        assert_eq!(display_name("opencode"), "OpenCode");
         assert_eq!(display_name("aider"), "Aider");
         assert_eq!(display_name(""), "");
     }

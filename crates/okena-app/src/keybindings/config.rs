@@ -486,6 +486,7 @@ impl KeybindingConfig {
             ("NextAgent", "cmd-alt-n", "ctrl-alt-n"),
             ("PreviousAgent", "cmd-alt-p", "ctrl-alt-p"),
             ("NextWaitingAgent", "cmd-alt-a", "ctrl-alt-a"),
+            ("ToggleActiveAgents", "cmd-k cmd-v", "ctrl-k ctrl-v"),
         ] {
             bindings.insert(
                 action.to_string(),

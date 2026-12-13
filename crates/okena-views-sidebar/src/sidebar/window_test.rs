@@ -706,3 +706,62 @@ fn a_pinned_agent_leads_its_own_projects_section(cx: &mut TestAppContext) {
     let api = y(vcx, "agent-project-project:api");
     assert!(api < web && web < pinned && pinned < job);
 }
+
+// ---- the Active agents view ----
+
+/// Three idle agents: `recent` active an hour ago, `older` two hours ago,
+/// `stale` two days ago; the window on the Active view.
+fn active_view_data() -> WorkspaceData {
+    let now = okena_ui::ago::now_millis();
+    let hour = 60 * 60 * 1000;
+    let mut data = WorkspaceData::empty();
+    let stamped = |id: &str, ago: u64| {
+        let mut p = agent(id, false);
+        p.last_activity_at = Some(now - ago);
+        p
+    };
+    data.projects = vec![
+        stamped("older", 2 * hour),
+        stamped("stale", 48 * hour),
+        stamped("recent", hour),
+    ];
+    data.project_order = ["older", "stale", "recent"].map(String::from).to_vec();
+    data.main_window.agent_list_view = okena_workspace::state::AgentListView::Active;
+    data
+}
+
+#[gpui::test]
+fn the_active_view_lists_recent_first_and_hides_long_quiet_agents(cx: &mut TestAppContext) {
+    let (_sidebar, _actions, vcx) = draw(cx, active_view_data(), SidebarList::Agents);
+    let recent = center(vcx, "agent-card-recent").y;
+    let older = center(vcx, "agent-card-older").y;
+    assert!(recent < older, "most recently active first");
+    assert!(vcx.debug_bounds("agent-card-stale").is_none(), "quiet for two days");
+    assert!(vcx.debug_bounds("active-agents-tier-Recent").is_some());
+
+    press(vcx, "active-agents-show-all");
+    let stale = center(vcx, "agent-card-stale").y;
+    assert!(older < stale, "shown at the end of its tier");
+}
+
+#[gpui::test]
+fn clicking_an_active_card_focuses_its_session(cx: &mut TestAppContext) {
+    let (sidebar, _actions, vcx) = draw(cx, active_view_data(), SidebarList::Agents);
+    press(vcx, "agent-card-older");
+    let focused = vcx.update(|_, cx| {
+        sidebar
+            .read(cx)
+            .focus_manager
+            .read(cx)
+            .focused_project_id()
+            .cloned()
+    });
+    assert_eq!(focused.as_deref(), Some("older"));
+}
+
+#[gpui::test]
+fn the_grouped_view_is_still_the_default(cx: &mut TestAppContext) {
+    let (_sidebar, _actions, vcx) = draw(cx, agents_data(), SidebarList::Agents);
+    assert!(vcx.debug_bounds("active-agents-tier-Recent").is_none());
+    assert!(vcx.debug_bounds("agent-project-project:").is_some());
+}

@@ -21,6 +21,22 @@ impl WindowView {
         cx.notify();
     }
 
+    /// Show the sidebar's Active agents view, or flip back to the grouped
+    /// one. Opens a closed sidebar first: toggling a view you cannot see would
+    /// look like nothing happened.
+    pub(super) fn toggle_active_agents(&mut self, cx: &mut Context<Self>) {
+        if !self.sidebar_ctrl.is_open() {
+            // Opened by the shortcut, the sidebar shows what it asks for
+            // rather than flipping away from it.
+            self.toggle_sidebar(cx);
+            self.sidebar
+                .update(cx, |sidebar, cx| sidebar.show_active_agents_view(cx));
+            return;
+        }
+        self.sidebar
+            .update(cx, |sidebar, cx| sidebar.toggle_active_agents_view(cx));
+    }
+
     /// Sync sidebar open state to the status bar and title bar for icon highlighting
     fn sync_status_bar_sidebar_state(&self, cx: &mut Context<Self>) {
         let open = self.sidebar_ctrl.is_open();

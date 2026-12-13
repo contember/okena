@@ -7,6 +7,7 @@
 //! metadata, hook terminals, and lifecycle hooks configuration. No GPUI,
 //! no behavior beyond a few pure helpers.
 
+pub mod active_agents;
 pub mod agent_links;
 pub mod agent_order;
 pub mod agent_tree;
@@ -27,7 +28,7 @@ pub use toast::{Toast, ToastAction, ToastActionStyle, ToastLevel};
 pub use transient::{DropZone, FocusedTerminalState, PendingWorktreeClose};
 pub use window_id::WindowId;
 pub use window_state::{
-    AgentSortMode, CanvasPoint, CanvasViewport, ProjectLayoutMode, ProjectSortMode,
+    AgentListView, AgentSortMode, CanvasPoint, CanvasViewport, ProjectLayoutMode, ProjectSortMode,
     SidebarTreeState, WindowBounds, WindowState,
 };
 pub use workspace_data::{

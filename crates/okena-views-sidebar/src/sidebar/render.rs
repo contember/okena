@@ -783,6 +783,8 @@ impl Render for Sidebar {
         if self.list == super::SidebarList::Agents {
             let agents = if self.show_closed_agents {
                 self.render_closed_agents_list(cx).into_any_element()
+            } else if self.agent_list_view(cx).is_active() {
+                self.render_active_agents_list(cx)
             } else {
                 self.render_agents_list(cx).into_any_element()
             };

@@ -125,16 +125,17 @@ impl AgentActivityTracker {
                     let Some(terminal) = live.get(&terminal_id) else {
                         continue;
                     };
-                    if project
-                        .terminal_agent(&terminal_id, terminal.title().as_deref())
-                        .is_none()
-                    {
+                    let Some(command) =
+                        project.terminal_agent(&terminal_id, terminal.title().as_deref())
+                    else {
                         continue;
-                    }
+                    };
                     let r = received.get(&terminal_id).copied().unwrap_or_default();
                     let output_ago = terminal.last_output_time().elapsed().as_millis() as u64;
                     let signals = AgentSignals {
-                        native: r.native,
+                        native: screen_needs_input(&command, terminal)
+                            .then_some((AgentHookEvent::NeedsInput, now))
+                            .or(r.native),
                         attention_at: r.attention_at,
                         input_at: terminal.last_input_at(),
                         output_at: Some(now.saturating_sub(output_ago)),
@@ -181,6 +182,14 @@ impl AgentActivityTracker {
             true
         }
     }
+}
+
+/// Whether `command`'s screen shows it waiting on a permission answer, for an
+/// agent whose prompt okena can read off the screen: OpenCode's. Its status
+/// plugin reports the same through `agent-event`; this covers a launch without
+/// it (injection off, or a plugin that failed to load).
+fn screen_needs_input(command: &str, terminal: &okena_terminal::terminal::Terminal) -> bool {
+    command == "opencode" && okena_core::opencode::screen_asks_permission(&terminal.visible_text())
 }
 
 /// Keep agent activity current until the daemon shuts down.
@@ -305,6 +314,31 @@ mod tests {
     /// Enough that two stamps taken either side of it differ.
     fn tick() {
         std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+
+    #[test]
+    fn opencodes_permission_prompt_on_screen_needs_input() {
+        let f = Fixture::new(session("opencode"));
+        f.tracker
+            .record_hook_event("t1", AgentHookEvent::TurnStarted);
+        assert_eq!(f.refresh(), Some(AgentActivity::Working));
+        f.terminal.process_output(
+            b"\x1b[2J\x1b[H Permission required\r\n Edit src/main.rs\r\n Allow once   Always allow   Reject\r\n",
+        );
+        assert_eq!(f.refresh(), Some(AgentActivity::NeedsInput));
+        // Answered: the prompt is gone and the last report stands again.
+        f.terminal.process_output(b"\x1b[2J\x1b[H working\r\n");
+        assert_eq!(f.refresh(), Some(AgentActivity::Working));
+    }
+
+    #[test]
+    fn another_agents_screen_is_not_read_for_opencodes_prompt() {
+        let f = Fixture::new(session("claude"));
+        f.tracker
+            .record_hook_event("t1", AgentHookEvent::TurnStarted);
+        f.terminal
+            .process_output(b"Permission required\r\nAllow once Always allow Reject\r\n");
+        assert_eq!(f.refresh(), Some(AgentActivity::Working));
     }
 
     #[test]

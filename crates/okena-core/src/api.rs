@@ -3503,6 +3503,200 @@ pub enum ActionRequest {
     WorktreeSetupSyncSecrets {
         project_id: String,
     },
+
+    // ── Spec work (see `docs/reference/specs.md#spec-work`) ─────────────
+    /// Start an agent that takes an idea through the OpenSpec process of the
+    /// spec origin `root` (a Library key): the repository's own `/build`
+    /// skill when it has one, else the OpenSpec CLI and okena's task tools.
+    /// `sources` are compiled into the brief; the agent reads links with its
+    /// own connectors. The session is linked to the change it will create
+    /// (`AgentSessionState::spec`). Replies `{project_id, name, root}`.
+    SpecBuildStart {
+        root: String,
+        title: String,
+        #[serde(default)]
+        description: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        sources: Vec<crate::spec_work::SpecSource>,
+        /// `feature`, `bug`, `refactor` or `infra`, when the person said.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        kind: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        agent_command: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model: Option<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        context: Vec<crate::context::ContextRef>,
+    },
+    /// An agent says which OpenSpec change it works on and where it stands
+    /// (`okena_report_spec`). Fields given replace the session's; the rest
+    /// are kept.
+    AgentReportSpec {
+        project_id: String,
+        spec: crate::spec_work::SpecLink,
+    },
+    /// The OpenSpec change a session works on — its own link, else the one
+    /// of the session that started it — read from disk: groups, ticks,
+    /// title, archived. Replies a [`crate::spec_work::SpecChangeStatus`];
+    /// one with no `link` when the session is on no change.
+    SpecChangeStatus {
+        project_id: String,
+    },
+
+    // ─── Test environments (docs/reference/test-environments.md) ───
+    /// Start a test environment for the session `project_id`: on this
+    /// daemon's machine (its checkout's `test_env:`, else what detection
+    /// finds, else the agent is asked to start one) or as a preview
+    /// deployment. `checkout_id` picks the checkout when the session has
+    /// several; `backend` is `local` or a shared backend's name. Replies the
+    /// session's [`crate::test_env::TestEnvRecord`] for it.
+    TestEnvStart {
+        project_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        checkout_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        backend: Option<String>,
+        #[serde(default)]
+        target: crate::test_env::Target,
+    },
+    /// Stop the session's test environment of one checkout and target (the
+    /// only one when `checkout_id` is absent). A preview is left deployed.
+    TestEnvStop {
+        project_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        checkout_id: Option<String>,
+        #[serde(default)]
+        target: crate::test_env::Target,
+        /// Also take it off the session's panel.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        remove: bool,
+    },
+    /// An agent says where it started a test environment itself. Recorded on
+    /// the session, so the link shows in its panel.
+    TestEnvReport {
+        project_id: String,
+        url: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        label: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        checkout_id: Option<String>,
+        /// What it is: `web`, `api`, `preview`, or a word of the agent's.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        role: Option<String>,
+        /// Short words shown beside it, such as the backend it talks to
+        /// (`dev`, `staging`, `local`).
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        tags: Vec<String>,
+        /// One line shown when its row is hovered.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        description: Option<String>,
+    },
+    /// The session's test environments with their services' state, and what
+    /// each checkout offers (backends, preview). `refresh` re-reads preview
+    /// addresses from GitHub.
+    TestEnvStatus {
+        project_id: String,
+        #[serde(default)]
+        refresh: bool,
+    },
+    /// Open okena's own detection session for the repository of the
+    /// session's checkout: an agent briefed (`test-env-detect`) to work out
+    /// how the repository runs and propose a `test_env:` with
+    /// [`ActionRequest::TestEnvPropose`]. Never the session's own agent. An
+    /// open one is reused. `start`: start the session's environment with
+    /// `backend` once the proposal is done.
+    TestEnvDetect {
+        project_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        checkout_id: Option<String>,
+        #[serde(default)]
+        start: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        backend: Option<String>,
+    },
+    /// A detection session's `test_env:` (YAML, with or without the
+    /// `test_env:` key) for its repository. Validated, every mode planned;
+    /// the reply lists what is wrong, else it is kept in okena's profile for
+    /// the repository. `config` may be left out with `done`. `done` ends the
+    /// detection: environments waiting for it start.
+    TestEnvPropose {
+        project_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        config: Option<String>,
+        #[serde(default)]
+        done: bool,
+        /// The modes (backends) the session started and saw healthy.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        verified: Vec<String>,
+        /// What a person should know: setup the session could not do.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        notes: Option<String>,
+    },
+    /// Write the repository's detected `test_env:` into the `okena.yaml` of
+    /// its main checkout, keeping the file's other keys.
+    TestEnvSave {
+        project_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        checkout_id: Option<String>,
+    },
+
+    // ─── Agent studio (docs/reference/agent-studio.md) ───
+    /// What only the daemon can read for a session's studio: its change, as
+    /// `SpecChangeStatus` answers it, and the wireframes in the change's
+    /// `design/` folder on this machine. Replies a
+    /// [`crate::agent_studio::StudioFacts`]. A read; the client builds the
+    /// graph from it and the workspace mirror.
+    AgentStudio {
+        project_id: String,
+    },
+
+    /// Look for the spec work a session belongs to (`crate::spec_detect`):
+    /// its branches, worktrees, brief, tasks, files and PRs first, then — when
+    /// they name nothing and the classifier has not run, or `again` — a small
+    /// classifier agent run headless. Replies at once with what the first
+    /// pass found; the classifier's answer lands on the session later.
+    SpecDetect {
+        project_id: String,
+        /// Run both passes even if they ran before: the panel's Detect.
+        #[serde(default)]
+        again: bool,
+    },
+    /// The person links the session to spec work, or unlinks it (`None`). A
+    /// link naming a ticket but no change is completed from the ticket.
+    SpecLinkSet {
+        project_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        link: Option<crate::spec_work::SpecLink>,
+    },
+    /// The person answers detection: `accept` its suggestion, `dismiss` it,
+    /// or `undo` an automatic link.
+    SpecDetectAnswer {
+        project_id: String,
+        answer: String,
+    },
+    /// What a session can be linked to: the open changes in the OpenSpec
+    /// roots okena knows, and the person's Linear tickets with their
+    /// projects.
+    SpecCandidates {
+        project_id: String,
+    },
+    /// Start an agent that turns a session's work into tracked work: `spec`
+    /// writes an OpenSpec change describing what was built and what is left,
+    /// with its Linear project and tickets; `task` files one Linear ticket.
+    /// Either links the session to the result.
+    SpecFromSession {
+        project_id: String,
+        /// `spec` or `task`.
+        mode: String,
+        /// Library key of the OpenSpec root, for `spec`; the session's own
+        /// checkout's root when absent.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        root: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        agent_command: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model: Option<String>,
+    },
 }
 
 impl ActionRequest {

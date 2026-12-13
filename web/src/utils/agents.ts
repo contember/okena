@@ -164,6 +164,16 @@ function sessionIdOf(args: readonly string[]): string | null {
   return at >= 0 && at + 1 < args.length ? args[at + 1] : null;
 }
 
+/** The OpenCode session a launch named (`--session ses_…`), like the daemon's `opencode::session_in`. */
+function openCodeSessionOf(args: readonly string[]): string | null {
+  for (let i = 0; i + 1 < args.length; i++) {
+    if ((args[i] === "--session" || args[i] === "-s") && /^ses_[A-Za-z0-9]{1,64}$/.test(args[i + 1])) {
+      return args[i + 1];
+    }
+  }
+  return null;
+}
+
 /**
  * Whether a session's conversation can be resumed. A conversation okena named
  * at launch always can; one resumed as "the latest in this directory" only
@@ -173,8 +183,9 @@ export function resumable(p: ApiProject, projects: readonly ApiProject[]): boole
   const shell: ShellType | null | undefined = p.default_shell;
   if (shell?.type !== "Custom") return false;
   const program = commandName(shell.path);
-  if (program !== "claude" && program !== "copilot") return false;
+  if (program !== "claude" && program !== "copilot" && program !== "opencode") return false;
   if (program === "claude" && sessionIdOf(shell.args ?? []) !== null) return true;
+  if (program === "opencode" && openCodeSessionOf(shell.args ?? []) !== null) return true;
   const path = trimSlash(p.path);
   return !projects.some(
     (other) => other.id !== p.id && isAgentSession(other) && trimSlash(other.path) === path,

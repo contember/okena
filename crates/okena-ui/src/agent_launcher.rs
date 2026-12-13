@@ -97,7 +97,7 @@ struct LauncherState {
 /// launcher with no brief, and for an agent okena passes no model to.
 fn model_label(brief: Option<&LaunchBrief>, command: &str, picked: Option<&str>) -> Option<String> {
     let brief = brief?;
-    if command.is_empty() || agent_model::flag(command).is_none() {
+    if command.is_empty() || !agent_model::takes_model(command) {
         return None;
     }
     Some(

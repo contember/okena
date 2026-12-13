@@ -327,7 +327,7 @@ From the launcher to the agent's first prompt:
    start, several tasks, coordinator, spec draft, knowledge draft, doc refine,
    custom session and project scans. The agent's command holds
    `@okena-brief-file:<path>` where the brief went: positional for `claude`,
-   after `--prompt` for `copilot`. Every other argument (`--session-id`,
+   after `--prompt` for `copilot` and `opencode`. Every other argument (`--session-id`,
    options, `--mcp-config`, `--plugin-dir`) is unchanged, and so is how
    restart reads that command. It resumes `--session-id` with `--resume`, and
    sends no prompt.
@@ -402,6 +402,10 @@ an override of your own stays where you put it and simply stops applying.
 | `task-create` | Drafting a new task | `title`, `kind`, `container`, `parent`, `description` |
 | `task-refine` | Rewriting an existing task's title and description in place, after asking what it would otherwise guess | `key`, `title`, `kind`, `url`, `description` |
 | `spec-draft` | Filling in a scaffolded OpenSpec change | `idea`, `change`, `change_dir`, `root_path`, `store_note`, `references`, `context` |
+| `spec-build` | Taking an idea through a repository's own OpenSpec process from the New task form ([spec work](specs.md#spec-work)). `kind` (`Type: …`), `description` and `sources` are blocks; `workflow` is the `spec-build-skill` or `spec-build-cli` partial | `title`, `kind`, `description`, `sources`, `root_path`, `workflow`, `context` |
+| `spec-detect` | Finding which change, Linear project or ticket a session works on ([detection](specs.md#detection)). Run headless with `claude -p` on haiku; its answer is JSON, so it has no reporting partial | `session`, `brief`, `branches`, `files`, `prs`, `screen`, `changes`, `tickets` |
+| `session-to-spec` | Writing the OpenSpec change for work a session already did, its Linear project and tickets, and linking the session. `work` lists its branches, commits, PRs and tickets; `workflow` as for `spec-build` | `session`, `session_id`, `work`, `root_path`, `workflow` |
+| `session-to-task` | Filing one Linear ticket for work a session already did and linking the session | `session`, `session_id`, `work` |
 | `knowledge-draft` | Adding to or updating a knowledge root | `request`, `path`, `what`, `commit_note`, `context` |
 | `freeform-draft` | Writing or updating the documents of a freeform origin, without committing | `request`, `path`, `context` |
 | `doc-refine` | Changing one open spec, change file, knowledge file or freeform document, without committing | `request`, `file`, `path`, `root_path`, `what`, `context` |
@@ -446,6 +450,9 @@ the partial it picks.
 | `given-projects`, `given-worktrees` | Heading over the `projects` list (`{list}`) |
 | `spec-store-note`, `spec-folder-note` | How to use the `openspec` CLI (`{store_id}`, `{change}`) |
 | `spec-references`, `spec-reference` | Referenced stores (`{list}`; `{store_id}`, `{path}`) |
+| `spec-sources` | Heading over a spec's sources (`{list}`) |
+| `spec-build-skill`, `spec-build-cli` | How `spec-build` runs the process: the repository's `/build` (`{cli}`, `{idea_note}`), or OpenSpec by hand (`{cli}`) |
+| `spec-build-idea` | The repository's `/idea` beside its `/build` |
 | `knowledge-commit-store`, `knowledge-commit-project` | Who commits knowledge |
 | `fan-out-note` | Each agent of a fan-out (`{parent}`, `{siblings}`) |
 | `group-note` | An agent given several sub-tasks by a coordinator (`{also}`) |

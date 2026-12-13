@@ -98,7 +98,7 @@ Everything lives in `crates/`; `src/` is only the binary entry point.
 | `okena-ext-status` | Status extension: Claude, Codex, GitHub and GitLab status pages on the status bar, which services chosen in its settings |
 | `okena-ext-grok` | Grok usage extension |
 | `okena-ext-updater` | Self-update system |
-| `okena-core` | Shared data types only (no networking): wire schema (`api`), WS message types (`ws`), profiles, spaces (`spaces`, `connections`), the harness Library's origins and typed keys (`library`, `freeform`; `docs/reference/library.md`), theme colors, process bus, key handling. Depended on by every crate. |
+| `okena-core` | Shared data types only (no networking): wire schema (`api`), WS message types (`ws`), profiles, spaces (`spaces`, `connections`), the harness Library's origins and typed keys (`library`, `freeform`; `docs/reference/library.md`), theme colors, process bus, key handling, canvas geometry (`canvas`) and the agent studio's graph and layout (`agent_studio`; `docs/reference/agent-studio.md`). Depended on by every crate. |
 | `okena-transport` | Networking/transport over the `okena-core` schema: async client engine (WS connection + TLS pinning, `client` feature) and blocking HTTP + `remote_action` (`blocking-http` feature). Holds the heavy optional deps (tokio/reqwest/tungstenite/rustls) split out of `okena-core`. |
 | `okena-mobile-ffi` | uniffi FFI surface for the React Native mobile app (`mobile/rn`); self-contained ConnectionManager / TerminalHolder engine over `okena-core` |
 | `okena-app` | Desktop UI/app layer: GPUI views, app coordinator, keybindings, action dispatch. The `okena` binary is a thin shell over this. |

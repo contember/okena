@@ -10,7 +10,7 @@ use super::{
     JumpToNextPrompt, JumpToPreviousFailedCommand, JumpToPreviousPrompt, MinimizeTerminal,
     NewProject, NewWindow, NextSpace, OpenSettingsFile, Paste, PreviousSpace, Quit, ResetZoom,
     RestartDaemon, ReviewChanges, SaveDocument, ScrollDown, ScrollUp, Search, SearchNext,
-    SearchPrev, SendEscape, NextAgent, NextView, NextWaitingAgent, PreviousAgent, PreviousView,
+    SearchPrev, SendEscape, NextAgent, NextView, NextWaitingAgent, ToggleActiveAgents, PreviousAgent, PreviousView,
     ShowAgentsOverview, ShowHome, ShowLibrary, ShowProjectsOverview, CloseAgentSession, DeleteAgentSession, RestartAgentSession,
     StartAgentSessionFresh, StopAgentSession, ShowAiProxyActivity, ShowBranchSwitcher, ToggleInfoPanel, ToggleInfoPanelExpanded, ShowCommandPalette, ShowAgentLauncher,
     ShowContentSearch, ShowDiffViewer, ShowFileSearch, ShowHarness, ShowHookLog, ShowKeybindings,
@@ -950,6 +950,15 @@ pub fn get_action_descriptions() -> HashMap<&'static str, ActionDescription> {
             description: "Go to the next agent session that is waiting on you",
             category: "Agents",
             factory: || Box::new(NextWaitingAgent),
+        },
+    );
+    map.insert(
+        "ToggleActiveAgents",
+        ActionDescription {
+            name: "Toggle Active Agents View",
+            description: "Switch the sidebar's Agents list between one flat list of the agents that need you first and the list grouped by project",
+            category: "Agents",
+            factory: || Box::new(ToggleActiveAgents),
         },
     );
     map.insert(

@@ -13,7 +13,7 @@
 
 mod approve;
 mod chores;
-mod gh;
+pub(crate) mod gh;
 pub mod integrations;
 mod intake;
 mod jobs;

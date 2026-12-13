@@ -272,7 +272,7 @@ automations:                     # a patch for settings.automations
 | `repositories[].url` | `https://`, `ssh://`, `user@host:path`, `file://` or an absolute path on the machine (a mirror on its disk). Refused: `http://` and `git://`, a URL with a user, token or password in it, a relative path, and git's remote helpers (`ext::…`), which run a command |
 | `repositories[].name`, `.dir` | The project's name and the checkout's folder name (one name, no `/`) |
 | `repositories[].worktree_setup` | A [worktree setup](worktrees.md#worktree-setup), set on the project |
-| `agent` | `command` is one program without arguments. `permission_mode` is Claude Code's and is skipped for another agent. `model` goes into the agent's `extra_args` as `--model <model>`, for `claude`, `codex` and `copilot` |
+| `agent` | `command` is one program without arguments. `permission_mode` is Claude Code's and is skipped for another agent. `model` goes into the agent's `extra_args` as `--model <model>`, for `claude`, `codex` and `copilot`; for `opencode` it is `harness.agents.opencode.model` |
 | `tasks.provider` | The tracker the team uses. Applying adds a connection of that kind when there is none; the person signs it in |
 | `automations` | Any key of [`settings.automations`](automations.md). Checked against the settings it would become: a key the settings do not have, or a value they refuse, fails the whole file. `null` is refused |
 

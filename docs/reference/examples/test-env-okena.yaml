@@ -1,0 +1,156 @@
+# okena.yaml for acme/webapp, a fictional web app, at the repository root.
+# See docs/reference/test-environments.md. A repository need not commit it:
+# okena keeps the `test_env:` part per repository in its profile
+# (`test-envs/`), where the detection session writes it, and "Save to
+# okena.yaml" copies it here.
+#
+# It is also the example the `test-env-detect` brief shows the detection
+# agent, so keep it the best one there is.
+
+# What every new worktree gets before anything runs in it: env files from the
+# main checkout and its node_modules, so a worktree's dev server starts
+# without an install.
+worktree_setup:
+  copy:
+    - server/.env
+    - frontend/.env
+    - frontend/.env.staging
+  symlink:
+    - frontend/node_modules
+
+test_env:
+  # Frontend only, against the shared dev backend, unless asked otherwise:
+  # it starts in seconds and needs no database on this machine.
+  default_backend: dev
+  vars:
+    # `vite --mode`: dev and local load frontend/.env; staging loads
+    # frontend/.env.staging over it.
+    vite_mode: ""
+  backends:
+    dev:
+      url: https://dev.example.com
+      description: The shared dev backend (dev.example.com); dev users and data
+    staging:
+      url: https://staging.example.com
+      description: The shared staging backend; needs frontend/.env.staging with staging's web config
+      vars:
+        vite_mode: "--mode staging"
+  components:
+    # `local` only: the Python (FastAPI) API. Reads server/.env and talks to
+    # a Postgres on this machine. Background jobs run in-process when no
+    # worker URL is set, so no worker component is needed.
+    - name: backend
+      role: backend
+      label: API
+      description: FastAPI backend (uv run app.py) against a local Postgres
+      cwd: server
+      command: uv run app.py
+      port_env: PORT
+      health: /health
+      env:
+        APP_ENV: dev
+        # The backend builds its webhook, OAuth callback and magic-link URLs
+        # from these.
+        APP_PORT_BACKEND: "{{port}}"
+        APP_PORT_FRONTEND: "{{port:frontend}}"
+    # Shared backends only. Vite proxies /api, /auth, /ws and /health to
+    # http://localhost:$APP_PORT_BACKEND and cannot target https, so this
+    # forwarder stands in for the shared backend on this machine: it sets
+    # the Host header the backend expects, passes websockets (/ws) through,
+    # and drops cookie Domain attributes so the browser keeps them on this
+    # host.
+    - name: api-proxy
+      role: proxy
+      label: Backend proxy
+      description: Forwards the dev server's backend calls to the shared backend
+      port_env: PORT
+      health: /health
+      env:
+        TARGET: "{{backend_url}}"
+      command: |
+        node -e '
+        const http = require("http"), https = require("https"), tls = require("tls");
+        const target = new URL(process.env.TARGET);
+        const port = Number(target.port) || 443;
+        const server = http.createServer((req, res) => {
+          const up = https.request({
+            hostname: target.hostname, port, path: req.url, method: req.method,
+            headers: { ...req.headers, host: target.host },
+          }, (r) => {
+            const headers = { ...r.headers };
+            if (headers["set-cookie"]) {
+              headers["set-cookie"] = headers["set-cookie"].map((c) => c.replace(/;\s*domain=[^;]*/i, ""));
+            }
+            res.writeHead(r.statusCode, headers);
+            r.pipe(res);
+          });
+          up.on("error", (e) => { res.writeHead(502); res.end(String(e)); });
+          req.pipe(up);
+        });
+        server.on("upgrade", (req, socket, head) => {
+          const up = tls.connect({ host: target.hostname, port, servername: target.hostname }, () => {
+            const lines = [req.method + " " + req.url + " HTTP/1.1"];
+            for (const [k, v] of Object.entries({ ...req.headers, host: target.host })) lines.push(k + ": " + v);
+            up.write(lines.join("\r\n") + "\r\n\r\n");
+            up.write(head);
+            socket.pipe(up).pipe(socket);
+          });
+          up.on("error", () => socket.destroy());
+          socket.on("error", () => up.destroy());
+        });
+        server.listen(Number(process.env.PORT), "127.0.0.1");
+        console.log("forwarding :" + process.env.PORT + " to " + target.origin);'
+    # Every mode: the Vite dev server a person opens. vite.config.ts listens
+    # on every interface (host: true, allowedHosts: true), so a devbox's
+    # tailnet name reaches it, and leaves VITE_API_URL empty so every
+    # backend call goes through its proxy.
+    - name: frontend
+      label: Web
+      description: The web app (Vite dev server, hot reload)
+      cwd: frontend
+      command: npm run dev -- --port {{port}} --strictPort {{vite_mode}}
+      port_env: PORT
+      health: /
+      env:
+        APP_PORT_BACKEND: "{{backend_port}}"
+
+  # What each mode needs from the machine. okena checks these and shows a
+  # checklist under Start; it starts anyway.
+  requires:
+    - label: Node.js
+      program: node
+    - label: Frontend dependencies
+      file: frontend/node_modules
+      hint: Run `npm install` in frontend/ (worktrees link the main checkout's)
+    - label: Frontend env (frontend/.env)
+      file: frontend/.env
+      hint: Copy it from the main checkout, or from frontend/.env.example
+    - label: Staging web config (frontend/.env.staging)
+      modes: [staging]
+      file: frontend/.env.staging
+      hint: Copy frontend/.env.staging.example and fill in the staging values
+    - label: uv
+      modes: [local]
+      program: uv
+    - label: Backend env (server/.env)
+      modes: [local]
+      file: server/.env
+      hint: Copy it from the main checkout, or from server/.env.example
+    - label: Local Postgres
+      modes: [local]
+      command: pg_isready -h localhost -p 5432
+      hint: Start it with `docker compose up -d db`
+    - label: GitHub CLI login
+      modes: [preview]
+      command: gh auth status
+      hint: gh auth login
+
+  # Preview deployments: .github/workflows/preview-frontend.yml deploys a PR
+  # labelled `preview` (frontend only, against dev) and posts a sticky
+  # comment with the address. Never trigger the workflow that deploys the
+  # shared dev environment: it replaces it for everyone.
+  preview:
+    label: preview
+    url: https://pr-{{pr}}.preview.example.com
+    comment_marker: "<!-- preview-frontend -->"
+    url_contains: preview.example.com

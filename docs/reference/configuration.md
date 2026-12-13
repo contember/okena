@@ -232,7 +232,7 @@ no tabs to open a command in; there the key reaches the terminal program.
 | Key | Type | Default | Description |
 |-----|------|---------|-------------|
 | `session_backend` | string | `"Auto"` | Session persistence backend. Values: `"Auto"`, `"None"`, `"Tmux"`, `"Screen"`, `"Dtach"`, `"Psmux"`. Auto prefers dtach, tmux, then screen on Unix, and psmux on Windows. |
-| `auto_resume_agent_sessions` | bool | `false` | On restore, re-run the captured AI agent session's resume command (e.g. `claude --resume <id>`) as the pane's startup command. Applies when the pane comes back **without** its process, including a lost tmux/psmux session. With a live backend the existing process is attached and left alone. Codex uses `codex resume --no-daemon <id>`. See [Agent Status](agent-status.md#session-resume). |
+| `auto_resume_agent_sessions` | bool | `false` | On restore, re-run the captured AI agent session's resume command (e.g. `claude --resume <id>`) as the pane's startup command. Applies when the pane comes back **without** its process, including a lost tmux/psmux session. With a live backend the existing process is attached and left alone. Codex uses `codex resume --no-daemon <id>`, OpenCode `opencode --session <id>`. See [Agent Status](agent-status.md#session-resume). |
 | `expand_terminal_list_on_open` | bool | `false` | Reveal the project's **Terminals** list in the originating desktop window when a new terminal starts, or in the target window after an external terminal-focus request (for example `okena term focus` from an integration). In manual sidebar order it also expands the project's folder and worktree group. The request waits for the terminal to reach the desktop's layout. Restored sessions, switching panes in the desktop, notification clicks, and opening a Start Page before launching its terminal do not trigger it. |
 | `pane_memory` | object | `{"enabled": true, "memory_high": "12G", "memory_max": "16G", "memory_swap_max": "4G"}` | Linux: each new terminal's program, service and hook terminals included, runs in its own systemd user scope (`okena-pane-<terminal id>-<nonce>.scope`) with these `MemoryHigh` / `MemoryMax` / `MemorySwapMax` limits and `OOMPolicy=continue` (systemd 253 and newer; with `--expand-environment=no` from 254, so `$` in a pane's command reaches it unchanged), so a runaway pane is throttled, then has its largest process OOM-killed, without touching other panes. Past `memory_high` the kernel pushes the pane into swap rather than killing it; `memory_swap_max` bounds how much, so one pane cannot fill the swap every pane shares, and idle sessions can still swap out. Sizes are strings in systemd's form: a byte count, `K`/`M`/`G`/`T` (powers of 1024) or `"infinity"`; `"0"` is valid only for `memory_swap_max` (no swap), and an invalid value resets the whole `pane_memory` object to its defaults. Under a session backend the scope holds the pane's program, not the dtach master or tmux/screen server; with no startup command the program is `$SHELL` (`$SHELL -l` under tmux), so tmux's `default-command` and screen's `shell` no longer apply. A dtach session that started outside a scope (before an update, or with `enabled: false`) is moved into one when a daemon reattaches it, except for processes already in a scope of their own; memory it already holds stays charged where it was. Scopes are off, with one warning in the log, when `systemd-run` or the user manager is unavailable (macOS, Windows, no `XDG_RUNTIME_DIR`), and when the daemon runs outside the user manager (e.g. started over SSH) without lingering, since logind stops every scope at logout (`loginctl enable-linger` keeps them). The check looks at the daemon only: under `session_backend: "Tmux"` with a tmux server that outlives the user's sessions, panes in it are stopped at logout unless lingering is on. Applies to panes created after a change. Check a pane with `systemctl --user status <pid>`. |
 | `ai_proxy_enabled` | bool | `false` | Give new terminals `ANTHROPIC_BASE_URL` of the local AI proxy, which spreads `claude` requests over the accounts added in Settings → AI Proxy. See [AI proxy](ai-proxy.md). |
@@ -529,6 +529,23 @@ flags. The brief is always sent.
 | `harness.agents.copilot.extra_args` | string[] | `[]` | Passed as given |
 | `harness.agents.codex.approvals` | string | — | `auto` (`--sandbox workspace-write --ask-for-approval on-request`) or `bypass` (`--dangerously-bypass-approvals-and-sandbox`) |
 | `harness.agents.codex.extra_args` | string[] | `[]` | Passed as given |
+| `harness.agents.opencode.auto_approve` | bool | `false` | `--auto`: approve every permission OpenCode's own config does not deny |
+| `harness.agents.opencode.model` | string | — | Default model as `provider/model` (what `opencode models` lists), used when the brief's template and the launch pick none. Handed over in `OPENCODE_CONFIG_CONTENT`: OpenCode's TUI has no model flag |
+| `harness.agents.opencode.extra_args` | string[] | `[]` | Passed as given |
+
+Every OpenCode launch gets `--standalone`. Without it the TUI attaches to
+OpenCode's shared background service, which reads neither the launch's
+config variables nor the pane's `OKENA_TERMINAL_ID`. Its brief goes in
+`--prompt` (the positional argument is a directory), its session is named at
+launch with `--session ses_…`, and a restart resumes that session.
+
+OpenCode takes its config only from the environment, so these launches carry
+`@okena-env:NAME=VALUE` arguments: stored with the launch like any other
+argument, removed from argv when the terminal spawns, and set on the process
+instead. Okena uses `OPENCODE_CONFIG_CONTENT` (the model) and
+`OPENCODE_CONFIG` (okena's MCP server and status plugin, see [Agent
+Status](agent-status.md#opencode-integration)). Both are layered over the
+user's own OpenCode config.
 
 The old `harness.agent_args` is no longer read; a file that still has it loads,
 and the key is dropped on the next save.
@@ -680,6 +697,7 @@ Set `enabled` to `false` to disable a specific binding without removing it:
 | `NextAgent` | `Cmd+Alt+N` / `Ctrl+Alt+N` | Go to the next live agent session, in the Agents list's order, wrapping |
 | `PreviousAgent` | `Cmd+Alt+P` / `Ctrl+Alt+P` | Go to the previous live agent session |
 | `NextWaitingAgent` | `Cmd+Alt+A` / `Ctrl+Alt+A` | Go to the next agent session that is waiting on you; a toast says so when none is |
+| `ToggleActiveAgents` | `Cmd+K Cmd+V` / `Ctrl+K Ctrl+V` | Switch the sidebar's Agents list between the Active view and the list grouped by project; opens a closed sidebar on the Active view ([agent-status.md](agent-status.md#the-active-view)) |
 | `RestartAgentSession` | `Cmd+Alt+R` / `Ctrl+Alt+R` | Get the focused session's agent going again: reopen a closed session, resume a stopped agent, restart a running one. An agent okena cannot resume starts from its brief instead, unless it is running. |
 | `StartAgentSessionFresh` | `Cmd+Alt+Shift+R` / `Ctrl+Alt+Shift+R` | Start the focused session's agent on a new conversation from its brief. Only for a stopped or closed session. |
 | `StopAgentSession` | `Cmd+Alt+S` / `Ctrl+Alt+S` | Stop the focused session's agent. Its pane and worktrees stay. |

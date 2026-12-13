@@ -280,6 +280,13 @@ pub struct WindowView {
     /// The projects overview as a canvas, created the first time this window
     /// shows it and kept so its view survives switching layouts.
     project_canvas: Option<Entity<crate::views::project_canvas::ProjectCanvas>>,
+    /// The agent studio, while one is open: it covers the main area.
+    agent_studio: Option<Entity<crate::views::agent_studio::AgentStudio>>,
+    /// Hand the keyboard to the studio at the next frame: it was just opened.
+    focus_agent_studio: bool,
+    /// Whether this window's studios show cards for empty kinds; the last
+    /// choice made in one, for the next.
+    studio_show_empty: bool,
     /// The Projects overview's cards, created the first time this window
     /// shows them.
     projects_overview: Option<Entity<crate::views::projects_overview::ProjectsOverview>>,
@@ -572,6 +579,9 @@ impl WindowView {
             pending_center_scroll: None,
             saved_grid_offset: None,
             project_canvas: None,
+            agent_studio: None,
+            focus_agent_studio: false,
+            studio_show_empty: false,
             projects_overview: None,
             last_overview_lanes: false,
             center_next_navigation: false,

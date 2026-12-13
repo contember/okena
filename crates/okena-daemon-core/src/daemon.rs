@@ -445,6 +445,9 @@ impl DaemonCore {
         // copy the action layer stamps new rows with and filters by, so seed it
         // here, before anything can create a project in the wrong space.
         workspace.set_active_space(params.settings.active_space.clone());
+        // Test environments okena started went with the old daemon's
+        // processes: mark them stopped rather than trust the saved state.
+        crate::test_env::settle_after_restart(&mut workspace);
         // Worktree ports are part of what a pane starts with, so they are
         // published before anything spawns one. The workspace observer keeps
         // them in step from here on.

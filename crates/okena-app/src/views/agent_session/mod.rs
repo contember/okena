@@ -16,9 +16,13 @@ mod detect;
 mod launch;
 pub(crate) mod model;
 mod render;
+mod spec;
 mod testing;
+mod test_env;
+mod test_env_dialog;
 
 pub use detect::{AGENT_COMMANDS, detect_agent};
+pub use test_env_dialog::{TestEnvDialog, TestEnvDialogEvent};
 pub use launch::{
     launch_option, launch_options, launcher_session, no_agent_option, offered_commands,
 };
@@ -32,6 +36,17 @@ use crate::workspace::focus::FocusManager;
 use crate::workspace::state::{WindowId, Workspace};
 use gpui::*;
 use okena_terminal::TerminalsRegistry;
+
+/// Whether `error` is a daemon refusing an action because it predates it:
+/// serde's message about an unknown tag, not anything the action returned.
+/// A remote machine (a devbox) running an older okena answers this way.
+pub(super) fn is_older_daemon(error: &str) -> bool {
+    error.contains("unknown variant `")
+}
+
+/// What to show instead of the raw refusal from an older daemon.
+pub(super) const OLDER_DAEMON: &str =
+    "This machine runs an older okena that can't do this yet. Update it to use this here.";
 
 /// Where the panel is being shown, and so how much it draws.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -199,6 +214,10 @@ pub struct AgentSessionPanel {
     summary: bool,
     /// Whether the ⋯ menu of session actions is open.
     menu_open: bool,
+    /// The OpenSpec change the session works on, as last read.
+    spec: spec::SpecPanelState,
+    /// The TEST ENVIRONMENT section's state (`test_env.rs`).
+    test_env: test_env::TestEnvUi,
 }
 
 struct EmbeddedTerminal {
@@ -264,6 +283,8 @@ impl AgentSessionPanel {
             connection_generation,
             summary: false,
             menu_open: false,
+            spec: Default::default(),
+            test_env: Default::default(),
         }
     }
 
@@ -307,6 +328,7 @@ impl AgentSessionPanel {
         // Another agent opens on Info, like any panel does, with its logs shut.
         self.tab = PanelTab::default();
         self.open_logs.clear();
+        self.test_env.reset();
         // Showing a session again reads its tasks' states afresh, starting
         // now rather than at the next frame.
         self.task_states_requested.clear();
@@ -445,6 +467,21 @@ impl AgentSessionPanel {
             });
         })
         .detach();
+    }
+
+    /// Open the agent studio on this session, or with `for_change` on the
+    /// session driving its OpenSpec change.
+    fn open_studio(&mut self, for_change: bool, cx: &mut Context<Self>) {
+        let project_id = self.project_id.clone();
+        self.request_broker.update(cx, |broker, cx| {
+            broker.push_overlay_request(
+                okena_workspace::requests::OverlayRequest::AgentStudio {
+                    project_id,
+                    for_change,
+                },
+                cx,
+            );
+        });
     }
 
     /// Everything shown, read fresh from the workspace mirror each frame.

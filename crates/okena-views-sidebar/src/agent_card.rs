@@ -7,6 +7,66 @@
 //! in the session at all.
 
 pub use okena_core::agent_activity::AgentActivity as CardState;
+pub use okena_workspace::state::active_agents::AgentTier;
+
+/// How strongly a card is drawn, by how much its agent asks of you.
+///
+/// Three tiers, from [`AgentTier::of`] — the classification the Active view
+/// sorts by, so a card's look and its place cannot disagree. The tier shows
+/// through opacity and how much status colour the card carries, so the list
+/// reads at a glance; the state label beside the badge is secondary.
+/// Every colour is a theme colour with one of these alphas over the sidebar's
+/// own background, so light and dark themes keep the same ranking.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CardEmphasis {
+    /// Alpha of the status bar on the card's left edge.
+    pub bar_alpha: f32,
+    /// Alpha of the status-colour wash over the card; 0 for none.
+    pub tint_alpha: f32,
+    /// Alpha of a status-coloured edge; `None` keeps the neutral border.
+    pub edge_alpha: Option<f32>,
+    /// Opacity of the whole card's content. Hover brings it back to 1.
+    pub opacity: f32,
+    /// Whether the title is drawn bolder.
+    pub bold_title: bool,
+}
+
+impl CardEmphasis {
+    /// The emphasis for an agent in `tier`.
+    pub const fn of(tier: AgentTier) -> Self {
+        match tier {
+            // The strongest status colour, a wash you notice, its own edge.
+            AgentTier::NeedsYou => CardEmphasis {
+                bar_alpha: 1.0,
+                tint_alpha: 0.12,
+                edge_alpha: Some(0.55),
+                opacity: 1.0,
+                bold_title: true,
+            },
+            // Clear colour on the bar and a light wash; neutral edge.
+            AgentTier::Working => CardEmphasis {
+                bar_alpha: 0.9,
+                tint_alpha: 0.05,
+                edge_alpha: None,
+                opacity: 1.0,
+                bold_title: false,
+            },
+            // Nothing for you: dimmed, a faint bar, no wash.
+            AgentTier::Idle => CardEmphasis {
+                bar_alpha: 0.45,
+                tint_alpha: 0.0,
+                edge_alpha: None,
+                opacity: 0.5,
+                bold_title: false,
+            },
+        }
+    }
+
+    /// The emphasis for an agent in `state`.
+    pub const fn of_state(state: CardState) -> Self {
+        Self::of(AgentTier::of(state))
+    }
+}
 
 /// A card's state: stopped when nothing runs, otherwise what the daemon says.
 ///
@@ -84,6 +144,35 @@ mod tests {
     #[test]
     fn an_agent_the_daemon_has_not_described_is_working() {
         assert_eq!(card_state(true, None), CardState::Working);
+    }
+
+    #[test]
+    fn needs_you_is_strongest_and_idle_is_dimmed() {
+        use super::{AgentTier, CardEmphasis};
+        let needs = CardEmphasis::of_state(CardState::NeedsInput);
+        let working = CardEmphasis::of_state(CardState::Working);
+        let idle = CardEmphasis::of_state(CardState::Stopped);
+        assert_eq!(needs, CardEmphasis::of(AgentTier::NeedsYou));
+        assert!(needs.bar_alpha > working.bar_alpha && working.bar_alpha > idle.bar_alpha);
+        assert!(needs.tint_alpha > working.tint_alpha && working.tint_alpha > idle.tint_alpha);
+        assert_eq!(idle.tint_alpha, 0.0);
+        assert!(needs.bold_title && !working.bold_title && !idle.bold_title);
+        assert!(needs.edge_alpha.is_some() && idle.edge_alpha.is_none());
+        assert_eq!(working.opacity, 1.0);
+        assert!((0.4..=0.55).contains(&idle.opacity), "idle is visibly dimmed");
+    }
+
+    #[test]
+    fn a_waiting_agent_is_drawn_idle_like_a_done_one() {
+        use super::CardEmphasis;
+        assert_eq!(
+            CardEmphasis::of_state(CardState::Waiting),
+            CardEmphasis::of_state(CardState::Done)
+        );
+        assert_eq!(
+            CardEmphasis::of_state(CardState::Blocked),
+            CardEmphasis::of_state(CardState::ReadyForReview)
+        );
     }
 
     #[test]

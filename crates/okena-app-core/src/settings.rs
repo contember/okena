@@ -834,7 +834,24 @@ impl SettingsState {
         self.save_and_notify(cx);
     }
 
-    /// Extra arguments for `agent` (`claude`, `copilot` or `codex`). One per
+    pub fn set_opencode_auto_approve(&mut self, value: bool, cx: &mut Context<Self>) {
+        self.settings.harness.agents.opencode.auto_approve = value;
+        self.save_and_notify(cx);
+    }
+
+    /// OpenCode's default model, `provider/model`. Blank clears it, leaving
+    /// the model to OpenCode's own config.
+    pub fn set_opencode_model(&mut self, value: String, cx: &mut Context<Self>) {
+        let value = Some(value.trim().to_string()).filter(|v| !v.is_empty());
+        if self.settings.harness.agents.opencode.model == value {
+            return;
+        }
+        self.settings.harness.agents.opencode.model = value;
+        self.save_and_notify(cx);
+    }
+
+    /// Extra arguments for `agent` (`claude`, `copilot`, `codex` or
+    /// `opencode`). One per
     /// line in the UI, since an argument may legitimately contain spaces.
     pub fn set_agent_extra_args(&mut self, agent: &str, value: String, cx: &mut Context<Self>) {
         let args: Vec<String> = value
@@ -848,6 +865,7 @@ impl SettingsState {
             "claude" => agents.claude.extra_args = args,
             "copilot" => agents.copilot.extra_args = args,
             "codex" => agents.codex.extra_args = args,
+            "opencode" => agents.opencode.extra_args = args,
             _ => return,
         }
         self.save_and_notify(cx);

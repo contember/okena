@@ -20,6 +20,8 @@ okena-ui = { path = "../okena-ui" }
 okena-theme = { path = "../okena-theme" }
 okena-markdown = { path = "../okena-markdown" }
 okena-services = { path = "../okena-services" }
+# Wireframe images in the agent studio arrive base64 over the action API.
+base64 = "0.22"
 
 # View crates
 okena-views-git = { path = "../okena-views-git" }

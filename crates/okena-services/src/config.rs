@@ -13,6 +13,11 @@ pub struct OkenaProjectConfig {
     /// (`docs/reference/worktrees.md`). Read from the main checkout's file.
     #[serde(default)]
     pub worktree_setup: WorktreeSetup,
+    /// How to start a test environment of a checkout
+    /// (`docs/reference/test-environments.md`). Read from the checkout's own
+    /// file, so a branch can change it.
+    #[serde(default)]
+    pub test_env: Option<okena_core::test_env::TestEnvSpec>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -45,6 +50,9 @@ pub struct ServiceDefinition {
 }
 
 /// Filesystem result prepared away from the service-manager reactor.
+// Built once per config (re)load and consumed at once, so the size of
+// `Loaded` (a whole `OkenaProjectConfig`, `test_env:` included) costs nothing.
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug)]
 pub enum PreparedProjectConfig {
     Missing,
@@ -262,5 +270,75 @@ services:
         assert!(!svc.auto_start);
         assert!(!svc.restart_on_crash);
         assert_eq!(svc.restart_delay_ms, 1000);
+    }
+
+    /// The sample config in the docs parses, plans every mode and has
+    /// no problems, so the doc cannot drift from the schema.
+    #[test]
+    fn the_example_sample_plans_every_mode() {
+        use okena_core::test_env::{self, Vars};
+        let yaml = include_str!("../../../docs/reference/examples/test-env-okena.yaml");
+        let config: OkenaProjectConfig = serde_yaml_ng::from_str(yaml).expect("sample parses");
+        let spec = config.test_env.expect("test_env");
+        assert!(test_env::problems(&spec).is_empty(), "{:?}", test_env::problems(&spec));
+        assert_eq!(test_env::backend_choices(&spec), ["local", "dev", "staging"]);
+        assert_eq!(test_env::resolve_backend(&spec, None).as_deref(), Ok("dev"));
+        assert_eq!(config.worktree_setup.symlink.len(), 1);
+
+        let run = |backend: &str| {
+            let ports = test_env::port_requests(&spec, backend)
+                .into_iter()
+                .enumerate()
+                .map(|(i, (name, _))| (name, 41000 + i as u16))
+                .collect();
+            let vars = Vars {
+                host: "localhost".into(),
+                bind_host: "127.0.0.1".into(),
+                backend: backend.into(),
+                ports,
+                custom: test_env::custom_vars(&spec, backend),
+                ..Vars::default()
+            };
+            test_env::plan(&spec, &vars).expect("plans")
+        };
+
+        let staging = run("staging");
+        let names: Vec<&str> = staging.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(names, ["api-proxy", "frontend"]);
+        assert_eq!(staging[0].env["TARGET"], "https://staging.example.com");
+        assert_eq!(staging[1].env["APP_PORT_BACKEND"], "41000");
+        assert_eq!(
+            staging[1].command,
+            "npm run dev -- --port 41001 --strictPort --mode staging"
+        );
+        assert_eq!(staging[1].url.as_deref(), Some("http://localhost:41001"));
+
+        let dev = run("dev");
+        assert_eq!(dev[0].env["TARGET"], "https://dev.example.com");
+        assert!(!dev[1].command.contains("--mode"));
+
+        let local = run("local");
+        let names: Vec<&str> = local.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(names, ["backend", "frontend"]);
+        assert_eq!(local[0].env["PORT"], "41000");
+        assert_eq!(local[0].env["APP_PORT_FRONTEND"], "41001");
+        assert_eq!(local[1].env["APP_PORT_BACKEND"], "41000");
+        assert_eq!(
+            local[0].health.as_deref(),
+            Some("http://127.0.0.1:41000/health")
+        );
+        let links = test_env::links_of(&local, "local");
+        assert_eq!(
+            links.iter().map(|l| l.label.as_str()).collect::<Vec<_>>(),
+            ["API", "Web"]
+        );
+        // Every mode plans, every directory it names is in the repository.
+        let found = test_env::validate(&spec, |_| true);
+        assert!(found.is_empty(), "{found:?}");
+        assert_eq!(staging[0].health.as_deref(), Some("http://127.0.0.1:41000/health"));
+        assert!(staging[0].url.is_none(), "the proxy is not a row");
+
+        let preview = spec.preview.expect("preview");
+        assert_eq!(preview.label.as_deref(), Some("preview"));
     }
 }

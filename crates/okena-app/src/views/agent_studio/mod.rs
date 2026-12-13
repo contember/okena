@@ -1,0 +1,572 @@
+//! The agent studio: one agent session on a canvas with everything related to
+//! it — the agents around it, its project, worktrees, task, spec change and
+//! wireframes, PRs with CI and the loop, tests, test environments, resources,
+//! and what needs you — as cards joined by edges. Every card acts on a click.
+//!
+//! The graph is `okena_core::agent_studio::assemble` over the workspace
+//! mirror (`collect.rs`) and one daemon read, `AgentStudio`, for what only the
+//! daemon's disk has: the change's files and its wireframes. Both through the
+//! session's own client, so a devbox session's studio reads the devbox. Read
+//! again every few seconds while open, like the projects canvas.
+//!
+//! Hosted by the window over its main area (`OverlayRequest::AgentStudio`);
+//! it says when it wants to close with [`AgentStudioEvent::Close`].
+//! See `docs/reference/agent-studio.md`.
+
+mod collect;
+mod render;
+
+use crate::views::agent_session::InfoPanelContext;
+use crate::views::canvas_kit::{Drag, DragEnd, View};
+use gpui::*;
+use okena_core::agent_studio::{NodeKind, StudioAction, StudioFacts, StudioGraph};
+use okena_core::api::ActionRequest;
+use okena_core::tasks::Task;
+use okena_ui::simple_input::SimpleInputState;
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+/// How often the studio reads the daemon again while open.
+const POLL: Duration = Duration::from_secs(3);
+/// How long ticket states are trusted: a provider is asked no harder than the
+/// panel asks it.
+const TICKETS_STALE_AFTER: Duration = crate::views::known_tasks::STATE_STALE_AFTER;
+/// The provider `/build` files a change's tickets in.
+const TICKET_PROVIDER: &str = "linear";
+
+pub enum AgentStudioEvent {
+    /// The person closed the studio, or acted somewhere it covers.
+    Close,
+    /// The person turned the empty-state cards on or off: the window keeps
+    /// it for the next studio it opens.
+    ShowEmpty(bool),
+}
+
+impl EventEmitter<AgentStudioEvent> for AgentStudio {}
+
+/// A wireframe's image as last read, keyed on what the daemon said of the
+/// file so a changed design is read again.
+struct WireframeImage {
+    size: u64,
+    modified_ms: u64,
+    image: Option<Arc<Image>>,
+    failed: bool,
+}
+
+pub struct AgentStudio {
+    ctx: InfoPanelContext,
+    /// The session in the middle (client project id).
+    project_id: String,
+    /// Sessions the studio was centred on before, for Back.
+    history: Vec<String>,
+    facts: Option<StudioFacts>,
+    reading: bool,
+    /// Why the last read failed, shown quietly on the toolbar.
+    error: Option<String>,
+    /// The tickets of the session and its change, by display key.
+    tickets: HashMap<String, Task>,
+    tickets_at: Option<Instant>,
+    images: HashMap<String, WireframeImage>,
+    images_loading: HashSet<String>,
+    view: Option<View>,
+    /// Where the canvas is on screen, captured as it paints.
+    bounds: Rc<RefCell<Bounds<Pixels>>>,
+    drag: Drag<String>,
+    /// Cards moved by hand, by node id. Forgotten when the studio moves to
+    /// another session, or on Auto layout.
+    placed: HashMap<String, (f32, f32)>,
+    hidden: Vec<NodeKind>,
+    /// Whether kinds with nothing in them get a card saying what would
+    /// appear. Off by default: the legend greys them out instead.
+    show_empty: bool,
+    /// Cards showing their folded list, by id: "Earlier PRs" opened.
+    open: Vec<String>,
+    /// The wireframe shown large, by screen.
+    lightbox: Option<String>,
+    /// The answer being typed to the agent, while its box is open.
+    answer: Option<Entity<SimpleInputState>>,
+    sending: bool,
+    focus_handle: FocusHandle,
+}
+
+impl AgentStudio {
+    pub fn new(
+        project_id: String,
+        ctx: InfoPanelContext,
+        show_empty: bool,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        cx.observe(&ctx.workspace, |_, _, cx| cx.notify()).detach();
+        cx.spawn(async move |this: WeakEntity<Self>, cx| {
+            loop {
+                smol::Timer::after(POLL).await;
+                if this.update(cx, |this, cx| this.refresh(cx)).is_err() {
+                    break; // The studio was closed.
+                }
+            }
+        })
+        .detach();
+        let mut studio = Self {
+            ctx,
+            project_id,
+            history: Vec::new(),
+            facts: None,
+            reading: false,
+            error: None,
+            tickets: HashMap::new(),
+            tickets_at: None,
+            images: HashMap::new(),
+            images_loading: HashSet::new(),
+            view: None,
+            bounds: Rc::new(RefCell::new(Bounds::default())),
+            drag: Drag::None,
+            placed: HashMap::new(),
+            hidden: Vec::new(),
+            show_empty,
+            open: Vec::new(),
+            lightbox: None,
+            answer: None,
+            sending: false,
+            focus_handle: cx.focus_handle(),
+        };
+        studio.refresh(cx);
+        studio
+    }
+
+    pub fn project_id(&self) -> &str {
+        &self.project_id
+    }
+
+    pub fn focus_handle(&self) -> &FocusHandle {
+        &self.focus_handle
+    }
+
+    /// Centre on `project_id`, the way a spec's studio picks its session.
+    pub fn for_change(project_id: &str, ctx: &InfoPanelContext, cx: &App) -> String {
+        collect::change_owner(ctx.workspace.read(cx), project_id)
+    }
+
+    fn daemon_id(&self, client_id: &str) -> String {
+        okena_transport::client::strip_prefix(client_id, self.ctx.client.connection_id())
+    }
+
+    /// Point the studio at another session, keeping the way back.
+    fn center_on(&mut self, project_id: String, cx: &mut Context<Self>) {
+        if project_id == self.project_id {
+            return;
+        }
+        let previous = std::mem::replace(&mut self.project_id, project_id);
+        self.history.push(previous);
+        self.reset(cx);
+    }
+
+    fn back(&mut self, cx: &mut Context<Self>) {
+        if let Some(previous) = self.history.pop() {
+            self.project_id = previous;
+            self.reset(cx);
+        }
+    }
+
+    fn reset(&mut self, cx: &mut Context<Self>) {
+        self.facts = None;
+        self.error = None;
+        self.tickets_at = None;
+        self.placed.clear();
+        self.open.clear();
+        self.view = None;
+        self.lightbox = None;
+        self.answer = None;
+        self.refresh(cx);
+        cx.notify();
+    }
+
+    // ─── Reading ────────────────────────────────────────────────────────────
+
+    /// Read the change, its wireframes and (when stale) the tickets.
+    fn refresh(&mut self, cx: &mut Context<Self>) {
+        if self.reading {
+            return;
+        }
+        self.reading = true;
+        let client = self.ctx.client.clone();
+        let project_id = self.project_id.clone();
+        let daemon_id = self.daemon_id(&project_id);
+        let tickets_due = self
+            .tickets_at
+            .is_none_or(|at| at.elapsed() >= TICKETS_STALE_AFTER);
+        // The session's own tickets, by provider.
+        let mut own: HashMap<String, Vec<String>> = HashMap::new();
+        if let Some(p) = self.ctx.workspace.read(cx).project(&project_id) {
+            for t in p.linked_tasks() {
+                own.entry(t.id.provider.clone())
+                    .or_default()
+                    .push(t.id.external_id.clone());
+            }
+        }
+        cx.spawn(async move |this, cx| {
+            let result = crate::blocking::unblock(move || {
+                let facts = client
+                    .post_action(ActionRequest::AgentStudio {
+                        project_id: daemon_id,
+                    })
+                    .and_then(|v| v.ok_or_else(|| "no studio came back".to_string()))
+                    .and_then(|v| {
+                        serde_json::from_value::<StudioFacts>(v)
+                            .map_err(|e| format!("unexpected studio: {e}"))
+                    });
+                let mut tickets: Option<Vec<Task>> = None;
+                if tickets_due {
+                    let mut asks = own;
+                    if let Ok(f) = &facts {
+                        asks.entry(TICKET_PROVIDER.to_string())
+                            .or_default()
+                            .extend(f.spec.ticket_keys());
+                    }
+                    let mut found = Vec::new();
+                    for (provider, mut ids) in asks {
+                        ids.sort();
+                        ids.dedup();
+                        if ids.is_empty() {
+                            continue;
+                        }
+                        // A provider that is not connected leaves the tickets
+                        // without a state; not worth more than the log.
+                        match client
+                            .post_action(ActionRequest::TaskGetMany {
+                                provider,
+                                task_external_ids: ids,
+                            })
+                            .and_then(|v| v.ok_or_else(|| "no tasks came back".to_string()))
+                            .and_then(|v| {
+                                serde_json::from_value::<Vec<Task>>(v["tasks"].clone())
+                                    .map_err(|e| format!("unexpected tasks: {e}"))
+                            }) {
+                            Ok(tasks) => found.extend(tasks),
+                            Err(e) => log::debug!("[studio] tickets could not be read: {e}"),
+                        }
+                    }
+                    tickets = Some(found);
+                }
+                (facts, tickets)
+            })
+            .await;
+            cx.update(|cx| {
+                let _ = this.update(cx, |this, cx| {
+                    this.reading = false;
+                    // Answers for a session the studio has moved off are dropped.
+                    if this.project_id != project_id {
+                        return;
+                    }
+                    let (facts, tickets) = result;
+                    match facts {
+                        Ok(facts) => {
+                            this.error = None;
+                            if this.facts.as_ref() != Some(&facts) {
+                                this.facts = Some(facts);
+                                cx.notify();
+                            }
+                        }
+                        Err(e) => {
+                            log::debug!("[studio] could not read the studio: {e}");
+                            this.error = Some(if e.contains("unknown variant") {
+                                "This machine's okena predates the studio: no change files or wireframes".to_string()
+                            } else {
+                                e
+                            });
+                            cx.notify();
+                        }
+                    }
+                    if let Some(tasks) = tickets {
+                        this.tickets_at = Some(Instant::now());
+                        crate::views::known_tasks::remember(&tasks, cx);
+                        this.tickets = tasks
+                            .into_iter()
+                            .map(|t| (t.display_key.clone(), t))
+                            .collect();
+                        cx.notify();
+                    }
+                    this.load_images(cx);
+                });
+            });
+        })
+        .detach();
+    }
+
+    /// Read every wireframe image not read yet, or changed since.
+    fn load_images(&mut self, cx: &mut Context<Self>) {
+        let Some(facts) = &self.facts else {
+            return;
+        };
+        let Some(root) = facts.design_root.clone() else {
+            return;
+        };
+        for w in &facts.wireframes {
+            let Some(png) = w.png.clone() else {
+                continue;
+            };
+            let current = self
+                .images
+                .get(&w.screen)
+                .is_some_and(|i| i.size == w.size && i.modified_ms == w.modified_ms);
+            if current || self.images_loading.contains(&w.screen) {
+                continue;
+            }
+            self.images_loading.insert(w.screen.clone());
+            let client = self.ctx.client.clone();
+            let root = root.clone();
+            let (screen, size, modified_ms) = (w.screen.clone(), w.size, w.modified_ms);
+            cx.spawn(async move |this, cx| {
+                let bytes = crate::blocking::unblock(move || {
+                    use base64::Engine as _;
+                    let v = client
+                        .post_action(ActionRequest::ReadPathFileBytes {
+                            root,
+                            relative_path: png,
+                        })?
+                        .ok_or_else(|| "no image came back".to_string())?;
+                    let encoded = v
+                        .get("content_b64")
+                        .and_then(|c| c.as_str())
+                        .ok_or_else(|| "no image content".to_string())?;
+                    base64::engine::general_purpose::STANDARD
+                        .decode(encoded)
+                        .map_err(|e| e.to_string())
+                })
+                .await;
+                cx.update(|cx| {
+                    let _ = this.update(cx, |this, cx| {
+                        this.images_loading.remove(&screen);
+                        let (image, failed) = match bytes {
+                            Ok(bytes) => (
+                                Some(Arc::new(Image::from_bytes(ImageFormat::Png, bytes))),
+                                false,
+                            ),
+                            Err(e) => {
+                                log::debug!("[studio] wireframe {screen} could not be read: {e}");
+                                (None, true)
+                            }
+                        };
+                        this.images.insert(
+                            screen,
+                            WireframeImage {
+                                size,
+                                modified_ms,
+                                image,
+                                failed,
+                            },
+                        );
+                        cx.notify();
+                    });
+                });
+            })
+            .detach();
+        }
+    }
+
+    /// The graph as it is now, with the filters applied.
+    fn graph(&self, cx: &App) -> Option<StudioGraph> {
+        self.graphs(cx).map(|(_, shown)| shown)
+    }
+
+    /// The graph as assembled, for the legend, and as shown: open cards
+    /// open, the filters applied.
+    fn graphs(&self, cx: &App) -> Option<(StudioGraph, StudioGraph)> {
+        let input = collect::collect(
+            self.ctx.workspace.read(cx),
+            &self.ctx.terminals,
+            &self.project_id,
+            self.facts.as_ref(),
+            &self.tickets,
+        )?;
+        let full = okena_core::agent_studio::assemble(&input);
+        let shown = full
+            .clone()
+            .opened(&self.open)
+            .filtered(&self.hidden, self.show_empty);
+        Some((full, shown))
+    }
+
+    /// Every card's origin: dragged, placed by hand, else laid out.
+    fn origins(&self, graph: &StudioGraph) -> HashMap<String, (f32, f32)> {
+        let mut at = okena_core::agent_studio::layout(graph);
+        for (id, origin) in &self.placed {
+            if let Some(slot) = at.get_mut(id) {
+                *slot = *origin;
+            }
+        }
+        if let Some((id, origin)) = self.drag.dragged()
+            && let Some(slot) = at.get_mut(id)
+        {
+            *slot = origin;
+        }
+        at
+    }
+
+    // ─── Acting ─────────────────────────────────────────────────────────────
+
+    fn act(&mut self, action: StudioAction, window: &mut Window, cx: &mut Context<Self>) {
+        match action {
+            StudioAction::FocusSession(id) | StudioAction::FocusProject(id) => {
+                crate::views::components::project_nav::focus_project(
+                    &self.ctx.workspace,
+                    &self.ctx.focus_manager,
+                    self.ctx.window_id,
+                    &id,
+                    cx,
+                );
+                cx.emit(AgentStudioEvent::Close);
+            }
+            StudioAction::OpenStudio(id) => self.center_on(id, cx),
+            StudioAction::OpenUrl(url) => cx.open_url(&url),
+            StudioAction::OpenWireframe(screen) => {
+                self.lightbox = Some(screen);
+                cx.notify();
+            }
+            StudioAction::OpenDiff(id) => {
+                crate::views::components::project_nav::open_diff(
+                    &self.ctx.request_broker,
+                    &id,
+                    None,
+                    cx,
+                );
+            }
+            StudioAction::Answer => {
+                let input = cx.new(|cx| {
+                    SimpleInputState::new(cx).placeholder("Type your answer, then Enter")
+                });
+                input.update(cx, |i, cx| i.focus(window, cx));
+                self.answer = Some(input);
+                cx.notify();
+            }
+            StudioAction::Send(text) => self.send(text, cx),
+            StudioAction::Toggle(id) => {
+                if let Some(i) = self.open.iter().position(|o| *o == id) {
+                    self.open.remove(i);
+                } else {
+                    self.open.push(id);
+                }
+                cx.notify();
+            }
+        }
+    }
+
+    /// Type `text` into the agent and submit it, as the panel does.
+    fn send(&mut self, text: String, cx: &mut Context<Self>) {
+        let text = text.trim().to_string();
+        if text.is_empty() || self.sending {
+            return;
+        }
+        self.sending = true;
+        cx.notify();
+        let client = self.ctx.client.clone();
+        let project_id = self.daemon_id(&self.project_id);
+        cx.spawn(async move |this, cx| {
+            let result = crate::blocking::unblock(move || {
+                client.post_action(ActionRequest::AgentSendInstruction { project_id, text })
+            })
+            .await;
+            cx.update(|cx| {
+                let _ = this.update(cx, |this, cx| {
+                    this.sending = false;
+                    match result {
+                        Ok(_) => {
+                            this.answer = None;
+                            crate::views::panels::toast::ToastManager::success(
+                                "Sent to the agent",
+                                cx,
+                            );
+                        }
+                        Err(e) => crate::views::panels::toast::ToastManager::error(
+                            format!("Could not reach the agent: {e}"),
+                            cx,
+                        ),
+                    }
+                    cx.notify();
+                });
+            });
+        })
+        .detach();
+    }
+
+    fn submit_answer(&mut self, cx: &mut Context<Self>) {
+        if let Some(input) = &self.answer {
+            let text = input.read(cx).value().to_string();
+            self.send(text, cx);
+        }
+    }
+
+    fn toggle_empty(&mut self, cx: &mut Context<Self>) {
+        self.show_empty = !self.show_empty;
+        cx.emit(AgentStudioEvent::ShowEmpty(self.show_empty));
+        cx.notify();
+    }
+
+    fn toggle_kind(&mut self, kind: NodeKind, cx: &mut Context<Self>) {
+        if let Some(i) = self.hidden.iter().position(|k| *k == kind) {
+            self.hidden.remove(i);
+        } else {
+            self.hidden.push(kind);
+        }
+        cx.notify();
+    }
+
+    // ─── Viewport ───────────────────────────────────────────────────────────
+
+    fn local(&self, position: Point<Pixels>) -> (f32, f32) {
+        let bounds = self.bounds.borrow();
+        (
+            f32::from(position.x - bounds.origin.x),
+            f32::from(position.y - bounds.origin.y),
+        )
+    }
+
+    fn size(&self) -> (f32, f32) {
+        let bounds = self.bounds.borrow();
+        (f32::from(bounds.size.width), f32::from(bounds.size.height))
+    }
+
+    fn fit(&mut self, cx: &mut Context<Self>) {
+        if let Some(graph) = self.graph(cx) {
+            let at = self.origins(&graph);
+            if let Some(view) = okena_core::agent_studio::fit_view(&graph, &at, self.size()) {
+                self.view = Some(view);
+                cx.notify();
+            }
+        }
+    }
+
+    fn auto_layout(&mut self, cx: &mut Context<Self>) {
+        self.placed.clear();
+        self.fit(cx);
+    }
+
+    fn drag_to(&mut self, position: Point<Pixels>, cx: &mut Context<Self>) {
+        let now = self.local(position);
+        if self.drag.move_to(now, &mut self.view) {
+            cx.notify();
+        }
+    }
+
+    /// Let go: a moved card stays where it was put; a card pressed without
+    /// moving was clicked, which does what the card is for.
+    fn end_drag(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        match self.drag.end() {
+            DragEnd::Nothing | DragEnd::Panned => {}
+            DragEnd::Moved { key, at } => {
+                self.placed.insert(key, at);
+            }
+            DragEnd::Clicked { key, .. } => {
+                let action = self
+                    .graph(cx)
+                    .and_then(|g| g.node(&key).and_then(|n| n.action.clone()));
+                if let Some(action) = action {
+                    self.act(action, window, cx);
+                }
+            }
+        }
+        cx.notify();
+    }
+}

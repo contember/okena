@@ -83,9 +83,10 @@ pub fn resolve(models: &AgentModels, command: &str, picked: Option<&str>) -> Opt
 /// Whether the shared `model` name belongs to `agent`'s family.
 ///
 /// Claude's aliases and `claude-*` ids go to `claude`; OpenAI's `gpt-*`,
-/// `o<n>` and `codex-*` names to `codex`. Nothing goes to `copilot` or an
-/// agent okena does not know: those take a model only from `models`, because
-/// their names for the same model differ.
+/// `o<n>` and `codex-*` names to `codex`. Nothing goes to `copilot`,
+/// `opencode` or an agent okena does not know: those take a model only from
+/// `models`, because their names for the same model differ (OpenCode names
+/// one `provider/model`, after the providers the user configured).
 pub fn fits(model: &str, agent: &str) -> bool {
     let m = model.trim().to_ascii_lowercase();
     match command_name(agent).as_str() {
@@ -118,7 +119,8 @@ pub fn choices(command: &str) -> &'static [&'static str] {
 }
 
 /// The flag `command` takes a model by. `None` for a CLI okena does not know,
-/// which is never handed one.
+/// which is never handed one, and for OpenCode, whose TUI has no model flag:
+/// it gets its model through its config ([`crate::opencode::model_arg`]).
 pub fn flag(command: &str) -> Option<&'static str> {
     match command_name(command).as_str() {
         "claude" | "codex" | "copilot" => Some("--model"),
@@ -126,12 +128,22 @@ pub fn flag(command: &str) -> Option<&'static str> {
     }
 }
 
+/// Whether okena hands `command` a model at all: by its flag, or for
+/// OpenCode through its config.
+pub fn takes_model(command: &str) -> bool {
+    flag(command).is_some() || command_name(command) == "opencode"
+}
+
 /// The model `args` already set for `command`, e.g. through the extra
 /// arguments in Settings, or a launch that is being resumed.
 ///
 /// Reads `--model <m>` and `--model=<m>`, and for Codex also `-m <m>` and a
-/// `-c model=<m>` config override.
+/// `-c model=<m>` config override. For OpenCode, the model of the inline
+/// config a launch carries ([`crate::opencode::model_in`]).
 pub fn model_in(command: &str, args: &[String]) -> Option<String> {
+    if command_name(command) == "opencode" {
+        return crate::opencode::model_in(args);
+    }
     let codex = command_name(command) == "codex";
     let mut it = args.iter().map(|a| a.trim());
     while let Some(arg) = it.next() {
@@ -153,7 +165,7 @@ pub fn model_in(command: &str, args: &[String]) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{AgentModels, choices, fits, flag, model_in, resolve};
+    use super::{AgentModels, choices, fits, flag, model_in, resolve, takes_model};
     use std::collections::BTreeMap;
 
     fn models(model: Option<&str>, per: &[(&str, &str)]) -> AgentModels {
@@ -241,6 +253,17 @@ mod tests {
         assert_eq!(choices("claude"), ["haiku", "sonnet", "opus"]);
         assert_eq!(flag("aider"), None);
         assert!(choices("aider").is_empty());
+    }
+
+    #[test]
+    fn opencode_takes_a_model_only_from_its_own_entry_and_has_no_flag() {
+        assert_eq!(models(Some("sonnet"), &[]).for_agent("opencode"), None);
+        let m = models(None, &[("opencode", "anthropic/claude-sonnet-4-5")]);
+        assert_eq!(m.for_agent("opencode"), Some("anthropic/claude-sonnet-4-5"));
+        assert_eq!(flag("opencode"), None);
+        assert!(takes_model("opencode") && takes_model("claude") && !takes_model("aider"));
+        let args = vec![crate::opencode::model_arg("openai/gpt-5")];
+        assert_eq!(model_in("opencode", &args).as_deref(), Some("openai/gpt-5"));
     }
 
     #[test]

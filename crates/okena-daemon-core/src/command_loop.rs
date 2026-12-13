@@ -3409,6 +3409,140 @@ pub async fn daemon_command_loop(
                 });
                 continue;
             }
+            // ── Spec work: a disk and git read off the workspace lock ──
+            // The session's change is found in its worktree, its checkout or
+            // on `origin/spec/<id>` (a `git show`); the projects are copied
+            // under a brief lock.
+            // ── Spec detection: git, GitHub, Linear and a headless model, off
+            // the loop and the lock. Marked running first, so the panel says
+            // "Detecting…" at once; the first pass answers the caller, the
+            // classifier's answer is written to the session when it comes.
+            RemoteCommand::Action(ActionRequest::SpecDetect { project_id, again }) => {
+                use okena_app_core::workspace::actions::execute::spec_detect;
+                let projects = workspace.lock().data.projects.clone();
+                let screen = projects
+                    .iter()
+                    .find(|p| p.id == project_id)
+                    .and_then(|p| p.layout.as_ref())
+                    .and_then(|l| l.agent_terminal_id())
+                    .and_then(|tid| terminals.lock().get(&tid).cloned())
+                    .map(|t| t.tail_text(150))
+                    .unwrap_or_default();
+                let app_settings = settings.lock().clone();
+                let workspace = workspace.clone();
+                let workspace_tick = workspace_tick.clone();
+                let hook_runner = hook_runner.clone();
+                let hook_monitor = hook_monitor.clone();
+                {
+                    let mut ws = workspace.lock();
+                    let mut cx = DaemonWorkspaceCx::new(&workspace_tick, &hook_runner, &hook_monitor);
+                    spec_detect::mark_running(&mut ws, &project_id, &mut cx);
+                }
+                let task = runtime.spawn_blocking(move || {
+                    let write = |f: &dyn Fn(
+                        &mut Workspace,
+                        &mut DaemonWorkspaceCx<'_>,
+                    ) -> okena_app_core::workspace::actions::execute::ActionResult| {
+                        let mut ws = workspace.lock();
+                        let mut cx =
+                            DaemonWorkspaceCx::new(&workspace_tick, &hook_runner, &hook_monitor);
+                        f(&mut ws, &mut cx)
+                    };
+                    let gathered = match spec_detect::gather(&projects, &project_id) {
+                        Ok(g) => g,
+                        Err(e) => {
+                            write(&|ws, cx| {
+                                spec_detect::record_classified(ws, &project_id, Err(e.clone()), cx)
+                            });
+                            if let Some(reply) = reply {
+                                let _ = reply.send(CommandResult::Err(e));
+                            }
+                            return;
+                        }
+                    };
+                    let found = spec_detect::first_pass(&gathered);
+                    let none = found.is_none();
+                    let result = write(&|ws, cx| {
+                        spec_detect::record_found(ws, &project_id, found.clone(), cx)
+                    });
+                    let state = workspace
+                        .lock()
+                        .project(&project_id)
+                        .and_then(|p| p.agent.clone());
+                    if let Some(reply) = reply {
+                        let _ = reply.send(result.into_command_result());
+                    }
+                    if none && spec_detect::wants_classifier(state.as_ref(), again) {
+                        let classified = spec_detect::classify(
+                            &projects,
+                            &app_settings,
+                            &project_id,
+                            &gathered,
+                            &screen,
+                        );
+                        write(&|ws, cx| {
+                            spec_detect::record_classified(ws, &project_id, classified.clone(), cx)
+                        });
+                    }
+                });
+                let _watcher = runtime.spawn(async move {
+                    if let Err(error) = task.await
+                        && error.is_panic()
+                    {
+                        log::error!("spec detection failed: {error}");
+                    }
+                });
+                continue;
+            }
+            // A link naming a ticket is completed from Linear first.
+            RemoteCommand::Action(ActionRequest::SpecLinkSet { project_id, link }) => {
+                use okena_app_core::workspace::actions::execute::spec_detect;
+                let workspace = workspace.clone();
+                let workspace_tick = workspace_tick.clone();
+                let hook_runner = hook_runner.clone();
+                let hook_monitor = hook_monitor.clone();
+                spawn_blocking_command_with(reply, &runtime, move || {
+                    let link = link.map(spec_detect::complete_link);
+                    let mut ws = workspace.lock();
+                    let mut cx = DaemonWorkspaceCx::new(&workspace_tick, &hook_runner, &hook_monitor);
+                    spec_detect::set_link(&mut ws, &project_id, link, &mut cx).into_command_result()
+                });
+                continue;
+            }
+            RemoteCommand::Action(ActionRequest::SpecCandidates { project_id }) => {
+                let projects = workspace.lock().data.projects.clone();
+                spawn_blocking_command_with(reply, &runtime, move || {
+                    okena_app_core::workspace::actions::execute::spec_detect::candidates(
+                        &projects,
+                        &project_id,
+                    )
+                    .into_command_result()
+                });
+                continue;
+            }
+            RemoteCommand::Action(ActionRequest::SpecChangeStatus { project_id }) => {
+                let projects = workspace.lock().data.projects.clone();
+                spawn_blocking_command_with(reply, &runtime, move || {
+                    okena_app_core::workspace::actions::execute::spec_change_status(
+                        &projects,
+                        &project_id,
+                    )
+                    .into_command_result()
+                });
+                continue;
+            }
+            // ── Agent studio: the change and its wireframes, off the lock ──
+            RemoteCommand::Action(ActionRequest::AgentStudio { project_id }) => {
+                let projects = workspace.lock().data.projects.clone();
+                spawn_blocking_command_with(reply, &runtime, move || {
+                    okena_app_core::workspace::actions::execute::agent_studio_facts(
+                        &projects,
+                        &project_id,
+                    )
+                    .into_command_result()
+                });
+                continue;
+            }
             // ── Project maps: a read off the workspace lock ──
             // Only the project's path is needed, copied out under a brief lock;
             // reading and validating the manifest runs on the blocking pool.
@@ -3609,6 +3743,292 @@ pub async fn daemon_command_loop(
                             }
                             Err(e) => CommandResult::Err(e),
                         }
+                    }
+                    // ── Test environments (docs/reference/test-environments.md) ──
+                    ActionRequest::TestEnvStart {
+                        project_id,
+                        checkout_id,
+                        backend: _,
+                        target: okena_core::test_env::Target::Preview,
+                    } => {
+                        let found = crate::test_env::checkouts(&workspace.lock(), &project_id)
+                            .and_then(|list| crate::test_env::pick(list, checkout_id.as_deref()));
+                        match found {
+                            Err(error) => CommandResult::Err(error),
+                            Ok(checkout) => {
+                                let workspace = workspace.clone();
+                                let workspace_tick = workspace_tick.clone();
+                                let hook_runner = hook_runner.clone();
+                                let hook_monitor = hook_monitor.clone();
+                                // gh, several times: off the loop.
+                                spawn_blocking_command_with(reply, &runtime, move || {
+                                    let spec = match crate::test_env::load_spec(&checkout.path) {
+                                        Ok(Some((spec, _))) => spec,
+                                        Ok(None) => {
+                                            return CommandResult::Err(
+                                                "this checkout's okena.yaml has no test_env.preview"
+                                                    .to_string(),
+                                            );
+                                        }
+                                        Err(error) => return CommandResult::Err(error),
+                                    };
+                                    let record = crate::test_env::preview(
+                                        &crate::test_env::SystemGh,
+                                        &spec,
+                                        &checkout,
+                                        true,
+                                    );
+                                    let mut cx = DaemonWorkspaceCx::new(
+                                        &workspace_tick,
+                                        &hook_runner,
+                                        &hook_monitor,
+                                    );
+                                    match crate::test_env::store(
+                                        &mut workspace.lock(),
+                                        &project_id,
+                                        record.clone(),
+                                        &mut cx,
+                                    ) {
+                                        Ok(()) => json_ok(&record),
+                                        Err(error) => CommandResult::Err(error),
+                                    }
+                                });
+                                continue;
+                            }
+                        }
+                    }
+                    ActionRequest::TestEnvStart {
+                        project_id,
+                        checkout_id,
+                        backend: asked_backend,
+                        target: okena_core::test_env::Target::Machine,
+                    } => {
+                        let app_settings = settings.lock().clone();
+                        match test_env_start_machine(
+                            &project_id,
+                            checkout_id.as_deref(),
+                            asked_backend.as_deref(),
+                            &TestEnvCtx {
+                                workspace: &workspace,
+                                backend: &backend,
+                                terminals: &terminals,
+                                settings: &app_settings,
+                                service_manager: &service_manager,
+                                service_reactor: &service_reactor,
+                                workspace_tick: &workspace_tick,
+                                hook_runner: &hook_runner,
+                                hook_monitor: &hook_monitor,
+                            },
+                        ) {
+                            Ok(record) => json_ok(&record),
+                            Err(error) => CommandResult::Err(error),
+                        }
+                    }
+                    ActionRequest::TestEnvDetect {
+                        project_id,
+                        checkout_id,
+                        start,
+                        backend: asked_backend,
+                    } => {
+                        let app_settings = settings.lock().clone();
+                        let ctx = TestEnvCtx {
+                            workspace: &workspace,
+                            backend: &backend,
+                            terminals: &terminals,
+                            settings: &app_settings,
+                            service_manager: &service_manager,
+                            service_reactor: &service_reactor,
+                            workspace_tick: &workspace_tick,
+                            hook_runner: &hook_runner,
+                            hook_monitor: &hook_monitor,
+                        };
+                        match test_env_detect(
+                            &project_id,
+                            checkout_id.as_deref(),
+                            start,
+                            asked_backend.as_deref(),
+                            &ctx,
+                        ) {
+                            Ok(value) => CommandResult::Ok(Some(value)),
+                            Err(error) => CommandResult::Err(error),
+                        }
+                    }
+                    ActionRequest::TestEnvPropose {
+                        project_id,
+                        config,
+                        done,
+                        verified,
+                        notes,
+                    } => {
+                        let app_settings = settings.lock().clone();
+                        let ctx = TestEnvCtx {
+                            workspace: &workspace,
+                            backend: &backend,
+                            terminals: &terminals,
+                            settings: &app_settings,
+                            service_manager: &service_manager,
+                            service_reactor: &service_reactor,
+                            workspace_tick: &workspace_tick,
+                            hook_runner: &hook_runner,
+                            hook_monitor: &hook_monitor,
+                        };
+                        match test_env_propose(
+                            &project_id,
+                            config.as_deref(),
+                            done,
+                            verified,
+                            notes,
+                            &ctx,
+                        ) {
+                            Ok(value) => CommandResult::Ok(Some(value)),
+                            Err(error) => CommandResult::Err(error),
+                        }
+                    }
+                    ActionRequest::TestEnvSave {
+                        project_id,
+                        checkout_id,
+                    } => {
+                        let found = crate::test_env::checkouts(&workspace.lock(), &project_id)
+                            .and_then(|list| crate::test_env::pick(list, checkout_id.as_deref()));
+                        match found.and_then(|checkout| {
+                            let repo = crate::test_env::repo_of(&checkout.path);
+                            let dir = crate::test_env::store_dir()
+                                .ok_or_else(|| "okena has no profile folder".to_string())?;
+                            let stored = crate::test_env::read_stored(&dir, &repo.key)?
+                                .ok_or_else(|| {
+                                    format!("okena has detected nothing for {} to save", repo.key)
+                                })?;
+                            crate::test_env::save_to_okena_yaml(&repo, &stored.test_env)
+                        }) {
+                            Ok(file) => CommandResult::Ok(Some(serde_json::json!({ "path": file }))),
+                            Err(error) => CommandResult::Err(error),
+                        }
+                    }
+                    ActionRequest::TestEnvStop {
+                        project_id,
+                        checkout_id,
+                        target,
+                        remove,
+                    } => {
+                        let mut cx =
+                            DaemonWorkspaceCx::new(&workspace_tick, &hook_runner, &hook_monitor);
+                        // The services are stopped after the workspace lock
+                        // is let go: never hold both.
+                        let mut to_stop: Option<(String, Vec<String>)> = None;
+                        let stopped = crate::test_env::stop(
+                            &mut workspace.lock(),
+                            &project_id,
+                            checkout_id.as_deref(),
+                            target,
+                            |checkout_id, names| {
+                                to_stop = Some((checkout_id.to_string(), names.to_vec()));
+                            },
+                            &mut cx,
+                        );
+                        if let Some((checkout_id, names)) = to_stop {
+                            let mut sm = service_manager.lock();
+                            let mut scx = service_reactor.cx();
+                            sm.remove_test_env_services(&checkout_id, &names, &mut scx);
+                        }
+                        let stopped = match stopped {
+                            Ok(record) if remove => crate::test_env::remove(
+                                &mut workspace.lock(),
+                                &project_id,
+                                &record.checkout_id,
+                                record.target,
+                                &mut cx,
+                            )
+                            .map(|()| record),
+                            other => other,
+                        };
+                        match stopped {
+                            Ok(record) => json_ok(&record),
+                            Err(error) => CommandResult::Err(error),
+                        }
+                    }
+                    ActionRequest::TestEnvReport {
+                        project_id,
+                        url,
+                        label,
+                        checkout_id,
+                        role,
+                        tags,
+                        description,
+                    } => {
+                        let mut cx =
+                            DaemonWorkspaceCx::new(&workspace_tick, &hook_runner, &hook_monitor);
+                        match crate::test_env::report(
+                            &mut workspace.lock(),
+                            &project_id,
+                            &url,
+                            label.as_deref(),
+                            checkout_id.as_deref(),
+                            role.as_deref(),
+                            tags,
+                            description.as_deref(),
+                            &mut cx,
+                        ) {
+                            Ok(record) => json_ok(&record),
+                            Err(error) => CommandResult::Err(error),
+                        }
+                    }
+                    ActionRequest::TestEnvStatus {
+                        project_id,
+                        refresh,
+                    } => {
+                        let previews = if refresh {
+                            crate::test_env::previews_of(&workspace.lock(), &project_id)
+                        } else {
+                            Vec::new()
+                        };
+                        let workspace = workspace.clone();
+                        let service_manager = service_manager.clone();
+                        let workspace_tick = workspace_tick.clone();
+                        let hook_runner = hook_runner.clone();
+                        let hook_monitor = hook_monitor.clone();
+                        // gh for previews, a health probe per link, files
+                        // read: off the loop.
+                        spawn_blocking_command_with(reply, &runtime, move || {
+                            let fresh = crate::test_env::refresh_previews(
+                                &crate::test_env::SystemGh,
+                                previews,
+                            );
+                            let mut cx =
+                                DaemonWorkspaceCx::new(&workspace_tick, &hook_runner, &hook_monitor);
+                            for record in fresh {
+                                if let Err(error) = crate::test_env::store(
+                                    &mut workspace.lock(),
+                                    &project_id,
+                                    record,
+                                    &mut cx,
+                                ) {
+                                    return CommandResult::Err(error);
+                                }
+                            }
+                            let status = {
+                                let ws = workspace.lock();
+                                let sm = service_manager.lock();
+                                crate::test_env::status(&ws, &sm, &project_id)
+                            };
+                            match status {
+                                Ok(mut value) => {
+                                    crate::test_env::annotate_health(&mut value, |target| {
+                                        crate::test_env::probe(
+                                            target,
+                                            Duration::from_millis(400),
+                                        )
+                                    });
+                                    crate::test_env::annotate_requirements(
+                                        &mut value,
+                                        crate::test_env::store_dir().as_deref(),
+                                        &crate::test_env::ShellChecker,
+                                    );
+                                    CommandResult::Ok(Some(value))
+                                }
+                                Err(error) => CommandResult::Err(error),
+                            }
+                        });
+                        continue;
                     }
                     ActionRequest::GetWorktreeSetup { project_id } => {
                         // The lock is released before `okena.yaml` is read.
@@ -6211,6 +6631,248 @@ fn finalize_soft_close_now(
         terminals.lock().remove(&terminal_id);
     }
     CommandResult::Ok(None)
+}
+
+// ─── Test environments (docs/reference/test-environments.md) ─────────────────
+
+/// What a test-env start needs of the command loop.
+struct TestEnvCtx<'a> {
+    workspace: &'a Arc<Mutex<Workspace>>,
+    backend: &'a Arc<dyn TerminalBackend>,
+    terminals: &'a TerminalsRegistry,
+    settings: &'a AppSettings,
+    service_manager: &'a Arc<Mutex<ServiceManager>>,
+    service_reactor: &'a ServiceReactorRef,
+    workspace_tick: &'a watch::Sender<u64>,
+    hook_runner: &'a Option<okena_hooks::HookRunner>,
+    hook_monitor: &'a Option<okena_hooks::HookMonitor>,
+}
+
+/// Start a session's environment on this machine and keep its record. When
+/// okena does not know how to run the checkout, open the repository's
+/// detection session instead, and keep a record that waits on it.
+fn test_env_start_machine(
+    project_id: &str,
+    checkout_id: Option<&str>,
+    asked_backend: Option<&str>,
+    ctx: &TestEnvCtx<'_>,
+) -> Result<okena_core::test_env::TestEnvRecord, String> {
+    use okena_core::test_env::{EnvState, Source, Target, TestEnvRecord};
+    let mut cx = DaemonWorkspaceCx::new(ctx.workspace_tick, ctx.hook_runner, ctx.hook_monitor);
+    let started = crate::test_env::start_on_machine(
+        ctx.workspace,
+        project_id,
+        checkout_id,
+        asked_backend,
+        okena_core::test_env::test_env_ports(
+            ctx.settings.worktree_ports,
+            ctx.settings.test_env.ports,
+        ),
+        &ctx.settings.test_env,
+        &mut cx,
+        |checkout_id, definitions| {
+            let mut sm = ctx.service_manager.lock();
+            let mut scx = ctx.service_reactor.cx();
+            crate::test_env::start_services(&mut sm, checkout_id, definitions, &mut scx)
+        },
+    )?;
+    let record = match started {
+        crate::test_env::Started::Running(record) => record,
+        crate::test_env::Started::NeedsDetection(checkout) => {
+            let repo = crate::test_env::repo_of(&checkout.path);
+            let (_, name) = test_env_open_detection(&repo, ctx)?;
+            crate::test_env::wait_for(
+                &repo.key,
+                crate::test_env::Waiting {
+                    session_id: project_id.to_string(),
+                    checkout_id: Some(checkout.id.clone()),
+                    backend: asked_backend.map(str::to_string),
+                },
+            );
+            TestEnvRecord {
+                checkout_id: checkout.id,
+                target: Target::Machine,
+                source: Source::Proposed,
+                state: EnvState::WaitingForAgent,
+                detail: Some(format!(
+                    "okena is working out how to run {} in \u{201c}{name}\u{201d}; it starts here once that is done",
+                    repo.name
+                )),
+                updated_at: std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_millis() as u64)
+                    .unwrap_or(0),
+                ..TestEnvRecord::default()
+            }
+        }
+    };
+    crate::test_env::store(&mut ctx.workspace.lock(), project_id, record.clone(), &mut cx)?;
+    Ok(record)
+}
+
+/// The repository's open detection session, else a new one. `(id, name)`.
+fn test_env_open_detection(
+    repo: &crate::test_env::Repo,
+    ctx: &TestEnvCtx<'_>,
+) -> Result<(String, String), String> {
+    let store = crate::test_env::store_dir();
+    let stored = store
+        .as_deref()
+        .and_then(|dir| crate::test_env::read_stored(dir, &repo.key).ok().flatten());
+    if let Some(open) = crate::test_env::detecting(&ctx.workspace.lock(), &repo.key, stored.as_ref())
+    {
+        return Ok(open);
+    }
+    let current = crate::test_env::current_note(repo, store.as_deref());
+    let path = repo.root.to_string_lossy().into_owned();
+    let result = run_main_workspace_mutation(
+        ctx.workspace,
+        ctx.backend,
+        ctx.terminals,
+        ctx.workspace_tick,
+        ctx.hook_runner,
+        ctx.hook_monitor,
+        |ws, deferred_backend, cx| {
+            use okena_app_core::workspace::actions::execute::test_env_detect::{
+                DetectBrief, open_detect_session,
+            };
+            let brief = DetectBrief {
+                project: &repo.name,
+                path: &path,
+                repo: &repo.key,
+                current: &current,
+                example: crate::test_env::EXAMPLE,
+            };
+            match open_detect_session(
+                ws,
+                WindowId::Main,
+                &brief,
+                deferred_backend,
+                ctx.terminals,
+                ctx.settings,
+                cx,
+            ) {
+                Ok(session) => CommandResult::Ok(Some(serde_json::json!({
+                    "project_id": session.project_id,
+                    "name": session.name,
+                }))),
+                Err(error) => CommandResult::Err(error),
+            }
+        },
+    );
+    match result {
+        CommandResult::Ok(Some(value)) => Ok((
+            value["project_id"].as_str().unwrap_or_default().to_string(),
+            value["name"].as_str().unwrap_or_default().to_string(),
+        )),
+        CommandResult::Err(error) => Err(error),
+        _ => Err("the detection session did not open".to_string()),
+    }
+}
+
+/// `TestEnvDetect`: open (or reuse) the repository's detection session, and
+/// keep a waiting start when asked.
+fn test_env_detect(
+    project_id: &str,
+    checkout_id: Option<&str>,
+    start: bool,
+    asked_backend: Option<&str>,
+    ctx: &TestEnvCtx<'_>,
+) -> Result<serde_json::Value, String> {
+    if start {
+        let record = test_env_start_machine(project_id, checkout_id, asked_backend, ctx)?;
+        return Ok(serde_json::json!({ "record": record }));
+    }
+    let checkout = crate::test_env::checkouts(&ctx.workspace.lock(), project_id)
+        .and_then(|list| crate::test_env::pick(list, checkout_id))?;
+    let repo = crate::test_env::repo_of(&checkout.path);
+    let (session_id, name) = test_env_open_detection(&repo, ctx)?;
+    Ok(serde_json::json!({ "session_id": session_id, "name": name, "repo": repo.key }))
+}
+
+/// `TestEnvPropose`: check and keep a detection session's spec; when it is
+/// done, start every environment that was waiting on it.
+fn test_env_propose(
+    project_id: &str,
+    config: Option<&str>,
+    done: bool,
+    verified: Vec<String>,
+    notes: Option<String>,
+    ctx: &TestEnvCtx<'_>,
+) -> Result<serde_json::Value, String> {
+    let (path, purpose_repo) = {
+        let ws = ctx.workspace.lock();
+        let project = ws
+            .project(project_id)
+            .ok_or_else(|| format!("project not found: {project_id}"))?;
+        let repo = match &project.agent_purpose {
+            Some(okena_core::harness::AgentPurpose::TestEnvDetect { repo }) => Some(repo.clone()),
+            _ => None,
+        };
+        (PathBuf::from(&project.path), repo)
+    };
+    let mut repo = crate::test_env::repo_of(&path);
+    if let Some(key) = purpose_repo {
+        // The key okena opened the session for, should origin have moved.
+        repo.key = key;
+    }
+    let dir = crate::test_env::store_dir().ok_or_else(|| "okena has no profile folder".to_string())?;
+    let (stored, file) =
+        crate::test_env::propose(&dir, &repo, project_id, config, done, verified, notes).map_err(
+            |problems| {
+                format!(
+                    "the test_env was not kept; fix these and propose again:\n- {}",
+                    problems.join("\n- ")
+                )
+            },
+        )?;
+    let mut started = Vec::new();
+    if done {
+        for waiting in crate::test_env::take_waiting(&repo.key) {
+            let outcome = test_env_start_machine(
+                &waiting.session_id,
+                waiting.checkout_id.as_deref(),
+                waiting.backend.as_deref(),
+                ctx,
+            );
+            if let Err(error) = &outcome
+                && let Some(checkout_id) = &waiting.checkout_id
+            {
+                let record = okena_core::test_env::TestEnvRecord {
+                    checkout_id: checkout_id.clone(),
+                    source: okena_core::test_env::Source::Proposed,
+                    state: okena_core::test_env::EnvState::Failed,
+                    detail: Some(error.clone()),
+                    ..Default::default()
+                };
+                let mut cx =
+                    DaemonWorkspaceCx::new(ctx.workspace_tick, ctx.hook_runner, ctx.hook_monitor);
+                let _ = crate::test_env::store(
+                    &mut ctx.workspace.lock(),
+                    &waiting.session_id,
+                    record,
+                    &mut cx,
+                );
+            }
+            started.push(serde_json::json!({
+                "session_id": waiting.session_id,
+                "started": outcome.is_ok(),
+                "error": outcome.err(),
+            }));
+        }
+    }
+    Ok(serde_json::json!({
+        "kept": file,
+        "repo": repo.key,
+        "modes": okena_core::test_env::backend_choices(&stored.test_env),
+        "done": done,
+        "started": started,
+        "next": if done {
+            "Detection finished."
+        } else {
+            "Kept. Verify each mode with okena_test_env_start / okena_test_env_status / okena_test_env_stop, then propose again with done: true."
+        },
+    }))
 }
 
 #[cfg(test)]

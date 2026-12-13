@@ -343,6 +343,21 @@ pub struct AgentSessionState {
     /// since the last one ended. Written by the daemon's loop supervisor.
     #[serde(default, rename = "loop", skip_serializing_if = "Option::is_none")]
     pub looped: Option<crate::agent_loop::AgentLoop>,
+    /// The OpenSpec change this session works on, and its part in it. Seeded
+    /// by okena when it starts a spec or a ticket of one, filled in by the
+    /// agent through `okena_report_spec`. See `crate::spec_work`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spec: Option<crate::spec_work::SpecLink>,
+    /// The test environments started for this session's checkouts, one per
+    /// checkout and target (`docs/reference/test-environments.md`). Written
+    /// by the daemon; whether one's services run is read from the checkout.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub test_envs: Vec<crate::test_env::TestEnvRecord>,
+    /// How okena is finding this session's spec work, while it has no link
+    /// or has a suggestion waiting: running, a suggestion, nothing found, or
+    /// an automatic link that can still be undone. See `crate::spec_detect`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spec_detect: Option<crate::spec_detect::SpecDetection>,
 }
 
 /// A branch an agent session pushed.
@@ -437,6 +452,10 @@ pub enum AgentPurpose {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         item_label: Option<String>,
     },
+    /// Working out how a repository runs for testing, and proposing its
+    /// `test_env:` (`docs/reference/test-environments.md`). `repo` is
+    /// [`crate::test_env::repo_key`].
+    TestEnvDetect { repo: String },
 }
 
 impl AgentPurpose {

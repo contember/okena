@@ -89,6 +89,19 @@ describe("resumable", () => {
     expect(resumable(a, [a, b])).toBe(false);
   });
 
+  test("an OpenCode session okena named is always resumable", () => {
+    const opencode = (args: string[]) => ({ type: "Custom" as const, path: "/opt/homebrew/bin/opencode", args });
+    const a = project("a", {
+      custom_session: "g",
+      path: "/shared",
+      default_shell: opencode(["--session", "ses_d907ed477ffelCJALFVYoYh743", "--standalone"]),
+    });
+    const b = project("b", { custom_session: "g", path: "/shared" });
+    expect(resumable(a, [a, b])).toBe(true);
+    const unnamed = project("c", { custom_session: "g", path: "/shared", default_shell: opencode([]) });
+    expect(resumable(unnamed, [unnamed, b])).toBe(false);
+  });
+
   test("a plain shell or an agent okena cannot resume is not", () => {
     expect(resumable(project("a", { custom_session: "g" }), [])).toBe(false);
     const codex = project("a", { custom_session: "g", default_shell: { type: "Custom", path: "codex" } });

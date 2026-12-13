@@ -1,6 +1,7 @@
 #![cfg_attr(not(test), warn(clippy::unwrap_used, clippy::expect_used))]
 
 pub mod agent_activity;
+pub mod agent_studio;
 pub mod agent_loop;
 pub mod agent_harness;
 pub mod agent_model;
@@ -11,11 +12,13 @@ pub mod agents;
 pub mod ai_proxy;
 pub mod api;
 pub mod build_info;
+pub mod canvas;
 pub mod claude_remote;
 pub mod connections;
 pub mod context;
 pub mod diagnostic;
 pub mod doc_search;
+pub mod env_arg;
 pub mod extension;
 pub mod freeform;
 pub mod fs;
@@ -28,6 +31,7 @@ pub mod knowledge_order;
 pub mod latency_probe;
 pub mod library;
 pub mod machines;
+pub mod opencode;
 #[cfg(windows)]
 pub mod owner_only;
 pub mod process;
@@ -44,9 +48,13 @@ pub mod setup_file;
 pub mod shell;
 pub mod soft_close;
 pub mod spaces;
+pub mod spec_card;
+pub mod spec_detect;
+pub mod spec_work;
 pub mod specs;
 pub mod store_git;
 pub mod tasks;
+pub mod test_env;
 pub mod theme;
 pub mod timing;
 pub mod types;

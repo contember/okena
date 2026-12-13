@@ -13,7 +13,8 @@ identity used for resume.
 
 Claude Code ships a [bundled plugin](#claude-code-integration). Codex has a
 [SessionStart hook](../../integrations/codex/README.md) and an exact-ID resume
-adapter. The native `okena agent report <agent>` transport captures conversation
+adapter. OpenCode gets a [generated plugin](#opencode-integration) on every
+launch okena makes. The native `okena agent report <agent>` transport captures conversation
 identity on Windows, macOS and Linux; it does not depend on a Unix slave PTY.
 
 > The bundled **status** script still requires a POSIX shell and a writable
@@ -55,6 +56,19 @@ shown verbatim.
   The boxes read and write the window's hidden set, the same one a column's
   hide button writes, so the choice is per window and survives a restart. They
   are gone while one session is focused or a harness view covers the grid.
+- **Sidebar → Agents list, Active view** — see [The Active view](#the-active-view)
+  below: the same cards in one flat list, the agents that need you first.
+- **Card emphasis** — wherever agent cards and agent rows show in the sidebar
+  (both Agents views, sub-agent lines, agent rows in the Projects tree), how
+  strongly one is drawn follows its tier (`AgentTier::of`, below):
+  *needs you* — a full-strength status bar, a status-coloured wash and edge,
+  a bolder title; *working* — a clear bar and a light wash; *idle* (waiting,
+  done, stopped) — the whole card at half opacity with a faint bar and no
+  wash, back to full opacity under the pointer. The focused card is never
+  dimmed. The state label is secondary, coloured only when it asks for you.
+  Every colour is a theme colour with an alpha (`CardEmphasis` in
+  `okena-views-sidebar/src/agent_card.rs`), so light and dark themes rank the
+  same way.
 - **File finder (`Cmd+P`)** — also lists the active space's agent sessions,
   live then closed, most recently active first. Typing filters them by name,
   ticket keys and titles, goal, last reported status and project names; a
@@ -101,6 +115,40 @@ shown verbatim.
   on each pane header and tab, and a toast plus a count in the browser tab's
   title when an agent starts waiting on you while the page is connected. No
   desktop notification and no sound.
+
+### The Active view
+
+The Agents tab's view options (the `…` in the list header) choose **Grouped by
+project** (default) or **Active first**; `ToggleActiveAgents` (`Cmd+K Cmd+V`)
+flips between them. The choice is per window, kept in the window's layout
+(`WindowState::agent_list_view`), like its agent sort.
+
+The Active view is one flat list of the live agent sessions of the space
+showing — local, remote and devbox sessions alike, since they are all mirrored
+into the same workspace — in three sections:
+
+1. **Needs you** — needs input (a permission prompt, a question), ready for
+   review, blocked, or a state this build does not know.
+2. **Working** — busy.
+3. **Recent** — waiting (a turn ended without saying why), done, or stopped.
+
+Within a section, most recent activity (`ProjectData::last_activity_at`) first,
+never-active last, then by id so equal agents never swap. Idle agents last
+active more than a day ago are left out; a line at the foot counts them and
+**Show all** brings them back (until the sidebar restarts). An agent that needs
+you or is working is never left out, however old its last activity stamp.
+
+The cards are the grouped view's, plus how long ago the agent was last active;
+pins and sub-agent nesting do not apply. A click focuses the session exactly
+as in the grouped view. While the pointer is over the list the order is held —
+rows keep their places and sections, new ones are appended, gone ones drop —
+and it re-sorts when the pointer leaves; the cards restyle live meanwhile.
+`NextAgent` steps in the Active order while it is on.
+
+The ordering, the cutoff, the hold and the tier are pure functions in
+`okena-state/src/active_agents.rs`, unit-tested; the tier also drives card
+emphasis above. The view reads only what the desktop mirrors from the daemon
+(each session's resolved activity and stamp) and writes nothing the daemon owns.
 
 Agent status is **runtime-only** — it is never written to `workspace.json` and
 does not survive a restart. (The *agent session* below is the part that is
@@ -199,7 +247,9 @@ ESC ] 9001 ; st=<state> [ ; tid=<terminal-id> ] [ ; msg=<base64> ] [ ; lbl=<base
   trusted: `session_id` must be a canonical UUID, `agent` must be ≤64 chars of
   `[A-Za-z0-9._-]`, and `transcript_path` must be absolute and free of `..` and
   ≤4096 bytes. Anything else is dropped — a bad `transcript_path` alone doesn't
-  discard the session, a bad `agent` or `session_id` does.
+  discard the session, a bad `agent` or `session_id` does. The one other
+  `session_id` shape accepted is OpenCode's: `ses_` and 1–64 ASCII letters
+  and digits (`okena_core::agent_session::is_valid_session_id`).
 
 Everything on this sequence is **untrusted**. Any process that can write to a
 pane — including a `cat` of a hostile file, or a remote host over SSH — can emit
@@ -285,7 +335,8 @@ Okena remember which AI session a pane is running and bring it back after a
 restart:
 
 - **Captured** in-band from `OSC 9001` `lbl=` (see above), validated as a UUID,
-  and kept on the pane as a *sticky* record that survives `st=clear`.
+  (or, for OpenCode, as a `ses_` id) and kept on the pane as a *sticky* record
+  that survives `st=clear`.
 - **Persisted** in `workspace.json`: `project.agent_sessions` holds the current
   terminal attachment; `agent_session_history` retains conversation identities
   independently of terminals and projects, deduplicated by `(agent, session_id)`.
@@ -507,6 +558,51 @@ whole path observable from both ends:
   (changed=…, notify=…)`), including ignored/unknown/clear cases, so you can see
   what Okena received and decided. Raise the log filter to `debug` to see them.
 
+## OpenCode integration
+
+OpenCode (`opencode`, v2) has no hooks and no config flag, but loads plugins
+and reads extra config from `OPENCODE_CONFIG`, layered over the user's own.
+On every OpenCode launch okena makes (and every restart) with **Settings →
+Harness → Give launched agents okena's MCP server** on, it writes into the
+profile directory:
+
+- `agent-opencode.json` — okena's MCP server (`mcp.servers.okena`, `okena
+  mcp`) and the plugin below (`plugins`), in OpenCode's v2 config spelling;
+- `agent-opencode-plugin/` — a small status plugin (`index.js`,
+  `package.json`), rewritten each time with the path of this `okena` binary;
+
+and hands the config over as `@okena-env:OPENCODE_CONFIG=<path>` (see
+[configuration](configuration.md#agent-options)). Launches run with
+`--standalone`: OpenCode's shared background service ignores the launching
+process's environment, a private server inherits the pane's, so the MCP server
+and the plugin know their pane through `OKENA_TERMINAL_ID`.
+
+The plugin subscribes to OpenCode's event stream and runs `okena agent-event`
+for the root session (subagents run in child sessions, whose turns are not the
+pane's):
+
+| OpenCode event | Signal | State |
+|----------------|--------|-------|
+| `session.execution.started` | `turn-started` | working |
+| `permission.asked`, `form.created` (any session) | `needs-input` | needs input |
+| `permission.replied`, `form.replied`, `form.cancelled` | `tool` | working |
+| `session.execution.succeeded` / `failed` / `interrupted` | `turn-ended` | waiting |
+| `session.usage.updated` (kept, sent after the turn) | `usage {"cost_usd": n}` | the session's cost |
+
+A new root session (`session.created` without a parent, or the first turn of
+a resumed one) is reported with `okena agent report opencode`, a
+`SessionStart`-shaped event with its `ses_` id: that is the identity the
+`opencode` harness resumes with `opencode --session <id>`. The signals run one
+at a time, in order, each with a 10 s limit. Without the plugin (injection
+off, or a plugin that failed to load), the daemon reads OpenCode's permission
+prompt off the screen ("Permission required" with "Allow once" / "Always
+allow" / "Reject") and shows the session as needing input while it is there.
+
+Not supported for OpenCode: the usage bars and the AI account proxy (OpenCode
+bills through whichever provider it is configured with), skills and subagents
+loaded into the session (their paths go in the brief, as for Codex), and the
+OSC 9001 identity route for an `opencode` started by hand.
+
 ### Native conversation capture and other agents
 
 Install the [Codex hook](../../integrations/codex/README.md) or update the
@@ -525,7 +621,7 @@ replace the current attachment. Codex may deliver a new conversation's start
 only with its first prompt. Use `codex --no-daemon` with these hooks: a shared
 Codex server can otherwise run hooks with another client's pane environment.
 Automatic Codex recovery uses `codex resume --no-daemon <uuid>`. Claude uses
-`claude --resume <uuid>`. A direct program with no arguments or a recognized
+`claude --resume <uuid>`, OpenCode `opencode --session <ses_id>`. A direct program with no arguments or a recognized
 bare resume selector uses the latest reported ID. Direct programs with other
 options or prompts, and arbitrary wrapper scripts, keep their configured
 launch: recovery must not discard sandbox, permission, model or plugin flags.

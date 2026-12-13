@@ -10,7 +10,7 @@
 //! can stay runtime-only.
 //!
 //! The values arrive in-band from an **untrusted** byte stream (any process in
-//! the pane can emit the OSC), so [`is_uuid_like`] gates the `session_id` before
+//! the pane can emit the OSC), so [`is_valid_session_id`] gates the `session_id` before
 //! it is ever stored or handed to a resume command.
 
 use serde::{Deserialize, Serialize};
@@ -32,7 +32,7 @@ pub struct AgentSession {
     /// core change.
     pub agent: String,
     /// The agent's own session id (e.g. Claude Code / Codex `session_id`).
-    /// Always [`is_uuid_like`]-validated before construction here, since it is
+    /// Always [`is_valid_session_id`]-validated before construction here, since it is
     /// untrusted in-band data that may later be passed to a resume command.
     pub session_id: String,
     /// Absolute path to the session transcript, when the agent reported one.
@@ -96,7 +96,7 @@ impl<'de> Deserialize<'de> for AgentSessionHistory {
 pub const RESERVED_LABEL_KEYS: [&str; 3] = ["agent", "session_id", "transcript_path"];
 
 /// Bounds on the two free-form session fields. `session_id` needs none — it is
-/// UUID-shaped by [`is_uuid_like`] — but `agent` and `transcript_path` are
+/// shaped by [`is_valid_session_id`] — but `agent` and `transcript_path` are
 /// arbitrary in-band strings that get **persisted to `workspace.json`**, so
 /// without a bound one pane can rewrite the user's state file with megabytes of
 /// chosen bytes on every autosave. These reject rather than truncate: a cut
@@ -132,7 +132,7 @@ impl AgentSession {
     /// the pane didn't report one.
     ///
     /// Requires both `agent` (without it we don't know which harness could
-    /// resume) and a [`is_uuid_like`] `session_id`. Takes the map **before**
+    /// resume) and a [`is_valid_session_id`] `session_id`. Takes the map **before**
     /// [`crate::agent_status::AgentStatus::new_clamped`] bounds it: that clamp
     /// keeps only the lowest [`MAX_LABELS`](crate::agent_status::MAX_LABELS)
     /// keys and truncates values, either of which would silently drop or
@@ -142,7 +142,7 @@ impl AgentSession {
     pub fn from_labels(labels: &std::collections::BTreeMap<String, String>) -> Option<Self> {
         let agent = labels.get("agent")?;
         let session_id = labels.get("session_id")?;
-        if !is_valid_agent_id(agent) || !is_uuid_like(session_id) {
+        if !is_valid_agent_id(agent) || !is_valid_session_id(session_id) {
             return None;
         }
         Some(Self {
@@ -171,12 +171,35 @@ impl AgentSession {
     /// so that a file already poisoned by an older build gets pruned on load.
     pub fn is_valid(&self) -> bool {
         is_valid_agent_id(&self.agent)
-            && is_uuid_like(&self.session_id)
+            && is_valid_session_id(&self.session_id)
             && self
                 .transcript_path
                 .as_deref()
                 .is_none_or(is_valid_transcript_path)
     }
+}
+
+/// Longest OpenCode session id accepted after its `ses_` prefix. Real ids
+/// carry 26 characters there.
+const MAX_OPENCODE_SESSION_SUFFIX: usize = 64;
+
+/// Whether `s` is a session id okena stores and hands to a resume command: a
+/// canonical UUID (Claude Code, Codex), or an OpenCode id — `ses_` followed by
+/// ASCII letters and digits only (`ses_d907ed477ffelCJALFVYoYh743`).
+///
+/// Both shapes are shell-neutral by construction, which is what lets either
+/// reach a resume argv.
+pub fn is_valid_session_id(s: &str) -> bool {
+    is_uuid_like(s) || is_opencode_session_id(s)
+}
+
+/// An OpenCode session id: `ses_` and 1–64 ASCII alphanumerics.
+pub fn is_opencode_session_id(s: &str) -> bool {
+    s.strip_prefix("ses_").is_some_and(|rest| {
+        !rest.is_empty()
+            && rest.len() <= MAX_OPENCODE_SESSION_SUFFIX
+            && rest.bytes().all(|b| b.is_ascii_alphanumeric())
+    })
 }
 
 /// Conservative check that `s` is a canonical UUID (`8-4-4-4-12` lowercase- or
@@ -251,6 +274,42 @@ mod tests {
         let round_trip: AgentSessionHistory =
             serde_json::from_str(&serde_json::to_string(&history).unwrap()).unwrap();
         assert_eq!(history, round_trip);
+    }
+
+    #[test]
+    fn opencode_session_ids_are_valid_session_ids() {
+        assert!(is_valid_session_id("ses_d907ed477ffelCJALFVYoYh743"));
+        assert!(is_valid_session_id("3b9c1f2a-4d5e-6f70-8a9b-0c1d2e3f4a5b"));
+        for bad in [
+            "ses_",
+            "ses",
+            "ses_abc def",
+            "ses_$(rm -rf ~)",
+            "ses_abc;ls",
+            "ses_abc-def",
+            "SES_abc",
+            "xses_abc",
+            "--last",
+        ] {
+            assert!(!is_valid_session_id(bad), "{bad}");
+        }
+        assert!(!is_valid_session_id(&format!("ses_{}", "a".repeat(65))));
+        assert!(is_valid_session_id(&format!("ses_{}", "a".repeat(64))));
+    }
+
+    #[test]
+    fn an_opencode_session_is_captured_and_survives_a_reload() {
+        let s = AgentSession::from_labels(&labels(&[
+            ("agent", "opencode"),
+            ("session_id", "ses_d907ed477ffelCJALFVYoYh743"),
+        ]))
+        .expect("opencode session");
+        assert!(s.is_valid());
+        let mut history = AgentSessionHistory::default();
+        assert!(history.record(s));
+        let json = serde_json::to_string(&history).unwrap();
+        let back: AgentSessionHistory = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.sessions().len(), 1);
     }
 
     #[test]

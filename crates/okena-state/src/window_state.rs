@@ -64,6 +64,36 @@ impl AgentSortMode {
     }
 }
 
+/// How the sidebar's Agents list is laid out in a window.
+///
+/// `ByProject` groups agents under the repo they work in, pinned ones first:
+/// the hand-arranged view. `Active` is one flat list across every project,
+/// the agents that need you first, then the busy ones, then the quiet ones,
+/// with long-quiet ones left out — see [`crate::active_agents`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentListView {
+    /// Grouped under each agent's project. Default.
+    #[default]
+    ByProject,
+    /// One flat list, ordered by what needs you.
+    Active,
+}
+
+impl AgentListView {
+    /// Return the other view.
+    pub fn toggled(self) -> Self {
+        match self {
+            AgentListView::ByProject => AgentListView::Active,
+            AgentListView::Active => AgentListView::ByProject,
+        }
+    }
+
+    pub fn is_active(self) -> bool {
+        matches!(self, AgentListView::Active)
+    }
+}
+
 impl ProjectSortMode {
     /// Return the other mode.
     pub fn toggled(self) -> Self {
@@ -332,6 +362,14 @@ pub struct WindowState {
         deserialize_with = "lenient_harness_section"
     )]
     pub harness_section: Option<okena_core::harness::HarnessSection>,
+    /// How the sidebar's Agents list is laid out in this window: grouped by
+    /// project, or the flat Active view.
+    #[serde(default, skip_serializing_if = "is_default_agent_list_view")]
+    pub agent_list_view: AgentListView,
+}
+
+fn is_default_agent_list_view(view: &AgentListView) -> bool {
+    *view == AgentListView::default()
 }
 
 fn default_true() -> bool {
@@ -380,6 +418,7 @@ impl Default for WindowState {
             canvas_positions: HashMap::new(),
             canvas_viewport: None,
             harness_section: None,
+            agent_list_view: AgentListView::default(),
         }
     }
 }
@@ -553,6 +592,7 @@ mod tests {
             canvas_positions: HashMap::new(),
             canvas_viewport: None,
             harness_section: None,
+            agent_list_view: AgentListView::Active,
         };
 
         let json = serde_json::to_string(&original).unwrap();
@@ -568,6 +608,7 @@ mod tests {
         assert_eq!(reloaded.agents_show_info, original.agents_show_info);
         assert_eq!(reloaded.projects_show_info, original.projects_show_info);
         assert_eq!(reloaded.projects_show_agents, original.projects_show_agents);
+        assert_eq!(reloaded.agent_list_view, AgentListView::Active);
         assert_eq!(
             reloaded.show_attention_section,
             original.show_attention_section
@@ -586,6 +627,20 @@ mod tests {
     fn missing_sidebar_open_deserializes_as_unset() {
         let s: WindowState = serde_json::from_str("{}").unwrap();
         assert_eq!(s.sidebar_open, None);
+    }
+
+    #[test]
+    fn agent_list_view_defaults_to_by_project_and_is_omitted_then() {
+        let s: WindowState = serde_json::from_str("{}").unwrap();
+        assert_eq!(s.agent_list_view, AgentListView::ByProject);
+        let json = serde_json::to_value(WindowState::default()).unwrap();
+        assert!(json.get("agent_list_view").is_none());
+        let active = WindowState {
+            agent_list_view: AgentListView::Active,
+            ..Default::default()
+        };
+        let json = serde_json::to_value(&active).unwrap();
+        assert_eq!(json["agent_list_view"], "active");
     }
 
     #[test]

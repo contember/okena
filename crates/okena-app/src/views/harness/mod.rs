@@ -23,6 +23,7 @@ mod markdown;
 mod new_task_form;
 mod roots_page;
 mod sections;
+mod spec_task;
 mod store_git;
 pub(crate) mod task_filter;
 mod task_tree;
@@ -116,6 +117,8 @@ pub(crate) struct TasksState {
     pub(crate) new_task_open: bool,
     pub(crate) new_task_title: Entity<SimpleInputState>,
     pub(crate) new_task_body: BriefInput,
+    /// Sources for a task started through OpenSpec: pasted links and notes.
+    pub(crate) new_task_sources: BriefInput,
     /// Open "Start work" dialog, if any.
     pub(crate) start_form: Option<StartWorkForm>,
     /// Starts waiting their turn.
@@ -364,6 +367,8 @@ impl HarnessPane {
         let new_task_title =
             cx.new(|cx| SimpleInputState::new(cx).placeholder("What needs doing?"));
         let new_task_body = BriefInput::new("What it covers, and what finishing it means");
+        let new_task_sources =
+            BriefInput::new("Links (Granola, Slack, Notion, Linear), one per line, or pasted notes");
         let task_search = cx.new(|cx| SimpleInputState::new(cx).placeholder("Search tasks"));
         // Rows narrow as you type: the loaded tasks are all there is to search.
         cx.subscribe(
@@ -422,6 +427,7 @@ impl HarnessPane {
                 new_task_open: false,
                 new_task_title,
                 new_task_body,
+                new_task_sources,
                 start_form: None,
                 queued_starts: Vec::new(),
                 strategy: std::collections::HashMap::new(),

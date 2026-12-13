@@ -189,11 +189,16 @@ pub struct AgentOptions {
     pub copilot: CopilotOptions,
     #[serde(default, skip_serializing_if = "CodexOptions::is_unset")]
     pub codex: CodexOptions,
+    #[serde(default, skip_serializing_if = "OpenCodeOptions::is_unset")]
+    pub opencode: OpenCodeOptions,
 }
 
 impl AgentOptions {
     pub fn is_unset(&self) -> bool {
-        self.claude.is_unset() && self.copilot.is_unset() && self.codex.is_unset()
+        self.claude.is_unset()
+            && self.copilot.is_unset()
+            && self.codex.is_unset()
+            && self.opencode.is_unset()
     }
 }
 
@@ -362,6 +367,28 @@ pub struct CodexOptions {
 }
 
 impl CodexOptions {
+    pub fn is_unset(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+/// OpenCode (`opencode`) launch options.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OpenCodeOptions {
+    /// `--auto`: approve every permission its config does not deny.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub auto_approve: bool,
+    /// The model a launch runs on when neither its brief's template nor the
+    /// person's pick names one, as `provider/model`. Unset leaves it to
+    /// OpenCode's own config. Handed over through `OPENCODE_CONFIG_CONTENT`:
+    /// OpenCode's TUI has no model flag.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub extra_args: Vec<String>,
+}
+
+impl OpenCodeOptions {
     pub fn is_unset(&self) -> bool {
         *self == Self::default()
     }
@@ -913,6 +940,50 @@ impl SecretsSettings {
     }
 }
 
+/// Where this machine's test environments are reached.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TestEnvSettings {
+    /// The host a person's browser reaches this machine at, in links
+    /// (`{{host}}`): `devbox-<name>-code` on a devbox. Unset: `localhost`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host: Option<String>,
+    /// The address dev servers are told to listen on (`{{bind_host}}`).
+    /// Unset: `127.0.0.1`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bind_host: Option<String>,
+    /// The ports test environments are given. Unset: 47000-49999 when
+    /// `worktree_ports` holds it (clear of the ports repositories hand out
+    /// per worktree from its bottom), else the top quarter of
+    /// `worktree_ports` (`okena_core::test_env::test_env_ports`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ports: Option<okena_core::worktree_setup::PortRange>,
+}
+
+impl TestEnvSettings {
+    /// Left out of `settings.json` while nothing is set.
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+
+    pub fn host(&self) -> String {
+        self.host
+            .as_deref()
+            .map(str::trim)
+            .filter(|h| !h.is_empty())
+            .unwrap_or("localhost")
+            .to_string()
+    }
+
+    pub fn bind_host(&self) -> String {
+        self.bind_host
+            .as_deref()
+            .map(str::trim)
+            .filter(|h| !h.is_empty())
+            .unwrap_or("127.0.0.1")
+            .to_string()
+    }
+}
+
 /// App settings (persisted separately from workspace)
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct AppSettings {
@@ -1215,6 +1286,11 @@ pub struct AppSettings {
     #[serde(default, skip_serializing_if = "SecretsSettings::is_default")]
     pub secrets: SecretsSettings,
 
+    /// Where this machine's test environments are reached
+    /// (`docs/reference/test-environments.md`). Per machine.
+    #[serde(default, skip_serializing_if = "TestEnvSettings::is_default")]
+    pub test_env: TestEnvSettings,
+
     /// Engineering-harness defaults (agent session root).
     #[serde(default)]
     pub harness: HarnessConfig,
@@ -1441,6 +1517,7 @@ impl Default for AppSettings {
             github_enterprise_hosts: Vec::new(),
             worktree_ports: Default::default(),
             secrets: SecretsSettings::default(),
+            test_env: TestEnvSettings::default(),
             gh_path: None,
             automations: Default::default(),
             machines: Default::default(),
@@ -2901,8 +2978,12 @@ mod tests {
         h.agents.copilot.tool_permissions = Some(CopilotToolPermissions::AllowAll);
         h.agents.codex.approvals = Some(CodexApprovals::Auto);
         h.agents.codex.extra_args = vec!["--search".into()];
+        h.agents.opencode.auto_approve = true;
+        h.agents.opencode.model = Some("anthropic/claude-sonnet-4-5".into());
         let json = serde_json::to_value(&h).unwrap();
         assert_eq!(json["agents"]["claude"]["permission_mode"], "acceptEdits");
+        assert_eq!(json["agents"]["opencode"]["auto_approve"], true);
+        assert_eq!(json["agents"]["opencode"]["model"], "anthropic/claude-sonnet-4-5");
         // Only what is set is written.
         assert!(json["agents"]["copilot"].get("mode").is_none(), "{json}");
         let back: HarnessConfig = serde_json::from_value(json).unwrap();

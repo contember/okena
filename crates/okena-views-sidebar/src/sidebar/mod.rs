@@ -7,6 +7,7 @@
 //! - Folder color customization
 //! - Organizing projects into collapsible folders
 
+mod active_agents_view;
 mod agents_section;
 mod bulk;
 mod cursor;
@@ -325,6 +326,13 @@ pub struct Sidebar {
     /// right-clicked.
     pub(super) agent_menu: Option<(String, Point<Pixels>)>,
     pub(super) overflow_button_bounds: Bounds<Pixels>,
+    /// The Active agents view's rows as last drawn, `(tier, project id)`.
+    /// Held while the pointer is over the list (`activity_pointer_inside`) so
+    /// rows don't move under a click; see `active_agents::hold_order`.
+    pub(crate) active_agents_order: Vec<(okena_workspace::state::active_agents::AgentTier, String)>,
+    /// Whether the Active view also shows agents quiet for longer than the
+    /// idle cutoff. A passing look, so not persisted.
+    pub(crate) active_agents_show_all: bool,
 }
 
 impl Sidebar {
@@ -387,10 +395,19 @@ impl Sidebar {
         // the sidebar shows those stats, poll at the same cadence so headers
         // and connection rows stay fresh; otherwise this loop is a no-op.
         cx.spawn(async move |this: WeakEntity<Sidebar>, cx| {
+            let mut ticks: u32 = 0;
             loop {
                 smol::Timer::after(std::time::Duration::from_secs(2)).await;
+                ticks = ticks.wrapping_add(1);
                 let result = this.update(cx, |this, cx| {
-                    if this.sidebar_settings(cx).host_stats.is_on() {
+                    // The Active agents view says "5 min ago" and drops agents
+                    // that pass the idle cutoff: redraw it twice a minute.
+                    let active_view = this.list == SidebarList::Agents
+                        && !this.show_closed_agents
+                        && this.agent_list_view(cx).is_active();
+                    if this.sidebar_settings(cx).host_stats.is_on()
+                        || (active_view && ticks.is_multiple_of(15))
+                    {
                         cx.notify();
                     }
                 });
@@ -445,6 +462,8 @@ impl Sidebar {
             space_menu: None,
             agent_menu: None,
             overflow_button_bounds: Bounds::default(),
+            active_agents_order: Vec::new(),
+            active_agents_show_all: false,
         }
     }
 

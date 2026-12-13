@@ -45,6 +45,8 @@ okena-ai = { path = "../okena-ai" }
 tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "macros", "signal", "test-util", "process", "io-util"] }
 parking_lot = "0.12"
 serde = { version = "1.0", features = ["derive"] }
+# Detected test environments are kept, and written into okena.yaml, as YAML.
+serde_yaml_ng = "0.10"
 serde_json = "1.0"
 log = "0.4"
 # PTY event channel type (`PtyEvent` receiver) shared with `okena-terminal`.

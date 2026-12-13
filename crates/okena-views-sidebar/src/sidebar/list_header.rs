@@ -592,6 +592,36 @@ impl Sidebar {
                 }
             }
             SidebarList::Agents => {
+                // The Active view orders itself (what needs you first), so the
+                // sort choices below apply only to the grouped view.
+                let active_view = self.agent_list_view(cx).is_active();
+                panel = panel
+                    .child(self.menu_toggle(
+                        "agent-view-active",
+                        "Active first",
+                        active_view,
+                        "icons/bell.svg",
+                        move |this, cx| {
+                            this.set_agent_list_view(
+                                okena_workspace::state::AgentListView::Active,
+                                cx,
+                            );
+                        },
+                        cx,
+                    ))
+                    .child(self.menu_toggle(
+                        "agent-view-by-project",
+                        "Grouped by project",
+                        !active_view,
+                        "icons/folder.svg",
+                        move |this, cx| {
+                            this.set_agent_list_view(
+                                okena_workspace::state::AgentListView::ByProject,
+                                cx,
+                            );
+                        },
+                        cx,
+                    ));
                 let by_activity = self
                     .workspace
                     .read(cx)
@@ -601,8 +631,11 @@ impl Sidebar {
                     .unwrap_or_default()
                     .is_activity();
                 let showing_info = self.workspace.read(cx).agents_show_info(window_id);
+                if !active_view {
+                    panel = panel.child(okena_ui::menu::menu_separator(&t));
+                }
                 panel = panel
-                    .child(self.menu_toggle(
+                    .when(!active_view, |p| p.child(self.menu_toggle(
                         "agent-order-activity",
                         "By activity",
                         by_activity,
@@ -617,8 +650,8 @@ impl Sidebar {
                             });
                         },
                         cx,
-                    ))
-                    .child(self.menu_toggle(
+                    )))
+                    .when(!active_view, |p| p.child(self.menu_toggle(
                         "agent-order-name",
                         "By name",
                         !by_activity,
@@ -633,7 +666,7 @@ impl Sidebar {
                             });
                         },
                         cx,
-                    ))
+                    )))
                     .child(okena_ui::menu::menu_separator(&t))
                     .child(self.menu_toggle(
                         "agent-show-info",

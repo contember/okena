@@ -79,6 +79,12 @@ daemon owns them and a space is a view onto its projects, not a lifecycle.
 A space's dot is marked while one of its live agent sessions is waiting on you,
 so a space you are not looking at can still ask for you.
 
+The Agents list's **Active** view ([agent-status.md](agent-status.md#the-active-view))
+follows the same rule: it lists the space showing, not every space. An agent
+elsewhere that needs you shows as the marked dot, and a click on the dot is the
+way there. Listing other spaces' agents in it would mean a click that first
+switches space — a daemon round-trip — before it can focus anything.
+
 Any folder filter is cleared on a switch: a folder belongs to one space, and a
 filter pointing at another space's folder would leave the list empty with no
 visible reason why.

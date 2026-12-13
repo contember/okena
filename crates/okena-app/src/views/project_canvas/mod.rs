@@ -29,30 +29,11 @@ use std::time::Duration;
 const POLL: Duration = Duration::from_secs(3);
 /// How long a pan or zoom has to settle before the view is saved.
 const SAVE_VIEW_AFTER: Duration = Duration::from_millis(600);
-/// How far the pointer moves before a press on a card is a drag, not a click.
-const DRAG_THRESHOLD: f32 = 3.0;
-
 /// Each card's client id and origin, in canvas units.
 type CardOrigins = Vec<(String, (f32, f32))>;
 
-/// What the pointer is doing with the canvas.
-enum Drag {
-    None,
-    /// Moving the whole canvas.
-    Pan {
-        from: (f32, f32),
-        start: View,
-    },
-    /// Moving one card. `at` is where it is now, in canvas units.
-    Card {
-        project: String,
-        from: (f32, f32),
-        start: (f32, f32),
-        at: (f32, f32),
-        moved: bool,
-        shift: bool,
-    },
-}
+/// What the pointer is doing with the canvas; a card is a project's client id.
+type Drag = crate::views::canvas_kit::Drag<String>;
 
 pub struct ProjectCanvas {
     client: RemoteActionClient,
@@ -260,15 +241,7 @@ impl ProjectCanvas {
             .collect();
         let auto = model::auto_layout(&heights, &edges);
         let saved = self.workspace.read(cx).canvas_positions(self.window_id);
-        let dragged = match &self.drag {
-            Drag::Card {
-                project,
-                at,
-                moved: true,
-                ..
-            } => Some((project.as_str(), *at)),
-            _ => None,
-        };
+        let dragged = self.drag.dragged().map(|(p, at)| (p.as_str(), at));
         let cards = self
             .projects
             .iter()
@@ -319,20 +292,12 @@ impl ProjectCanvas {
     }
 
     fn scroll(&mut self, event: &ScrollEvent, cx: &mut Context<Self>) {
-        let delta = event.delta.pixel_delta(px(17.0));
-        let (dx, dy) = (f32::from(delta.x), f32::from(delta.y));
         let view = self.view.unwrap_or_default();
-        let next = if event.modifiers.platform || event.modifiers.control {
-            let factor = (1.0 + dy * 0.01).clamp(0.5, 2.0);
-            view.zoomed_at(factor, self.local(event.position))
-        } else {
-            View {
-                x: view.x + dx,
-                y: view.y + dy,
-                ..view
-            }
-        };
-        self.view = Some(next);
+        self.view = Some(crate::views::canvas_kit::scrolled(
+            view,
+            event,
+            self.local(event.position),
+        ));
         self.schedule_save_view(cx);
         cx.notify();
     }
@@ -367,10 +332,7 @@ impl ProjectCanvas {
             self.selected.clear();
             cx.notify();
         }
-        self.drag = Drag::Pan {
-            from: self.local(position),
-            start: self.view.unwrap_or_default(),
-        };
+        self.drag = Drag::pan(self.local(position), self.view.unwrap_or_default());
     }
 
     fn card_down(
@@ -380,57 +342,22 @@ impl ProjectCanvas {
         position: Point<Pixels>,
         shift: bool,
     ) {
-        self.drag = Drag::Card {
-            project,
-            from: self.local(position),
-            start: origin,
-            at: origin,
-            moved: false,
-            shift,
-        };
+        self.drag = Drag::card(project, self.local(position), origin, shift);
     }
 
     fn drag_to(&mut self, position: Point<Pixels>, cx: &mut Context<Self>) {
         let now = self.local(position);
-        let zoom = self.view.map_or(1.0, |v| v.zoom);
-        match &mut self.drag {
-            Drag::None => {}
-            Drag::Pan { from, start } => {
-                self.view = Some(View {
-                    x: start.x + now.0 - from.0,
-                    y: start.y + now.1 - from.1,
-                    zoom: start.zoom,
-                });
-                cx.notify();
-            }
-            Drag::Card {
-                from,
-                start,
-                at,
-                moved,
-                ..
-            } => {
-                let (dx, dy) = (now.0 - from.0, now.1 - from.1);
-                if !*moved && dx.abs().max(dy.abs()) < DRAG_THRESHOLD {
-                    return;
-                }
-                *moved = true;
-                *at = (start.0 + dx / zoom, start.1 + dy / zoom);
-                cx.notify();
-            }
+        if self.drag.move_to(now, &mut self.view) {
+            cx.notify();
         }
     }
 
     fn end_drag(&mut self, cx: &mut Context<Self>) {
-        match std::mem::replace(&mut self.drag, Drag::None) {
-            Drag::None => return,
-            Drag::Pan { .. } => self.schedule_save_view(cx),
-            Drag::Card {
-                project,
-                at,
-                moved: true,
-                ..
-            } => {
+        use crate::views::canvas_kit::DragEnd;
+        match self.drag.end() {
+            DragEnd::Nothing => return,
+            DragEnd::Panned => self.schedule_save_view(cx),
+            DragEnd::Moved { key: project, at } => {
                 let window_id = self.window_id;
                 self.workspace.update(cx, |ws, cx| {
                     ws.set_canvas_position(
@@ -443,7 +370,10 @@ impl ProjectCanvas {
             }
             // A press that did not move is a click: select the card, or add
             // it to the selection with shift.
-            Drag::Card { project, shift, .. } => {
+            DragEnd::Clicked {
+                key: project,
+                shift,
+            } => {
                 if shift {
                     if !self.selected.remove(&project) {
                         self.selected.insert(project);

@@ -15,7 +15,7 @@
 //! not prescriptive of where they live.
 
 use crate::window_id::WindowId;
-use crate::window_state::{AgentSortMode, ProjectSortMode, WindowBounds, WindowState};
+use crate::window_state::{AgentListView, AgentSortMode, ProjectSortMode, WindowBounds, WindowState};
 use crate::workspace_data::WorkspaceData;
 
 impl WorkspaceData {
@@ -363,6 +363,17 @@ impl WorkspaceData {
         Some(w.agent_sort_mode)
     }
 
+    /// Set how the targeted window lays out its Agents list. `None` for an
+    /// unknown extra, or when it already showed that view.
+    pub fn set_agent_list_view(&mut self, id: WindowId, view: AgentListView) -> Option<()> {
+        let w = self.window_mut(id)?;
+        if w.agent_list_view == view {
+            return None;
+        }
+        w.agent_list_view = view;
+        Some(())
+    }
+
     /// Record which harness view the targeted window shows. `None` for an
     /// unknown extra, or when it already showed that one — so re-selecting a
     /// view does not rewrite the layout file.
@@ -579,7 +590,7 @@ impl WorkspaceData {
 #[cfg(test)]
 mod agents_overview_tests {
     use crate::window_id::WindowId;
-    use crate::window_state::AgentSortMode;
+    use crate::window_state::{AgentListView, AgentSortMode};
     use crate::workspace_data::WorkspaceData;
 
     #[test]
@@ -647,6 +658,17 @@ mod agents_overview_tests {
             data.set_harness_section(ghost, Some(HarnessSection::Tasks))
                 .is_none()
         );
+    }
+
+    #[test]
+    fn agent_list_view_is_set_per_window_and_only_on_change() {
+        let mut data = WorkspaceData::empty();
+        assert_eq!(data.main_window.agent_list_view, AgentListView::ByProject);
+        assert!(data.set_agent_list_view(WindowId::Main, AgentListView::Active).is_some());
+        assert_eq!(data.main_window.agent_list_view, AgentListView::Active);
+        assert!(data.set_agent_list_view(WindowId::Main, AgentListView::Active).is_none());
+        let ghost = WindowId::Extra(uuid::Uuid::new_v4());
+        assert!(data.set_agent_list_view(ghost, AgentListView::Active).is_none());
     }
 
     #[test]

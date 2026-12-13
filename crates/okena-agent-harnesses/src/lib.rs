@@ -117,7 +117,55 @@ impl AgentHarness for CodexHarness {
     }
 }
 
-/// Both agents report a root SessionStart when starting/resuming a conversation
+/// OpenCode (`opencode` CLI). Agent id `"opencode"`.
+///
+/// Its session ids are not UUIDs but `ses_…`
+/// ([`okena_core::agent_session::is_opencode_session_id`]). okena's generated
+/// OpenCode plugin reports a root session through `okena agent report
+/// opencode` with a `SessionStart`-shaped event, so the same
+/// [`session_start`] rule applies: only a root session switches the
+/// attachment.
+pub struct OpenCodeHarness;
+
+impl AgentHarness for OpenCodeHarness {
+    fn id(&self) -> &str {
+        "opencode"
+    }
+
+    fn can_rewrite_resume_args(&self, args: &[String]) -> bool {
+        let is_session = |id: &String| okena_core::agent_session::is_opencode_session_id(id);
+        match args {
+            [] => true,
+            [flag] => matches!(flag.as_str(), "--continue" | "-c"),
+            [flag, id] => matches!(flag.as_str(), "--session" | "-s") && is_session(id),
+            _ => false,
+        }
+    }
+
+    fn resume_command(&self, session_id: &str, _cwd: &Path) -> Option<Vec<String>> {
+        // `--session <id>` continues that exact session. OpenCode scopes no
+        // lookup by directory for an explicit id, so cwd needs nothing. The id
+        // is validated upstream and shell-neutral by construction.
+        if !okena_core::agent_session::is_opencode_session_id(session_id) {
+            return None;
+        }
+        Some(vec![
+            "opencode".into(),
+            "--session".into(),
+            session_id.into(),
+        ])
+    }
+
+    fn session_from_hook(
+        &self,
+        event: &serde_json::Value,
+    ) -> Option<okena_core::agent_session::AgentSession> {
+        session_start(self.id(), event)
+            .filter(|s| okena_core::agent_session::is_opencode_session_id(&s.session_id))
+    }
+}
+
+/// Every agent reports a root SessionStart when starting/resuming a conversation
 /// or after /new or /clear. Only this event can switch the attachment: a late
 /// SessionEnd from the previous conversation must not switch it back. Claude
 /// tool hooks can run in subagents carrying the parent's terminal environment.
@@ -148,6 +196,7 @@ pub fn build_registry() -> AgentHarnessRegistry {
     let mut registry = AgentHarnessRegistry::new();
     registry.register(Arc::new(ClaudeHarness));
     registry.register(Arc::new(CodexHarness));
+    registry.register(Arc::new(OpenCodeHarness));
     registry
 }
 
@@ -240,11 +289,58 @@ mod tests {
         }
     }
 
+    const SES: &str = "ses_d907ed477ffelCJALFVYoYh743";
+
+    #[test]
+    fn opencode_resumes_the_exact_session() {
+        assert_eq!(OpenCodeHarness.id(), "opencode");
+        assert_eq!(
+            OpenCodeHarness.resume_command(SES, Path::new("/proj")),
+            Some(vec!["opencode".into(), "--session".into(), SES.into()])
+        );
+        // A UUID is no OpenCode session.
+        assert_eq!(OpenCodeHarness.resume_command(UUID, Path::new("/p")), None);
+        let session = okena_core::agent_session::AgentSession {
+            agent: "opencode".into(),
+            session_id: SES.into(),
+            transcript_path: None,
+        };
+        assert!(session.is_valid());
+    }
+
+    #[test]
+    fn opencode_takes_only_a_root_session_start_with_its_own_id() {
+        let start = serde_json::json!({"hook_event_name":"SessionStart","session_id":SES});
+        let session = OpenCodeHarness.session_from_hook(&start).expect("root");
+        assert_eq!(session.agent, "opencode");
+        assert_eq!(session.session_id, SES);
+        for event in [
+            serde_json::json!({"hook_event_name":"SessionStart","session_id":UUID}),
+            serde_json::json!({"hook_event_name":"SessionStart","session_id":SES,"agent_id":"ses_child"}),
+            serde_json::json!({"hook_event_name":"SessionEnd","session_id":SES}),
+            serde_json::json!({"hook_event_name":"SessionStart","session_id":"ses_a;b"}),
+        ] {
+            assert!(OpenCodeHarness.session_from_hook(&event).is_none(), "{event}");
+        }
+    }
+
+    #[test]
+    fn opencode_rewrites_only_bare_session_selectors() {
+        let s = |v: &[&str]| v.iter().map(|a| a.to_string()).collect::<Vec<_>>();
+        assert!(OpenCodeHarness.can_rewrite_resume_args(&[]));
+        assert!(OpenCodeHarness.can_rewrite_resume_args(&s(&["--continue"])));
+        assert!(OpenCodeHarness.can_rewrite_resume_args(&s(&["-s", SES])));
+        assert!(!OpenCodeHarness.can_rewrite_resume_args(&s(&["--auto"])));
+        assert!(!OpenCodeHarness.can_rewrite_resume_args(&s(&["--session", "x y"])));
+        assert!(!OpenCodeHarness.can_rewrite_resume_args(&s(&["--prompt", "hi"])));
+    }
+
     #[test]
     fn the_registry_resolves_every_built_in_id() {
         let registry = build_registry();
         assert!(registry.get("claude-code").is_some());
         assert!(registry.get("codex").is_some());
+        assert!(registry.get("opencode").is_some());
         assert!(registry.get("nope").is_none());
     }
 }

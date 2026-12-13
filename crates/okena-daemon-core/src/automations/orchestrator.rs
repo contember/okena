@@ -538,6 +538,8 @@ impl Engine {
             "closed": p.closed_at.is_some(),
             "started_by": p.started_by,
             "orchestrator": self.is_orchestrator(&p.id),
+            // The OpenSpec change it works on, as okena or the agent said.
+            "spec": agent.and_then(|a| a.spec.clone()),
         })
     }
 

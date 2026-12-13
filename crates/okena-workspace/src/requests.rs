@@ -127,6 +127,8 @@ pub enum ProjectOverlayKind {
     StatusPicker {
         position: gpui::Point<gpui::Pixels>,
     },
+    /// The Start a test environment dialog of an agent session.
+    TestEnvStart,
 }
 
 /// Folder-scoped overlay request. Carries a `folder_id` once;
@@ -197,6 +199,13 @@ pub enum OverlayRequest {
     NewAgentDialog(Box<NewAgentPrefill>),
     /// The agent launcher: pick where, and start.
     AgentLauncher,
+    /// The agent studio for a session: a canvas of everything related to it.
+    /// With `for_change`, centred on the session that drives the session's
+    /// OpenSpec change instead, so every agent on it is around the middle.
+    AgentStudio {
+        project_id: String,
+        for_change: bool,
+    },
     /// Offer to remove a worktree, through the close-worktree dialog.
     CloseWorktree {
         project_id: String,

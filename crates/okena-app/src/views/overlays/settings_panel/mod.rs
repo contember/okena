@@ -125,6 +125,8 @@ pub struct SettingsPanel {
     pub(super) harness_claude_extra_args_input: Entity<SimpleInputState>,
     pub(super) harness_copilot_extra_args_input: Entity<SimpleInputState>,
     pub(super) harness_codex_extra_args_input: Entity<SimpleInputState>,
+    pub(super) harness_opencode_extra_args_input: Entity<SimpleInputState>,
+    pub(super) harness_opencode_model_input: Entity<SimpleInputState>,
     pub(super) harness_agent_mcp_args_input: Entity<SimpleInputState>,
     // File opener input
     pub(super) file_opener_input: Entity<SimpleInputState>,
@@ -1012,6 +1014,21 @@ impl SettingsPanel {
             extra_args_input("copilot", &agents.copilot.extra_args, "--no-ask-user", cx);
         let harness_codex_extra_args_input =
             extra_args_input("codex", &agents.codex.extra_args, "--search", cx);
+        let harness_opencode_extra_args_input =
+            extra_args_input("opencode", &agents.opencode.extra_args, "--continue", cx);
+        let harness_opencode_model_input = cx.new(|cx| {
+            SimpleInputState::new(cx)
+                .placeholder("provider/model, e.g. anthropic/claude-sonnet-4-5")
+                .default_value(agents.opencode.model.clone().unwrap_or_default())
+        });
+        cx.subscribe(
+            &harness_opencode_model_input,
+            |_this, entity, _: &InputChangedEvent, cx| {
+                let val = entity.read(cx).value().to_string();
+                settings_entity(cx).update(cx, |state, cx| state.set_opencode_model(val, cx));
+            },
+        )
+        .detach();
 
         let harness_agent_mcp_args_input = cx.new(|cx| {
             SimpleInputState::new(cx)
@@ -1156,6 +1173,8 @@ impl SettingsPanel {
             harness_claude_extra_args_input,
             harness_copilot_extra_args_input,
             harness_codex_extra_args_input,
+            harness_opencode_extra_args_input,
+            harness_opencode_model_input,
             harness_agent_mcp_args_input,
             file_opener_input,
             listen_address_input,

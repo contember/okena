@@ -666,7 +666,7 @@ fn an_agent_okena_cannot_start_fails_the_start() {
     assert_eq!(
         refused,
         "QBL-1 was not started: `general-purpose` is not an agent okena can start. Leave \
-         `agent` out to run the configured one (`claude`), or pass one of: claude, copilot, codex"
+         `agent` out to run the configured one (`claude`), or pass one of: claude, copilot, codex, opencode"
     );
     assert_nothing_left(&f, &["alpha"]);
 }

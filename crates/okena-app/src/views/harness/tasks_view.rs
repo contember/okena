@@ -3971,6 +3971,63 @@ impl HarnessPane {
             .collect()
     }
 
+    /// The OpenSpec change a task belongs to, and the agents on it with how
+    /// they are doing: its brief's change, else one a session linked to the
+    /// ticket or to its Linear project names.
+    fn row_spec_chip(&self, task: &Task, cx: &Context<Self>) -> Option<AnyElement> {
+        let t = theme(cx);
+        let project = task.group(&GroupAxis::Project).map(|g| g.name.as_str());
+        let (change, sessions) = okena_app_core::workspace::actions::execute::task_change(
+            self.workspace.read(cx).projects(),
+            &task.display_key,
+            project,
+            task.description.as_deref(),
+        )?;
+        let waiting = sessions.iter().filter(|s| s.waiting).count();
+        let mut text = format!("spec {change}");
+        if !sessions.is_empty() {
+            text.push_str(&format!(
+                " · {} agent{}",
+                sessions.len(),
+                if sessions.len() == 1 { "" } else { "s" }
+            ));
+        }
+        if waiting > 0 {
+            text.push_str(&format!(" · {waiting} waiting"));
+        }
+        let tip: SharedString = if sessions.is_empty() {
+            format!("OpenSpec change {change}: no agent on it").into()
+        } else {
+            sessions
+                .iter()
+                .map(|s| {
+                    let part = s.link.ticket.as_deref().map(|k| format!(" · {k}")).unwrap_or_default();
+                    let state = if s.waiting { " · waiting on you" } else { "" };
+                    format!("{}{part}{state}", s.name)
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+                .into()
+        };
+        let color = if waiting > 0 { t.warning } else { t.term_cyan };
+        Some(
+            div()
+                .id(SharedString::from(format!("task-spec-{}", task.id.external_id)))
+                .flex_shrink_0()
+                .px(px(6.0))
+                .py(px(1.0))
+                .rounded(px(3.0))
+                .bg(with_alpha(color, 0.15))
+                .text_size(ui_text_ms(cx))
+                .text_color(rgb(color))
+                .child(text)
+                .tooltip(move |window, cx| {
+                    gpui_component::tooltip::Tooltip::new(tip.clone()).build(window, cx)
+                })
+                .into_any_element(),
+        )
+    }
+
     fn render_task_row(&self, row: &TaskRow, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let task = &row.task;
         let depth = row.depth;
@@ -4113,6 +4170,7 @@ impl HarnessPane {
                                     .child(state_label),
                             )
                             .children(self.row_group_chips(task, cx))
+                            .children(self.row_spec_chip(task, cx))
                             // The parent's key, so a sub-task is readable on its
                             // own row even when the parent sits in another lane
                             // or isn't assigned to you at all.

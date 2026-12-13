@@ -163,6 +163,18 @@ impl Sidebar {
             }
             ProjectAgentRow::Closed(r) => (None, r.when.clone(), t.text_muted, false),
         };
+        // The three tiers the Agents list draws its cards in: a live agent
+        // that wants you is bold with a strong dot, a working one plain, an
+        // idle one dimmed until pointed at. Closed rows keep history's dim.
+        let emphasis = match row {
+            ProjectAgentRow::Live(r) => Some(crate::agent_card::CardEmphasis::of_state(r.card)),
+            ProjectAgentRow::Closed(_) => None,
+        };
+        let dim = emphasis
+            .filter(|e| !focused && e.opacity < 1.0)
+            .map(|e| e.opacity);
+        let bold = emphasis.is_some_and(|e| e.bold_title);
+        let dot_alpha = emphasis.map_or(1.0, |e| e.bar_alpha);
         let id = info.id.clone();
         // Unique per owner: one session can sit under several rows.
         let element_id = format!("project-agent-{owner}-{id}");
@@ -175,8 +187,9 @@ impl Sidebar {
             .gap(px(4.0))
             .items_center()
             .cursor_pointer()
-            .hover(|s| s.bg(rgb(t.bg_hover)))
+            .hover(|s| s.bg(rgb(t.bg_hover)).opacity(1.0))
             .when(focused, |d| d.bg(rgb(t.bg_hover)))
+            .when_some(dim, |d, dim| d.opacity(dim))
             .when(is_cursor, |d| {
                 d.border_l_2().border_color(rgb(t.border_active))
             })
@@ -193,7 +206,10 @@ impl Sidebar {
                     .items_center()
                     .justify_center()
                     .child(match dot {
-                        Some(color) => div().size(px(6.0)).rounded_full().bg(rgb(color)),
+                        Some(color) => div()
+                            .size(px(6.0))
+                            .rounded_full()
+                            .bg(okena_ui::theme::with_alpha(color, dot_alpha)),
                         None => div()
                             .size(px(6.0))
                             .rounded_full()
@@ -218,7 +234,8 @@ impl Sidebar {
                     &t,
                     cx,
                 )
-                .when(closed, |d| d.text_color(rgb(t.text_secondary))),
+                .when(closed, |d| d.text_color(rgb(t.text_secondary)))
+                .when(bold, |d| d.font_weight(FontWeight::SEMIBOLD)),
             )
             // Pinned in the Agents list, which is why it leads here too.
             .when(pinned, |d| {
@@ -239,7 +256,8 @@ impl Sidebar {
                         d.bg(okena_ui::theme::with_alpha(trailing_color, 0.2))
                     })
                     .text_size(ui_text_ms(cx))
-                    .text_color(rgb(trailing_color))
+                    // Secondary: coloured only when it asks for you.
+                    .text_color(rgb(if attention { trailing_color } else { t.text_muted }))
                     .child(trailing),
             )
             // The Agents list's own menu: pinning from here is the same pin.

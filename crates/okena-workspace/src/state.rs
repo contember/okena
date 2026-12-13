@@ -22,11 +22,12 @@ use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
 pub use okena_layout::{LayoutNode, SplitDirection};
+pub use okena_state::active_agents;
 pub use okena_state::agent_links;
 pub use okena_state::agent_order;
 pub use okena_state::agent_tree;
 pub use okena_state::{
-    AgentRole, AgentSortMode, CanvasPoint, CanvasViewport, DropZone, FocusedTerminalState,
+    AgentListView, AgentRole, AgentSortMode, CanvasPoint, CanvasViewport, DropZone, FocusedTerminalState,
     FolderData, HookTerminalEntry, HookTerminalStatus, PendingWorktreeClose, ProjectData,
     ProjectLayoutMode, SidebarTreeState, WindowBounds, WindowId, WindowState, WorkspaceData,
     WorktreeMetadata, now_unix_seconds,
@@ -1984,6 +1985,28 @@ impl Workspace {
         cx: &mut impl WorkspaceCx,
     ) {
         if self.data.set_agent_sort_mode(window_id, mode).is_some() {
+            self.notify_data(cx);
+        }
+    }
+
+    /// How a window's sidebar lays out its Agents list.
+    pub fn agent_list_view(&self, window_id: WindowId) -> AgentListView {
+        self.data
+            .window(window_id)
+            .map(|w| w.agent_list_view)
+            .unwrap_or_default()
+    }
+
+    /// Set how a window's sidebar lays out its Agents list: grouped by
+    /// project, or the flat Active view. Per-window view state, persisted via
+    /// `notify_data` like the agent sort.
+    pub fn set_agent_list_view(
+        &mut self,
+        window_id: WindowId,
+        view: AgentListView,
+        cx: &mut impl WorkspaceCx,
+    ) {
+        if self.data.set_agent_list_view(window_id, view).is_some() {
             self.notify_data(cx);
         }
     }

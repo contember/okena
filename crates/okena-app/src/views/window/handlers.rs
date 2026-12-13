@@ -174,6 +174,73 @@ impl WindowView {
         }
     }
 
+    /// Open the agent studio on `project_id` (with `for_change`, on the
+    /// session driving its change) over the main area. Through the daemon
+    /// that owns the session, so a devbox session reads the devbox.
+    pub(super) fn open_agent_studio(
+        &mut self,
+        project_id: String,
+        for_change: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let connection = self
+            .workspace
+            .read(cx)
+            .project(&project_id)
+            .and_then(|p| p.connection_id.clone());
+        let client = connection
+            .as_deref()
+            .and_then(|c| self.remote_params("", c, cx).map(|(client, _)| client))
+            .map(Ok)
+            .unwrap_or_else(|| self.local_daemon_action_client(cx));
+        let client = match client {
+            Ok(client) => client,
+            Err(e) => {
+                crate::views::panels::toast::ToastManager::error(
+                    format!("Could not open the studio: {e}"),
+                    cx,
+                );
+                return;
+            }
+        };
+        let ctx = crate::views::agent_session::InfoPanelContext {
+            client,
+            request_broker: self.request_broker.clone(),
+            workspace: self.workspace.clone(),
+            focus_manager: self.focus_manager.clone(),
+            window_id: self.window_id,
+            terminals: self.terminals.clone(),
+            remote_manager: self.remote_manager.clone(),
+        };
+        let centre = if for_change {
+            crate::views::agent_studio::AgentStudio::for_change(&project_id, &ctx, cx)
+        } else {
+            project_id
+        };
+        let show_empty = self.studio_show_empty;
+        let studio = cx.new(|cx| {
+            crate::views::agent_studio::AgentStudio::new(centre, ctx, show_empty, cx)
+        });
+        cx.subscribe(
+            &studio,
+            |this, studio, event: &crate::views::agent_studio::AgentStudioEvent, cx| match event {
+                crate::views::agent_studio::AgentStudioEvent::Close => {
+                    if this.agent_studio.as_ref() == Some(&studio) {
+                        this.agent_studio = None;
+                        cx.notify();
+                    }
+                }
+                crate::views::agent_studio::AgentStudioEvent::ShowEmpty(show) => {
+                    this.studio_show_empty = *show;
+                }
+            },
+        )
+        .detach();
+        self.agent_studio = Some(studio);
+        self.focus_agent_studio = true;
+        cx.notify();
+    }
+
     pub(super) fn local_daemon_action_client(
         &self,
         cx: &Context<Self>,
@@ -1810,6 +1877,25 @@ impl WindowView {
                             om.show_status_picker(project_id, position, cx);
                         });
                     }
+                    ProjectOverlayKind::TestEnvStart => {
+                        // On the session's own daemon, which runs it.
+                        let client = self
+                            .workspace
+                            .read(cx)
+                            .project(&project_id)
+                            .and_then(|p| p.connection_id.clone())
+                            .and_then(|cid| self.remote_params(&project_id, &cid, cx))
+                            .map(|(client, _)| client);
+                        match client {
+                            Some(client) => self.overlay_manager.update(cx, |om, cx| {
+                                om.show_test_env_dialog(client, project_id, cx);
+                            }),
+                            None => crate::views::panels::toast::ToastManager::error(
+                                "This session's machine is not connected",
+                                cx,
+                            ),
+                        }
+                    }
                     ProjectOverlayKind::ColorPicker { position } => {
                         self.overlay_manager.update(cx, |om, cx| {
                             om.show_color_picker(
@@ -1870,6 +1956,10 @@ impl WindowView {
                     });
                 }
                 OverlayRequest::AgentLauncher => self.toggle_agent_launcher(cx),
+                OverlayRequest::AgentStudio {
+                    project_id,
+                    for_change,
+                } => self.open_agent_studio(project_id, for_change, cx),
                 OverlayRequest::NewAgentDialog(prefill) => {
                     let client = match prefill.connection_id.as_deref() {
                         Some(connection) if connection != okena_transport::client::LOCAL_DAEMON_CONNECTION_ID => {

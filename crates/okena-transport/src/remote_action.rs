@@ -102,6 +102,15 @@ fn client_kind_for(action: &ActionRequest) -> ActionClientKind {
         // An import applies a setup file, then adds worktrees, checks a
         // Linear key and calls cmd-twr's local API.
         ActionRequest::MachineImport { .. } => ActionClientKind::LongMutation,
+        // A preview asks GitHub through `gh`, several calls; a refresh reads
+        // them again.
+        ActionRequest::TestEnvStart {
+            target: okena_core::test_env::Target::Preview,
+            ..
+        }
+        | ActionRequest::TestEnvStatus { refresh: true, .. }
+        // Finishing a detection starts every environment waiting on it.
+        | ActionRequest::TestEnvPropose { done: true, .. } => ActionClientKind::LongMutation,
         // Adopting a conversation creates a project, which runs the user's
         // project-creation hooks.
         ActionRequest::AgentAdoptSession { .. } => ActionClientKind::LongMutation,
@@ -113,6 +122,19 @@ fn client_kind_for(action: &ActionRequest) -> ActionClientKind {
         ActionRequest::LibraryDraft { .. } | ActionRequest::LibraryRefineDocument { .. } => {
             ActionClientKind::LongMutation
         }
+        // Starting a spec creates a project (the user's hooks) and launches
+        // an agent, like a Library draft; its status runs `git show`.
+        // A studio reads the change the same way.
+        ActionRequest::SpecBuildStart { .. }
+        | ActionRequest::SpecChangeStatus { .. }
+        | ActionRequest::AgentStudio { .. } => ActionClientKind::LongMutation,
+        // Detection reads git, GitHub and Linear before it answers; a link
+        // may look its ticket up; candidates list Linear; turning a session
+        // into a spec or task starts an agent like a spec does.
+        ActionRequest::SpecDetect { .. }
+        | ActionRequest::SpecLinkSet { .. }
+        | ActionRequest::SpecCandidates { .. }
+        | ActionRequest::SpecFromSession { .. } => ActionClientKind::LongMutation,
         // Adding or removing an origin, whatever its type. A clone is
         // network-bound and unbounded; setup runs `git init` and a commit,
         // which may run the user's commit hooks; and every change to a spec

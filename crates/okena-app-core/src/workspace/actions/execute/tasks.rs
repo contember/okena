@@ -1193,6 +1193,9 @@ fn start_work_with(
                     p.context_projects = scope.clone();
                     // An agent started it: that makes it that agent's.
                     p.started_by = started_by.clone();
+                    // A ticket of an OpenSpec change says so in its brief;
+                    // the session is on that change from the start.
+                    super::spec_work::link_from_ticket(p, &task);
                 }
                 // Set before spawning: the terminal reads the project's default
                 // shell as it starts.

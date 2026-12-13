@@ -2272,6 +2272,32 @@ impl OverlayManager {
     }
 
     /// Show the status picker for a project under its column header pill.
+    /// The Start a test environment dialog of an agent session.
+    pub fn show_test_env_dialog(
+        &mut self,
+        client: okena_transport::remote_action::RemoteActionClient,
+        project_id: String,
+        cx: &mut Context<Self>,
+    ) {
+        use crate::views::agent_session::{TestEnvDialog, TestEnvDialogEvent};
+        let workspace = self.workspace.clone();
+        let entity = cx.new(|cx| TestEnvDialog::new(client, &workspace, project_id, cx));
+        cx.subscribe(&entity, |this, emitter, event: &TestEnvDialogEvent, cx| {
+            this.close_modal_from(emitter.entity_id(), cx);
+            if let TestEnvDialogEvent::OpenProject(project_id) = event {
+                crate::views::components::project_nav::focus_project(
+                    &this.workspace,
+                    &this.focus_manager,
+                    this.window_id,
+                    project_id,
+                    cx,
+                );
+            }
+        })
+        .detach();
+        self.open_modal(entity, cx);
+    }
+
     pub fn show_status_picker(
         &mut self,
         project_id: String,

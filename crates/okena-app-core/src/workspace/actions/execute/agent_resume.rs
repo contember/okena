@@ -28,20 +28,28 @@ pub(super) fn program(command: &str) -> String {
 
 /// Arguments that name a new conversation, for agents that let okena name it.
 ///
-/// Only Claude takes an id at launch. Anything else gets nothing, and restart
-/// falls back to continuing its latest conversation.
+/// Claude takes a UUID (`--session-id`); OpenCode creates the session
+/// `--session <id>` names when it does not exist yet, so okena names it in
+/// OpenCode's own `ses_` shape. Anything else gets nothing, and restart falls
+/// back to continuing its latest conversation.
 pub fn session_args(command: &str) -> Vec<String> {
     match program(command).as_str() {
         "claude" => vec!["--session-id".to_string(), uuid::Uuid::new_v4().to_string()],
+        "opencode" => vec![
+            "--session".to_string(),
+            okena_core::opencode::new_session_id(),
+        ],
         _ => Vec::new(),
     }
 }
 
-/// The conversation id a launch named, if it named one.
+/// The conversation id a launch named, if it named one: Claude's
+/// `--session-id`, or OpenCode's `--session` with a `ses_` id.
 pub fn session_id_of(args: &[String]) -> Option<&str> {
     args.windows(2)
         .find(|w| w[0] == "--session-id")
         .map(|w| w[1].as_str())
+        .or_else(|| okena_core::opencode::session_in(args))
 }
 
 /// How to resume the agent `command` was launched as, given its launch
@@ -58,6 +66,10 @@ pub fn resume_args(command: &str, args: &[String]) -> Option<Vec<String>> {
         }),
         // Copilot names its own sessions, so okena cannot pick one at launch.
         "copilot" => Some(vec!["--continue".to_string()]),
+        "opencode" => Some(match okena_core::opencode::session_in(args) {
+            Some(id) => vec!["--session".to_string(), id.to_string()],
+            None => vec!["--continue".to_string()],
+        }),
         _ => None,
     }
 }
@@ -227,6 +239,55 @@ mod tests {
                     "marker"
                 ])
             ),
+            other => panic!("expected a custom shell, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn opencode_is_given_a_session_and_resumes_it() {
+        let args = session_args("/opt/homebrew/bin/opencode");
+        assert_eq!(args[0], "--session");
+        assert!(okena_core::agent_session::is_opencode_session_id(&args[1]), "{args:?}");
+        let mut launched = args.clone();
+        launched.extend(strings(&["--standalone", "--prompt", "Work on QBL-1"]));
+        assert_eq!(session_id_of(&launched), Some(args[1].as_str()));
+        assert_eq!(resume_args("opencode", &launched), Some(args.clone()));
+        // Launched before ids: continue its latest session.
+        assert_eq!(
+            resume_args("opencode", &strings(&["--prompt", "x"])),
+            Some(strings(&["--continue"]))
+        );
+    }
+
+    #[test]
+    fn an_opencode_restart_keeps_its_model_and_drops_the_brief() {
+        use okena_terminal::shell_config::ShellType;
+        use okena_workspace::settings::AppSettings;
+        let mut s = AppSettings::default();
+        s.harness.agent_mcp_injection = false;
+        let id = "ses_d907ed477ffelCJALFVYoYh743";
+        let launched = ShellType::Custom {
+            path: "opencode".into(),
+            args: vec![
+                "--session".into(),
+                id.into(),
+                "--standalone".into(),
+                okena_core::opencode::model_arg("openai/gpt-5"),
+                "--prompt".into(),
+                "Work on QBL-1".into(),
+            ],
+        };
+        assert!(super::resumable(&launched, true));
+        match super::resume_shell(&launched, &s).expect("resumable") {
+            ShellType::Custom { path, args } => {
+                assert_eq!(path, "opencode");
+                assert_eq!(args[..3], strings(&["--session", id, "--standalone"]));
+                assert_eq!(
+                    okena_core::opencode::model_in(&args).as_deref(),
+                    Some("openai/gpt-5")
+                );
+                assert!(!args.iter().any(|a| a.contains("QBL-1")), "{args:?}");
+            }
             other => panic!("expected a custom shell, got {other:?}"),
         }
     }

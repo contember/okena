@@ -450,6 +450,8 @@ impl ServiceManager {
             .filter(|(pid, name)| {
                 pid == project_id
                     && !new_names.contains(name)
+                    // A test environment's services are not okena.yaml's to drop.
+                    && !super::is_test_env_service(name)
                     && self
                         .instances
                         .get(&(pid.clone(), name.clone()))

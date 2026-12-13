@@ -36,12 +36,15 @@ mod agent_pane_tests;
 pub mod agent_resume;
 mod review;
 mod session;
+pub mod spec_detect;
+mod spec_work;
 mod specs;
 mod tab;
 mod tasks;
 mod terminal;
 mod terminal_batch;
 mod testing;
+pub mod test_env_detect;
 
 use crate::workspace::focus::FocusManager;
 use crate::workspace::hooks;
@@ -70,6 +73,10 @@ pub use project::{
 };
 pub use project_links::{MapSource, map_sources, read_project_links};
 pub use project_scan::read_project_map;
+pub use spec_work::{
+    ChangeSession, change_status as spec_change_status, resolve_link as spec_link_of,
+    sessions_on_change, studio_facts as agent_studio_facts, task_change,
+};
 pub use specs::spec_sources;
 
 pub use files::{
@@ -897,6 +904,102 @@ pub fn execute_action(
             question,
             suggestions,
         } => tasks::report_status(ws, project_id, status, state, question, suggestions, cx),
+        ActionRequest::AgentReportSpec { project_id, spec } => {
+            spec_work::report(ws, project_id, spec, cx)
+        }
+        ActionRequest::SpecBuildStart {
+            root,
+            title,
+            description,
+            sources,
+            kind,
+            agent_command,
+            model,
+            context,
+        } => spec_work::start(
+            ws,
+            window_id,
+            root,
+            title,
+            description,
+            sources,
+            kind,
+            agent_command,
+            model,
+            context,
+            backend,
+            terminals,
+            settings,
+            cx,
+        ),
+        // A disk and git read: the daemon answers it off the workspace lock.
+        ActionRequest::SpecChangeStatus { project_id } => {
+            spec_work::change_status(&ws.data.projects, &project_id)
+        }
+        // Likewise a disk read the daemon answers off the lock.
+        ActionRequest::AgentStudio { project_id } => {
+            spec_work::studio_facts(&ws.data.projects, &project_id)
+        }
+        // The daemon runs detection, candidates and the session read off the
+        // lock (`command_loop`); these are the in-lock fallbacks, for a host
+        // without that routing.
+        ActionRequest::SpecDetect { project_id, again } => {
+            let projects = ws.data.projects.clone();
+            let gathered = match spec_detect::gather(&projects, &project_id) {
+                Ok(g) => g,
+                Err(e) => return ActionResult::Err(e),
+            };
+            let found = spec_detect::first_pass(&gathered);
+            let none = found.is_none();
+            let result = spec_detect::record_found(ws, &project_id, found, cx);
+            let state = ws.project(&project_id).and_then(|p| p.agent.clone());
+            if none && spec_detect::wants_classifier(state.as_ref(), again) {
+                let classified =
+                    spec_detect::classify(&projects, settings, &project_id, &gathered, "");
+                return spec_detect::record_classified(ws, &project_id, classified, cx);
+            }
+            result
+        }
+        ActionRequest::SpecLinkSet { project_id, link } => {
+            let link = link.map(spec_detect::complete_link);
+            spec_detect::set_link(ws, &project_id, link, cx)
+        }
+        ActionRequest::SpecDetectAnswer { project_id, answer } => {
+            spec_detect::answer(ws, &project_id, &answer, cx)
+        }
+        ActionRequest::SpecCandidates { project_id } => {
+            spec_detect::candidates(&ws.data.projects, &project_id)
+        }
+        ActionRequest::SpecFromSession {
+            project_id,
+            mode,
+            root,
+            agent_command,
+            model,
+        } => {
+            // Git only, under the lock: the PRs are listed by URL.
+            let work = match spec_detect::gather_with(&ws.data.projects, &project_id, false) {
+                Ok(g) => ws
+                    .project(&project_id)
+                    .map(|p| spec_detect::work_summary(p, &g))
+                    .unwrap_or_default(),
+                Err(e) => return ActionResult::Err(e),
+            };
+            spec_detect::from_session(
+                ws,
+                window_id,
+                &project_id,
+                &mode,
+                root,
+                work,
+                agent_command,
+                model,
+                backend,
+                terminals,
+                settings,
+                cx,
+            )
+        }
         ActionRequest::AgentTestPlan {
             project_id,
             terminal_id,
@@ -1394,6 +1497,15 @@ pub fn execute_action(
         | ActionRequest::SetWorktreeSetup { .. }
         | ActionRequest::WorktreeSetupSyncSecrets { .. } => {
             ActionResult::Err("worktree setup is handled by the daemon".to_string())
+        }
+        ActionRequest::TestEnvStart { .. }
+        | ActionRequest::TestEnvStop { .. }
+        | ActionRequest::TestEnvReport { .. }
+        | ActionRequest::TestEnvStatus { .. }
+        | ActionRequest::TestEnvDetect { .. }
+        | ActionRequest::TestEnvPropose { .. }
+        | ActionRequest::TestEnvSave { .. } => {
+            ActionResult::Err("test environments are handled by the daemon".to_string())
         }
         ActionRequest::AgentHandoverAttach {
             bundle,

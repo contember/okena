@@ -5,6 +5,7 @@ use super::ProjectCanvas;
 use super::model::{self, CARD_PADDING, CARD_WIDTH, HEADER_HEIGHT, View};
 use crate::theme::theme;
 use crate::ui::tokens::ui_text_ms;
+use crate::views::canvas_kit::{Stroke, muted, paint_stroke, toolbar_button};
 use gpui::prelude::*;
 use gpui::*;
 use gpui_component::{h_flex, v_flex};
@@ -13,13 +14,6 @@ use okena_core::theme::ThemeColors;
 
 /// Below this zoom, edge labels are left out: they would only be noise.
 const LABEL_MIN_ZOOM: f32 = 0.6;
-
-/// One edge, ready to paint in canvas-relative screen space.
-struct Stroke {
-    curve: [(f32, f32); 4],
-    color: u32,
-    dashed: bool,
-}
 
 impl Render for ProjectCanvas {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
@@ -72,6 +66,8 @@ impl Render for ProjectCanvas {
                 curve,
                 color,
                 dashed: edge.one_sided,
+                width: 1.5,
+                arrow: true,
             });
             labels.push((model::curve_midpoint(curve), edge.label(), color));
         }
@@ -178,7 +174,9 @@ impl ProjectCanvas {
                     .as_deref()
                     .is_some_and(|label| label.starts_with("Link "))
                     && p.project_scan.as_deref().is_some_and(|scanned| {
-                        scanned.split(", ").any(|n| names.iter().any(|name| name == n))
+                        scanned
+                            .split(", ")
+                            .any(|n| names.iter().any(|name| name == n))
                     })
             })
             .filter_map(|p| {
@@ -399,7 +397,11 @@ impl ProjectCanvas {
                 this.open_project(id.as_ref(), cx);
             }))
             .busy(self.links_starting.then_some("Starting…"))
-            .brief(crate::views::launch_briefs::brief_for(&self.client, "projects-scan", cx))
+            .brief(crate::views::launch_briefs::brief_for(
+                &self.client,
+                "projects-scan",
+                cx,
+            ))
             .on_launch(cx.listener(
                 |this, launch: &okena_ui::agent_launcher::Launch, _window, cx| {
                     this.start_links_scan(launch.command.to_string(), launch.model.clone(), cx);
@@ -417,34 +419,6 @@ impl ProjectCanvas {
     }
 }
 
-fn toolbar_button(
-    id: &'static str,
-    label: &'static str,
-    t: &ThemeColors,
-    cx: &App,
-) -> Stateful<Div> {
-    div()
-        .id(id)
-        .px(px(8.0))
-        .py(px(3.0))
-        .rounded(px(4.0))
-        .bg(rgb(t.bg_secondary))
-        .border_1()
-        .border_color(rgb(t.border))
-        .cursor_pointer()
-        .hover(|s| s.bg(rgb(t.bg_hover)))
-        .text_size(ui_text_ms(cx))
-        .text_color(rgb(t.text_primary))
-        .child(label)
-}
-
-fn muted(text: impl Into<SharedString>, t: &ThemeColors, cx: &App) -> Div {
-    div()
-        .text_size(ui_text_ms(cx))
-        .text_color(rgb(t.text_muted))
-        .child(text.into())
-}
-
 /// Matched links are quiet, confirmed ones green, and ones only a scan found
 /// blue.
 fn source_color(source: LinkSource, t: &ThemeColors) -> u32 {
@@ -452,43 +426,5 @@ fn source_color(source: LinkSource, t: &ThemeColors) -> u32 {
         LinkSource::Matched => t.text_muted,
         LinkSource::Confirmed => t.success,
         LinkSource::FoundByScan => t.term_blue,
-    }
-}
-
-/// Paint one edge and its arrowhead at the provider's end.
-fn paint_stroke(window: &mut Window, origin: Point<Pixels>, stroke: &Stroke) {
-    const STEPS: usize = 24;
-    const HEAD: f32 = 7.0;
-    let at = |p: (f32, f32)| point(origin.x + px(p.0), origin.y + px(p.1));
-    let color = Hsla::from(rgb(stroke.color));
-
-    let mut line = PathBuilder::stroke(px(1.5));
-    if stroke.dashed {
-        line = line.dash_array(&[px(6.0), px(4.0)]);
-    }
-    line.move_to(at(stroke.curve[0]));
-    for step in 1..=STEPS {
-        line.line_to(at(model::curve_point(
-            stroke.curve,
-            step as f32 / STEPS as f32,
-        )));
-    }
-    if let Ok(path) = line.build() {
-        window.paint_path(path, color);
-    }
-
-    let end = stroke.curve[3];
-    let before = model::curve_point(stroke.curve, 0.92);
-    let (dx, dy) = (end.0 - before.0, end.1 - before.1);
-    let length = (dx * dx + dy * dy).sqrt().max(0.001);
-    let (ux, uy) = (dx / length, dy / length);
-    let base = (end.0 - ux * HEAD, end.1 - uy * HEAD);
-    let mut head = PathBuilder::fill();
-    head.move_to(at(end));
-    head.line_to(at((base.0 - uy * HEAD * 0.5, base.1 + ux * HEAD * 0.5)));
-    head.line_to(at((base.0 + uy * HEAD * 0.5, base.1 - ux * HEAD * 0.5)));
-    head.close();
-    if let Ok(path) = head.build() {
-        window.paint_path(path, color);
     }
 }

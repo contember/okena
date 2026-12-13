@@ -699,6 +699,9 @@ pub(super) fn prompt_args(command: &str, prompt: &str) -> Vec<String> {
         .unwrap_or_default();
     match program.as_str() {
         "copilot" => vec!["--prompt".into(), prompt.into()],
+        // OpenCode's positional argument is the directory to start in; its
+        // TUI submits `--prompt` on start and stays interactive.
+        "opencode" => vec!["--prompt".into(), prompt.into()],
         // `claude` and, by convention, anything else: a positional prompt.
         _ => vec![prompt.into()],
     }
@@ -1398,6 +1401,8 @@ mod tests {
             prompt_args("/usr/local/bin/copilot", "hi"),
             ["--prompt", "hi"]
         );
+        // A positional argument would be OpenCode's directory.
+        assert_eq!(prompt_args("opencode", "hi"), ["--prompt", "hi"]);
         // An unknown agent gets the positional form rather than nothing, so the
         // prompt is never silently dropped.
         assert_eq!(prompt_args("aider", "hi"), ["hi"]);
