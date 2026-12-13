@@ -5481,6 +5481,7 @@ pub async fn daemon_command_loop(
                         &resp.projects,
                     );
                     resp.active_space = s.active_space.clone();
+                    resp.orchestrator_enabled = s.automations.orchestrator.enabled;
                 }
 
                 // `match` (not `.expect`) so the daemon-core crate stays clean

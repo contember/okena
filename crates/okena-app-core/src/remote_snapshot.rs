@@ -270,6 +270,7 @@ pub fn build_state_response(
         // …and these from its settings, which this function does not take.
         spaces: Vec::new(),
         active_space: okena_core::spaces::default_space_id(),
+        orchestrator_enabled: true,
     }
 }
 

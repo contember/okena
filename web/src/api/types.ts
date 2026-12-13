@@ -28,6 +28,8 @@ export interface StateResponse {
   spaces?: ApiSpace[];
   /** Which space is showing. One per profile: switching it here switches it everywhere. */
   active_space?: string;
+  /** Whether the daemon's orchestrator is enabled (`automations.orchestrator.enabled`). */
+  orchestrator_enabled?: boolean;
   /** Open Claude remote dialogs per terminal id; terminals without one are absent. */
   claude_dialogs?: Record<string, number>;
   /** Terminals whose `claude` is connected to Claude remote. */

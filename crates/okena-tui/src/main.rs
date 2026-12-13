@@ -1032,6 +1032,7 @@ mod tests {
         };
         StateResponse {
             active_space: active.to_string(),
+            orchestrator_enabled: true,
             projects: vec![project("here", "default"), project("there", "client-a")],
             ..serde_json::from_value(serde_json::json!({
                 "state_version": 1, "projects": [], "focused_project_id": null,

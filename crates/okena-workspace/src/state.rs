@@ -3505,6 +3505,7 @@ mod workspace_tests {
             state: Some(StateResponse {
                 spaces: Vec::new(),
                 active_space: okena_core::spaces::default_space_id(),
+                orchestrator_enabled: true,
                 state_version: 1,
                 supports_start_page: false,
                 supports_command_tabs: false,
@@ -5455,6 +5456,7 @@ mod gpui_tests {
             state: Some(StateResponse {
                 spaces: Vec::new(),
                 active_space: okena_core::spaces::default_space_id(),
+                orchestrator_enabled: true,
                 state_version: 1,
                 supports_start_page: false,
                 supports_command_tabs: false,

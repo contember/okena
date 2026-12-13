@@ -190,6 +190,14 @@ describe("buildAgentsModel", () => {
     expect(led.buckets[0].rows.map((r) => r.project.id)).toEqual(["homed", "recent"]);
   });
 
+  test("orchestrator placeholder is hidden when orchestrator_enabled is false", () => {
+    const repo = project("repo");
+    const disabled = buildAgentsModel(workspace([repo], { orchestrator_enabled: false }));
+    expect(disabled.orchestratorMissing).toBe(false);
+    const enabled = buildAgentsModel(workspace([repo], { orchestrator_enabled: true }));
+    expect(enabled.orchestratorMissing).toBe(true);
+  });
+
   test("panes reporting a status outside sessions are listed by attention", () => {
     const repo = project("repo", {
       terminal_names: { t1: "claude" },

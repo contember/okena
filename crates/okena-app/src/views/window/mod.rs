@@ -828,11 +828,14 @@ impl WindowView {
                         .read(cx)
                         .connections_with_system_stats()
                         .into_iter()
-                        .map(|(config, status, _state, system_stats)| {
+                        .map(|(config, status, state, system_stats)| {
                             okena_views_sidebar::RemoteConnectionSnapshot {
                                 config: config.clone(),
                                 status: status.clone(),
                                 system_stats: system_stats.cloned(),
+                                orchestrator_enabled: state
+                                    .map(|s| s.orchestrator_enabled)
+                                    .unwrap_or(true),
                             }
                         })
                         .collect()

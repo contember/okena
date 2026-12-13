@@ -421,7 +421,7 @@ export function buildAgentsModel(workspace: StateResponse | null, sort: AgentSor
   const listed = [...top, ...buckets.flatMap((b) => b.rows)];
   return {
     top,
-    orchestratorMissing: !open.some(isOrchestrator),
+    orchestratorMissing: (workspace.orchestrator_enabled ?? true) && !open.some(isOrchestrator),
     buckets,
     closed,
     loosePanes: looseAgentPanes(inActive),

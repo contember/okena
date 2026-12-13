@@ -1307,12 +1307,23 @@ impl Sidebar {
         // Every machine's orchestrator on top: its session when it runs, a
         // card that starts it when it does not.
         let local = okena_transport::client::LOCAL_DAEMON_CONNECTION_ID;
-        let mut machines: Vec<(String, Option<String>)> = vec![(local.to_string(), None)];
+        let snapshots = self.remote_connection_snapshots(cx);
+        let local_orchestrator_enabled = snapshots
+            .iter()
+            .find(|c| c.config.id == local)
+            .map(|c| c.orchestrator_enabled)
+            .unwrap_or(true);
+        let mut machines: Vec<(String, Option<String>)> = if local_orchestrator_enabled {
+            vec![(local.to_string(), None)]
+        } else {
+            Vec::new()
+        };
         machines.extend(
-            self.remote_connection_snapshots(cx)
+            snapshots
                 .into_iter()
                 .filter(|c| {
                     c.config.id != local
+                        && c.orchestrator_enabled
                         && matches!(
                             c.status,
                             okena_transport::client::ConnectionStatus::Connected

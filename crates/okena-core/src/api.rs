@@ -103,6 +103,11 @@ pub struct StateResponse {
     /// switches it in all of them.
     #[serde(default = "crate::spaces::default_space_id")]
     pub active_space: String,
+    /// Whether this daemon's orchestrator is enabled (`automations.orchestrator.enabled`).
+    /// Drives whether clients show the "Orchestrator · Not running" placeholder card.
+    /// Defaults to `true` for older daemons that omit the field.
+    #[serde(default = "default_true")]
+    pub orchestrator_enabled: bool,
     /// Open Claude remote dialogs per terminal id (see
     /// [`crate::claude_remote::ApiClaudeDialog`]); terminals without one are
     /// absent. Runtime-only.
@@ -4095,6 +4100,7 @@ mod tests {
                 agent_waiting: true,
             }],
             active_space: "client-a".into(),
+            orchestrator_enabled: true,
             claude_dialogs: Default::default(),
             claude_sessions: Vec::new(),
             claude_pr_links: Default::default(),
@@ -4228,6 +4234,17 @@ mod tests {
         assert_eq!(state.claude_pr_links["t1"][0].number, 7);
         assert!(!state.supports_start_page);
         assert!(!state.supports_command_tabs);
+        assert!(state.orchestrator_enabled);
+
+        let disabled: StateResponse = serde_json::from_value(serde_json::json!({
+            "state_version": 1,
+            "projects": [],
+            "focused_project_id": null,
+            "fullscreen_terminal": null,
+            "orchestrator_enabled": false,
+        }))
+        .unwrap();
+        assert!(!disabled.orchestrator_enabled);
 
         let empty = StateResponse {
             claude_pr_links: Default::default(),

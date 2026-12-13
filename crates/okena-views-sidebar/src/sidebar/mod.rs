@@ -122,6 +122,8 @@ pub struct RemoteConnectionSnapshot {
     pub status: ConnectionStatus,
     /// Latest `system_stats_changed` push from that daemon, if any.
     pub system_stats: Option<okena_core::api::ApiSystemStats>,
+    /// Whether `automations.orchestrator.enabled` is on for this daemon.
+    pub orchestrator_enabled: bool,
 }
 
 /// Callback to get remote connection snapshots for rendering.
