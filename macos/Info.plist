@@ -20,6 +20,8 @@
     <string>VERSION</string>
     <key>NSLocalNetworkUsageDescription</key>
     <string>Okena needs local network access so commands you run in the terminal can reach devices and VMs on your network.</string>
+    <key>NSMicrophoneUsageDescription</key>
+    <string>Okena needs microphone access so programs you run in the terminal, such as voice dictation, can record audio.</string>
     <key>NSHighResolutionCapable</key>
     <true/>
     <key>LSMinimumSystemVersion</key>
