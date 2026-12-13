@@ -21,6 +21,7 @@ mod library_spec;
 mod library_view;
 mod markdown;
 mod new_task_form;
+mod project_detail;
 mod roots_page;
 mod sections;
 mod spec_task;
@@ -132,6 +133,9 @@ pub(crate) struct TasksState {
     /// sub-tasks. Per-task, so switching tasks does not carry a choice made
     /// about a different breakdown.
     pub(crate) strategy: std::collections::HashMap<String, tasks_view::StartStrategy>,
+    /// What the task's launcher is set to do — start work, refine, break
+    /// down — when it was changed from the default. Per-task, like `strategy`.
+    pub(crate) action: std::collections::HashMap<String, tasks_view::TaskAction>,
     /// What the list is narrowed to. Empty means everything.
     pub(crate) filter: task_filter::TaskFilter,
     /// The island's search box. Its text is mirrored into `filter`, so the
@@ -158,6 +162,12 @@ pub(crate) struct TasksState {
     /// How a set of ticked tasks is split among agents. One for the view
     /// rather than per task: the set is the thing being decided about.
     pub(crate) selection_strategy: tasks_view::SelectionStrategy,
+    /// The project whose heading is selected, shown in the detail pane in
+    /// place of a task. Never both: selecting one clears the other.
+    pub(crate) selected_project: Option<okena_core::tasks::TaskGroup>,
+    /// The selected project read in full, and the OpenSpec changes found for
+    /// projects in the list.
+    pub(crate) projects: project_detail::ProjectsState,
 }
 
 /// A start that has been asked for and is waiting for the one before it.
@@ -431,6 +441,7 @@ impl HarnessPane {
                 start_form: None,
                 queued_starts: Vec::new(),
                 strategy: std::collections::HashMap::new(),
+                action: std::collections::HashMap::new(),
                 filter: task_filter::TaskFilter::default(),
                 search: task_search,
                 focus: cx.focus_handle(),
@@ -440,6 +451,8 @@ impl HarnessPane {
                 last_projects: Vec::new(),
                 checked: std::collections::HashSet::new(),
                 selection_strategy: tasks_view::SelectionStrategy::default(),
+                selected_project: None,
+                projects: Default::default(),
             },
             library,
             knowledge_draft,

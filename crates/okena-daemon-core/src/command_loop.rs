@@ -3269,7 +3269,8 @@ pub async fn daemon_command_loop(
                 | ActionRequest::TaskSetState { .. }
                 | ActionRequest::TaskComment { .. }
                 | ActionRequest::TaskGetMany { .. }
-                | ActionRequest::TaskGroupList { .. }),
+                | ActionRequest::TaskGroupList { .. }
+                | ActionRequest::TaskGroupDetail { .. }),
             ) => {
                 let workspace = workspace.clone();
                 let workspace_tick = workspace_tick.clone();
@@ -3526,6 +3527,16 @@ pub async fn daemon_command_loop(
                     okena_app_core::workspace::actions::execute::spec_change_status(
                         &projects,
                         &project_id,
+                    )
+                    .into_command_result()
+                });
+                continue;
+            }
+            RemoteCommand::Action(ActionRequest::SpecChangeLocate { change }) => {
+                let projects = workspace.lock().data.projects.clone();
+                spawn_blocking_command_with(reply, &runtime, move || {
+                    okena_app_core::workspace::actions::execute::spec_change_locate(
+                        &projects, &change,
                     )
                     .into_command_result()
                 });

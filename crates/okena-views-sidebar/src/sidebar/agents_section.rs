@@ -19,7 +19,8 @@ use okena_ui::tokens::ui_text_ms;
 
 use super::{Sidebar, SidebarList, SidebarProjectInfo};
 
-use crate::agent_card::{CardEmphasis, CardState, card_state, subtree_summary};
+use crate::agent_card::{AgentTier, CardEmphasis, CardState, card_state};
+use okena_workspace::state::agent_groups;
 use crate::drag::{AgentDrag, AgentDragView};
 use crate::item_widgets::sidebar_rename_input;
 use okena_core::api::ActionRequest;
@@ -97,6 +98,39 @@ pub(super) struct SessionRow {
     /// The OpenSpec change it is linked to, for the spec chip beside the
     /// ticket chip. `None` without one, or when the subtitle names it.
     pub(super) spec: Option<String>,
+    /// Agents opened in other panes of its window, each its own agent:
+    /// listed under its card as lines.
+    pub(super) panes: Vec<PaneRow>,
+}
+
+impl SessionRow {
+    /// The strongest tier among the session's own agent and its pane agents.
+    pub(super) fn tier(&self) -> AgentTier {
+        self.panes
+            .iter()
+            .map(|pane| AgentTier::of(pane.card))
+            .chain(std::iter::once(AgentTier::of(self.card)))
+            .min()
+            .unwrap_or(AgentTier::Idle)
+    }
+
+    /// Whether it, or an agent in one of its panes, wants you.
+    pub(super) fn wants_attention(&self) -> bool {
+        self.card.wants_attention() || self.panes.iter().any(|pane| pane.card.wants_attention())
+    }
+}
+
+/// An agent in a pane of a session's window that is not the session's own:
+/// someone split the pane and ran `claude`, or opened OpenCode in a tab.
+#[derive(Clone)]
+pub(super) struct PaneRow {
+    pub(super) project_id: String,
+    pub(super) terminal_id: String,
+    /// The pane's name: the one the user gave it, else its title.
+    pub(super) name: String,
+    pub(super) card: CardState,
+    /// What it last reported, if it did.
+    pub(super) status: Option<String>,
 }
 
 /// A project heading in the Agents list: the repo, and the agent groups
@@ -210,20 +244,48 @@ impl Sidebar {
         focused_id: Option<&str>,
     ) -> SessionRow {
         let (info, subtitle) = self.session_identity(p, role, workspace);
-        // Whether anything runs, live from the registry like the project
-        // rows; what the agent is doing, from the daemon.
-        let (running, activity) = {
+        // Whether its agent runs, live from the registry like the project
+        // rows; what each agent is doing, from the daemon. The card is the
+        // session's own agent's; agents opened in its other panes are lines
+        // of their own.
+        let (running, activity, panes) = {
             let registry = self.terminals.lock();
-            let live: Vec<&String> = info
-                .terminal_ids
+            let split = p.pane_split(|tid| {
+                registry.contains_key(tid) && workspace.agent_activity(&p.id, tid).is_some()
+            });
+            let has_agent_pane = p
+                .layout
+                .as_ref()
+                .is_some_and(|l| l.agent_terminal_path().is_some());
+            let running = match &split.lead {
+                Some(lead) => registry.contains_key(lead),
+                // A session with an agent pane runs only while that does;
+                // one without counts any live pane, as it always did.
+                None if has_agent_pane => false,
+                None => info.terminal_ids.iter().any(|tid| registry.contains_key(tid)),
+            };
+            let activity = split
+                .lead
+                .as_deref()
+                .and_then(|lead| workspace.agent_activity(&p.id, lead));
+            let panes: Vec<PaneRow> = split
+                .others
                 .iter()
-                .filter(|tid| registry.contains_key(*tid))
+                .map(|tid| {
+                    let title = registry.get(tid).and_then(|t| t.title());
+                    let report = p.agent.as_ref().and_then(|a| a.panes.get(tid));
+                    PaneRow {
+                        project_id: p.id.clone(),
+                        terminal_id: tid.clone(),
+                        name: p.terminal_display_name(tid, title),
+                        card: card_state(true, workspace.agent_activity(&p.id, tid)),
+                        status: report
+                            .and_then(|r| r.status.clone())
+                            .filter(|s| !s.trim().is_empty()),
+                    }
+                })
                 .collect();
-            (
-                !live.is_empty(),
-                live.iter()
-                    .find_map(|tid| workspace.agent_activity(&p.id, tid)),
-            )
+            (running, activity, panes)
         };
         let status = p
             .agent
@@ -256,6 +318,7 @@ impl Sidebar {
                 .and_then(|l| l.change.clone())
                 .filter(|c| subtitle.as_deref() != Some(c.as_str())),
             subtitle,
+            panes,
         }
     }
 
@@ -692,6 +755,99 @@ impl Sidebar {
             .into_any_element()
     }
 
+    /// A pane agent as a line under its session's card: the same state dot
+    /// and tiers as a sub-agent's line, the pane's name, and its state. A
+    /// click focuses its pane.
+    fn render_pane_agent_line(&self, pane: &PaneRow, cx: &mut Context<Self>) -> AnyElement {
+        let t = theme(cx);
+        let state_color = Self::card_color(pane.card, &t);
+        let attention = pane.card.wants_attention();
+        let emphasis = CardEmphasis::of_state(pane.card);
+        let dim = (emphasis.opacity < 1.0).then_some(emphasis.opacity);
+        let hover_fill = okena_ui::theme::with_alpha(t.bg_hover, 1.0);
+        let tip: SharedString = match &pane.status {
+            Some(status) => format!("{} — in a pane of this session\n{status}", pane.name),
+            None => format!("{} — in a pane of this session", pane.name),
+        }
+        .into();
+        let project_id = pane.project_id.clone();
+        let terminal_id = pane.terminal_id.clone();
+        h_flex()
+            .id(SharedString::from(format!(
+                "agent-pane-{}-{}",
+                pane.project_id, pane.terminal_id
+            )))
+            .debug_selector({
+                let id = pane.terminal_id.clone();
+                move || format!("agent-pane-{id}")
+            })
+            .cursor_pointer()
+            .w_full()
+            .min_w_0()
+            .items_center()
+            .gap(px(6.0))
+            .px(px(6.0))
+            .py(px(3.0))
+            .rounded(px(5.0))
+            .when_some(dim, |d, dim| d.opacity(dim))
+            .hover(move |s| s.bg(hover_fill).opacity(1.0))
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .size(px(6.0))
+                    .rounded_full()
+                    .bg(okena_ui::theme::with_alpha(state_color, emphasis.bar_alpha)),
+            )
+            .child(
+                svg()
+                    .path("icons/terminal.svg")
+                    .flex_shrink_0()
+                    .size(px(10.0))
+                    .text_color(rgb(t.text_muted)),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_size(okena_ui::tokens::ui_text(12.0, cx))
+                    .text_color(rgb(if attention {
+                        t.text_primary
+                    } else {
+                        t.text_secondary
+                    }))
+                    .child(pane.name.clone()),
+            )
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .px(px(4.0))
+                    .rounded(px(3.0))
+                    .when(attention, |d| {
+                        d.bg(okena_ui::theme::with_alpha(state_color, 0.2))
+                    })
+                    .text_size(ui_text_ms(cx))
+                    .text_color(rgb(if attention { state_color } else { t.text_muted }))
+                    .child(pane.card.label()),
+            )
+            .tooltip(move |window, cx| {
+                gpui_component::tooltip::Tooltip::new(tip.clone()).build(window, cx)
+            })
+            .on_click(cx.listener(move |this, _, _window, cx| {
+                this.cursor_index = None;
+                let workspace = this.workspace.clone();
+                let window_id = this.window_id;
+                let (project_id, terminal_id) = (project_id.clone(), terminal_id.clone());
+                this.focus_manager.update(cx, |fm, cx| {
+                    workspace.update(cx, |ws, cx| {
+                        ws.focus_terminal_by_id(fm, window_id, &project_id, &terminal_id, cx);
+                    });
+                    cx.notify();
+                });
+            }))
+            .into_any_element()
+    }
+
     pub(super) fn render_agent_card(
         &self,
         row: &SessionRow,
@@ -1006,19 +1162,20 @@ impl Sidebar {
             .into_any_element()
     }
 
-    /// An agent and, when it has any, its sub-agents as lines under it.
+    /// An agent and its group's other members as lines under it: the agents
+    /// opened in other panes of its window, then the sessions listed under
+    /// it (started beside it or by it, on its task's sub-tasks, on the same
+    /// task or the same OpenSpec change).
     ///
-    /// The parent keeps its card; its sub-agents hang off a guide line below
-    /// it, one line each, so the family reads as one piece of work without a
-    /// second card per worker. The fold row counts
-    /// the sub-agents that want you, so a collapsed glance still tells you
-    /// whether to look inside — and it is what folds them away: clicking it
-    /// hides the sub-agents under the parent's card, which changes nothing
-    /// about where the group sits or whether it is pinned.
+    /// The card is the top session's; every member is one line, so a group
+    /// reads as one piece of work without a card per agent. The fold row
+    /// counts the members and those that want you. Folding hides only the
+    /// quiet members (`agent_groups::shown_members`): an agent that needs
+    /// you or is working stays in view, as the Active view's emphasis asks.
     ///
     /// `rows` is in `agent_tree` order, so a node's descendants follow it with
     /// a greater depth; this consumes them and returns how many rows it used.
-    fn render_agent_group(
+    pub(super) fn render_agent_group(
         &self,
         rows: &[SessionRow],
         group_repo: Option<&str>,
@@ -1026,15 +1183,21 @@ impl Sidebar {
     ) -> (AnyElement, usize) {
         let root = &rows[0];
         let mut used = 1;
-        let mut children: Vec<AnyElement> = Vec::new();
-        let mut child_states: Vec<CardState> = Vec::new();
+        // Each member under the card, with the strongest tier in it: its own
+        // and its pane agents', and its sub-agents' for a nested group.
+        let mut children: Vec<(AnyElement, AgentTier)> = Vec::new();
+        for pane in &root.panes {
+            children.push((self.render_pane_agent_line(pane, cx), AgentTier::of(pane.card)));
+        }
         while used < rows.len() && rows[used].depth > root.depth {
-            if rows[used].depth == root.depth + 1 {
-                child_states.push(rows[used].card);
-            }
             let (child, consumed) = self.render_agent_group(&rows[used..], group_repo, cx);
-            children.push(child);
-            used += consumed;
+            let tier = rows[used..used + consumed.max(1)]
+                .iter()
+                .map(SessionRow::tier)
+                .min()
+                .unwrap_or(AgentTier::Idle);
+            children.push((child, tier));
+            used += consumed.max(1);
         }
         let nested = root.depth > 0;
         let card = if nested {
@@ -1047,19 +1210,29 @@ impl Sidebar {
         }
 
         let t = theme(cx);
-        let attention = child_states.iter().any(|c| c.wants_attention());
+        let tiers: Vec<AgentTier> = children.iter().map(|(_, tier)| *tier).collect();
+        let attention = tiers.contains(&AgentTier::NeedsYou);
         let folded = self
             .sidebar_tree(cx)
             .is_some_and(|tree| tree.collapsed_agent_groups.contains(&root.info.id));
+        // Folding tidies away the quiet members only: one that needs you or
+        // works stays in view under its group.
+        let (shown, hidden) = agent_groups::shown_members(&tiers, folded);
+        let summary = agent_groups::fold_summary(&tiers, hidden);
         let fold_id = root.info.id.clone();
-        // No frame: the sub-agents hang off a thin guide under their parent,
-        // one line each, so a coordinator with five workers reads as one
-        // card and a short list rather than six cards.
+        // No frame: the members hang off a thin guide under the card, one
+        // line each, so a group of five reads as one card and a short list
+        // rather than six cards.
         let guide = if attention {
             okena_ui::theme::with_alpha(t.warning, 0.6)
         } else {
             okena_ui::theme::with_alpha(t.border, 0.9)
         };
+        let members: Vec<AnyElement> = children
+            .into_iter()
+            .zip(shown)
+            .filter_map(|((child, _), shown)| shown.then_some(child))
+            .collect();
         let group = v_flex()
             .w_full()
             .min_w_0()
@@ -1103,7 +1276,7 @@ impl Sidebar {
                                     } else {
                                         t.text_muted
                                     }))
-                                    .child(subtree_summary(&child_states)),
+                                    .child(summary),
                             )
                             .on_click(cx.listener({
                                 let fold_id = fold_id.clone();
@@ -1114,7 +1287,7 @@ impl Sidebar {
                                 }
                             })),
                     )
-                    .when(!folded, |d| d.children(children)),
+                    .children(members),
             );
         (group.into_any_element(), used)
     }
@@ -1163,7 +1336,7 @@ impl Sidebar {
         let order: Vec<String> = if self.agent_list_view(cx).is_active()
             && !self.active_agents_order.is_empty()
         {
-            self.active_agents_step_order()
+            self.active_agents_step_order(cx)
         } else {
             self.live_agent_order(workspace)
                 .into_iter()
@@ -1178,8 +1351,9 @@ impl Sidebar {
                         .project(id)
                         .and_then(|p| Some((p, p.agent_role()?)))
                         .is_some_and(|(p, role)| {
+                            // Its own agent, or one in its panes: the stop
+                            // is the session, whose window holds both.
                             self.live_session_row(p, role, workspace, None)
-                                .card
                                 .wants_attention()
                         })
             })
@@ -1415,7 +1589,7 @@ impl Sidebar {
             );
             let attention = sessions[i..i + used.max(1)]
                 .iter()
-                .any(|row| row.card.wants_attention());
+                .any(SessionRow::wants_attention);
             i += used.max(1);
             let id = repo.as_ref().map(|(id, _)| id.clone());
             let at = match buckets.iter().position(|b| b.id == id) {
@@ -1790,6 +1964,36 @@ impl Sidebar {
                         cx.listener(move |this, _, _window, cx| {
                             this.agent_menu = None;
                             this.drop_agent(&for_pin, drop.clone(), cx);
+                            cx.notify();
+                        }),
+                    ),
+            );
+        }
+        // Another agent on the same work, grouped with this one.
+        let start_label = {
+            let workspace = self.workspace.read(cx);
+            workspace.project(&id).map(|p| {
+                agent_groups::start_label(p.spec_key().is_some(), p.task_ref.is_some())
+            })
+        };
+        if let Some(label) = start_label {
+            let for_start = id.clone();
+            panel = panel.child(
+                okena_ui::menu::menu_item("agent-menu-start-in-group", "icons/plus.svg", label, &t)
+                    .debug_selector(|| "agent-menu-start-in-group".to_string())
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _window, cx| {
+                            this.agent_menu = None;
+                            this.dispatch_action_for_project(
+                                &for_start,
+                                ActionRequest::AgentStartInGroup {
+                                    project_id: for_start.clone(),
+                                    agent_command: None,
+                                    goal: String::new(),
+                                },
+                                cx,
+                            );
                             cx.notify();
                         }),
                     ),

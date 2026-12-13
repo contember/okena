@@ -765,8 +765,9 @@ pub(super) fn refine_vars(task: &Task) -> BTreeMap<String, String> {
     ])
 }
 
-/// The agents a task has beside the one doing it: each with its own card, its
-/// own brief and its own purpose, so each card lists only its own sessions.
+/// The agents a task has beside the one doing it: each a kind on the task's
+/// launcher, with its own brief and its own purpose, so each session it starts
+/// says what it was started to do.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum TaskHelper {
     BreakDown,

@@ -9,9 +9,12 @@
 //! agent activity all arrive on its snapshot — plus, for "your own" pull
 //! requests, the GitHub login the page asked the local daemon for once.
 
-use crate::views::components::agent_state::{session_state, state_rank};
+use crate::views::components::agent_state::session_state;
 use crate::views::host_route::connection_of;
 use crate::views::project_info::GitFacts;
+use crate::workspace::state::active_agents::{
+    ActiveAgent, CARD_RECENT_CAP, DEFAULT_IDLE_CUTOFF_MS, pick_for_card,
+};
 use crate::workspace::state::agent_links::{place_sessions, session_repos};
 use crate::workspace::state::{AgentSortMode, ProjectData, WindowId, Workspace};
 use okena_core::agent_activity::AgentActivity;
@@ -174,9 +177,15 @@ pub struct ProjectCard {
     pub ci: Option<CiCheckSummary>,
     /// What wants you, most urgent first. Empty when nothing does.
     pub attention: Vec<Attention>,
-    /// Live sessions working in the repository or any of its worktrees, on
-    /// any machine, wanting you first.
+    /// Every open session working in the repository or any of its
+    /// worktrees, on any machine: the first [`agents_shown`] are what the
+    /// card lists ([`pick_for_card`]: live ones wanting you first, then
+    /// recent ones), the rest are older and wait behind its footer.
+    ///
+    /// [`agents_shown`]: ProjectCard::agents_shown
     pub agents: Vec<CardAgent>,
+    /// How many of `agents` the card lists outright.
+    pub agents_shown: usize,
     /// The repository's open pull requests, yours first. `None` when there
     /// is no list: not on github.com, no token, or no poll answered yet.
     pub pull_requests: Option<Vec<CardPullRequest>>,
@@ -205,6 +214,8 @@ pub struct CardAgent {
     pub machine: String,
     /// What it last said it is doing.
     pub status: Option<String>,
+    /// Unix millis of its last meaningful activity, when one was recorded.
+    pub last_activity_at: Option<u64>,
 }
 
 impl CardAgent {
@@ -231,6 +242,16 @@ impl ProjectCard {
         self.checkouts
             .iter()
             .any(|c| c.machine != self.checkouts[0].machine)
+    }
+
+    /// The agents the card lists outright.
+    pub fn shown_agents(&self) -> &[CardAgent] {
+        &self.agents[..self.agents_shown]
+    }
+
+    /// The agents behind the card's "older agents" footer.
+    pub fn older_agents(&self) -> &[CardAgent] {
+        &self.agents[self.agents_shown..]
     }
 }
 
@@ -315,16 +336,18 @@ pub fn pr_problems(pr: &PrInfo, ci: Option<&CiCheckSummary>) -> Vec<PrProblem> {
 }
 
 /// Build every card the window shows. `running` says whether a terminal is
-/// alive in this client; `me` is the GitHub login, when known.
+/// alive in this client; `me` is the GitHub login, when known; `now` is the
+/// clock (Unix millis) recent agents are measured against.
 pub fn project_cards(
     ws: &Workspace,
     window_id: WindowId,
     running: &dyn Fn(&str) -> bool,
     me: Option<&str>,
+    now: u64,
 ) -> Vec<ProjectCard> {
     card_members(ws, window_id)
         .iter()
-        .filter_map(|members| project_card(ws, members, running, me))
+        .filter_map(|members| project_card(ws, members, running, me, now))
         .collect()
 }
 
@@ -334,6 +357,7 @@ pub fn project_card(
     members: &CardMembers,
     running: &dyn Fn(&str) -> bool,
     me: Option<&str>,
+    now: u64,
 ) -> Option<ProjectCard> {
     let repo = ws.project(&members.repo_id)?;
     let repos: Vec<&ProjectData> = members
@@ -402,10 +426,34 @@ pub fn project_card(
                         .as_ref()
                         .and_then(|a| a.status.clone())
                         .filter(|s| !s.trim().is_empty()),
+                    last_activity_at: p.last_activity_at,
                 }),
         );
     }
-    agents.sort_by_key(|a| (state_rank(a.state), a.name.to_lowercase()));
+    let picked = pick_for_card(
+        agents
+            .iter()
+            .map(|a| ActiveAgent {
+                id: a.project_id.clone(),
+                activity: a.state,
+                last_activity_at: a.last_activity_at,
+            })
+            .collect(),
+        now,
+        DEFAULT_IDLE_CUTOFF_MS,
+        CARD_RECENT_CAP,
+    );
+    // One row per session, in the picked order.
+    let mut by_id: std::collections::HashMap<String, CardAgent> = agents
+        .into_iter()
+        .map(|a| (a.project_id.clone(), a))
+        .collect();
+    let mut take = |ids: &[String]| -> Vec<CardAgent> {
+        ids.iter().filter_map(|id| by_id.remove(id)).collect()
+    };
+    let mut agents = take(&picked.shown);
+    let agents_shown = agents.len();
+    agents.extend(take(&picked.older));
 
     // ── Pull requests ───────────────────────────────────────────────────────
     // One GitHub repository, so one list, whichever machine's poll brought it.
@@ -475,6 +523,7 @@ pub fn project_card(
         ci: repo_git.and_then(|g| g.ci_checks.clone()),
         attention,
         agents,
+        agents_shown,
         pull_requests,
         extras: CardExtras::default(),
     })
@@ -569,6 +618,10 @@ mod tests {
         RepoPullRequest, ReviewDecision,
     };
     use okena_workspace::remote_sync::RemoteProjectSnapshot;
+
+    const HOUR: u64 = 60 * 60 * 1000;
+    /// The clock the cards are built at.
+    const NOW: u64 = 1_000 * HOUR;
 
     fn project(json: serde_json::Value) -> ProjectData {
         serde_json::from_value(json).unwrap()
@@ -716,7 +769,7 @@ mod tests {
         assert_eq!(members[0].repo_id, "r1", "this machine's checkout leads");
         assert_eq!(members[0].repo_ids, ["r1", "remote:dev:r1"]);
 
-        let cards = project_cards(&ws, WindowId::Main, &all_running, None);
+        let cards = project_cards(&ws, WindowId::Main, &all_running, None, NOW);
         let card = &cards[0];
         assert!(card.spans_machines());
         assert_eq!(card.checkouts.len(), 2);
@@ -777,7 +830,7 @@ mod tests {
                 },
             );
         }
-        let cards = project_cards(&ws, WindowId::Main, &all_running, None);
+        let cards = project_cards(&ws, WindowId::Main, &all_running, None, NOW);
         assert_eq!(cards.len(), 1);
         assert_eq!(cards[0].attention.len(), 1);
     }
@@ -796,7 +849,7 @@ mod tests {
         assert_eq!(members[0].worktree_ids, ["w1", "w2"]);
         assert!(members[1].worktree_ids.is_empty());
 
-        let cards = project_cards(&ws, WindowId::Main, &all_running, None);
+        let cards = project_cards(&ws, WindowId::Main, &all_running, None, NOW);
         assert_eq!(cards.len(), 2);
         assert_eq!(cards[0].agents.len(), 1);
         assert_eq!(
@@ -869,7 +922,7 @@ mod tests {
                 ..Default::default()
             },
         );
-        let cards = project_cards(&ws, WindowId::Main, &all_running, Some("me"));
+        let cards = project_cards(&ws, WindowId::Main, &all_running, Some("me"), NOW);
         assert!(cards[0].attention.is_empty());
         assert_eq!(cards[0].agents[0].state, AgentActivity::Working);
     }
@@ -895,7 +948,7 @@ mod tests {
         ] {
             set_activity(&mut ws, id, term, state);
         }
-        let cards = project_cards(&ws, WindowId::Main, &all_running, None);
+        let cards = project_cards(&ws, WindowId::Main, &all_running, None, NOW);
         let mut waiting: Vec<String> = cards[0]
             .attention
             .iter()
@@ -912,10 +965,39 @@ mod tests {
     }
 
     #[test]
+    fn a_card_lists_live_and_recent_agents_and_keeps_old_ones_behind_its_footer() {
+        let mut quiet = session("s2", "r1", "t2");
+        quiet.last_activity_at = Some(NOW - HOUR);
+        let mut old = session("s3", "r1", "t3");
+        old.last_activity_at = Some(NOW - 72 * HOUR);
+        let never = session("s4", "r1", "t4");
+        let mut ws = workspace(vec![
+            repo("r1", "widgets"),
+            session("s1", "r1", "t1"),
+            quiet,
+            old,
+            never,
+        ]);
+        set_activity(&mut ws, "s1", "t1", AgentActivity::Working);
+        // Only s1's terminal runs; the others are stopped.
+        let cards = project_cards(&ws, WindowId::Main, &|t| t == "t1", None, NOW);
+        let card = &cards[0];
+        let ids = |agents: &[super::CardAgent]| {
+            agents
+                .iter()
+                .map(|a| a.project_id.clone())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(ids(card.shown_agents()), ["s1", "s2"]);
+        assert_eq!(ids(card.older_agents()), ["s3", "s4"]);
+        assert_eq!(card.agents.len(), 4, "the full list is still there");
+    }
+
+    #[test]
     fn a_stopped_agent_does_not_need_attention_whatever_it_last_said() {
         let mut ws = workspace(vec![repo("r1", "widgets"), session("s1", "r1", "t1")]);
         set_activity(&mut ws, "s1", "t1", AgentActivity::Blocked);
-        let cards = project_cards(&ws, WindowId::Main, &|_| false, None);
+        let cards = project_cards(&ws, WindowId::Main, &|_| false, None, NOW);
         assert!(cards[0].attention.is_empty());
         assert!(!cards[0].agents[0].running());
     }
@@ -930,7 +1012,7 @@ mod tests {
             worktree("w1", "r1", "feat/a"),
             s,
         ]);
-        let cards = project_cards(&ws, WindowId::Main, &all_running, None);
+        let cards = project_cards(&ws, WindowId::Main, &all_running, None, NOW);
         assert_eq!(
             cards[0].agents.len(),
             1,
@@ -949,7 +1031,7 @@ mod tests {
             closed,
             session("s2", "r2", "t2"),
         ]);
-        let cards = project_cards(&ws, WindowId::Main, &all_running, None);
+        let cards = project_cards(&ws, WindowId::Main, &all_running, None, NOW);
         assert!(cards[0].agents.is_empty());
         assert_eq!(cards[1].agents.len(), 1);
     }
@@ -978,7 +1060,7 @@ mod tests {
                 ..Default::default()
             },
         );
-        let cards = project_cards(&ws, WindowId::Main, &all_running, Some("me"));
+        let cards = project_cards(&ws, WindowId::Main, &all_running, Some("me"), NOW);
         let prs: Vec<(u32, Vec<PrProblem>)> = cards[0]
             .attention
             .iter()
@@ -1011,7 +1093,7 @@ mod tests {
                 ..Default::default()
             },
         );
-        let cards = project_cards(&ws, WindowId::Main, &all_running, None);
+        let cards = project_cards(&ws, WindowId::Main, &all_running, None, NOW);
         assert!(cards[0].pull_requests.is_none());
         assert_eq!(
             cards[0].attention,
@@ -1048,7 +1130,7 @@ mod tests {
                 ..Default::default()
             },
         );
-        let cards = project_cards(&ws, WindowId::Main, &all_running, Some("me"));
+        let cards = project_cards(&ws, WindowId::Main, &all_running, Some("me"), NOW);
         let order: Vec<u32> = cards[0]
             .pull_requests
             .as_ref()
@@ -1059,7 +1141,7 @@ mod tests {
         assert_eq!(order, [3, 2, 1, 4]);
 
         // Without a login, nothing is "yours", and branches still lead.
-        let cards = project_cards(&ws, WindowId::Main, &all_running, None);
+        let cards = project_cards(&ws, WindowId::Main, &all_running, None, NOW);
         let first = &cards[0].pull_requests.as_ref().unwrap()[0];
         assert_eq!(first.pr.pr.number, 2);
         assert!(!first.mine && first.from_here);

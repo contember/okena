@@ -51,6 +51,9 @@ pub struct ProjectsOverview {
     /// The checks of listed pull requests, by repository id: read when a
     /// PR's CI chip opens, since the list itself brings only counts.
     pr_checks: HashMap<String, RepoPrChecks>,
+    /// Cards whose older agents are shown, by repository id: the footer
+    /// under a card's agents toggles it.
+    expanded_agents: HashSet<String>,
     _observe: Subscription,
 }
 
@@ -85,6 +88,7 @@ impl ProjectsOverview {
             scroll: ScrollHandle::new(),
             project_client: None,
             pr_checks: HashMap::new(),
+            expanded_agents: HashSet::new(),
             _observe: observe,
         }
     }
@@ -251,7 +255,7 @@ mod tests {
     }
 
     /// Two repositories; the first with a worktree and an agent session
-    /// working in it, each with a terminal.
+    /// working in it, each with a terminal, the session recently active.
     fn data() -> WorkspaceData {
         let terminal = |id: &str| {
             let mut node = LayoutNode::new_terminal();
@@ -282,6 +286,10 @@ mod tests {
             "custom_session": "Tidy the widgets",
         }));
         agent.layout = terminal("t-s1");
+        // Nothing runs in the test, so the session is stopped: active just
+        // now, it is a recent agent the card lists rather than an older one
+        // behind its footer.
+        agent.last_activity_at = Some(okena_ui::ago::now_millis());
 
         let mut data = WorkspaceData::empty();
         data.project_order = ["r1", "r2", "w1", "s1"].map(String::from).to_vec();

@@ -40,12 +40,12 @@ use okena_terminal::TerminalsRegistry;
 /// Whether `error` is a daemon refusing an action because it predates it:
 /// serde's message about an unknown tag, not anything the action returned.
 /// A remote machine (a devbox) running an older okena answers this way.
-pub(super) fn is_older_daemon(error: &str) -> bool {
+pub(crate) fn is_older_daemon(error: &str) -> bool {
     error.contains("unknown variant `")
 }
 
 /// What to show instead of the raw refusal from an older daemon.
-pub(super) const OLDER_DAEMON: &str =
+pub(crate) const OLDER_DAEMON: &str =
     "This machine runs an older okena that can't do this yet. Update it to use this here.";
 
 /// Where the panel is being shown, and so how much it draws.
@@ -811,6 +811,47 @@ impl AgentSessionPanel {
                         cx,
                     ),
                 }
+            });
+        })
+        .detach();
+    }
+
+    /// Start another agent on this session's work — its change, its task —
+    /// grouped with it in the Agents list (`AgentStartInGroup`). Its own
+    /// session, terminal and panel; the group is only how they are listed.
+    pub(super) fn start_in_group(&mut self, cx: &mut Context<Self>) {
+        let client = self.client.clone();
+        let daemon_id =
+            okena_transport::client::strip_prefix(&self.project_id, client.connection_id());
+        cx.spawn(async move |_this, cx| {
+            let result = crate::blocking::unblock(move || {
+                client.post_action(okena_core::api::ActionRequest::AgentStartInGroup {
+                    project_id: daemon_id,
+                    agent_command: None,
+                    goal: String::new(),
+                })
+            })
+            .await;
+            cx.update(|cx| match result {
+                Ok(answer) => {
+                    let name = answer
+                        .as_ref()
+                        .and_then(|a| a.get("name"))
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("another agent")
+                        .to_string();
+                    crate::views::panels::toast::ToastManager::success(
+                        format!("Started {name} in this group"),
+                        cx,
+                    );
+                }
+                Err(error) if is_older_daemon(&error) => {
+                    crate::views::panels::toast::ToastManager::error(OLDER_DAEMON, cx)
+                }
+                Err(error) => crate::views::panels::toast::ToastManager::error(
+                    format!("Could not start another agent: {error}"),
+                    cx,
+                ),
             });
         })
         .detach();

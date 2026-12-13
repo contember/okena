@@ -96,24 +96,9 @@ pub fn agent_color(key: &str, family: Option<AgentColor>) -> AgentColor {
     })
 }
 
-/// A subtree's summary for its container header: how many sub-agents, and how
-/// many of them want you.
-pub fn subtree_summary(children: &[CardState]) -> String {
-    let waiting = children.iter().filter(|c| c.wants_attention()).count();
-    let noun = if children.len() == 1 {
-        "sub-agent"
-    } else {
-        "sub-agents"
-    };
-    match waiting {
-        0 => format!("{} {noun}", children.len()),
-        n => format!("{} {noun} · {n} need you", children.len()),
-    }
-}
-
 #[cfg(test)]
 mod tests {
-    use super::{CardState, agent_color, card_state, subtree_summary};
+    use super::{CardState, agent_color, card_state};
 
     #[test]
     fn a_running_agent_shows_what_the_daemon_says() {
@@ -179,14 +164,5 @@ mod tests {
     fn a_sub_agent_has_its_parents_colour() {
         let parent = agent_color("epic", None);
         assert_eq!(agent_color("story", Some(parent)), parent);
-    }
-
-    #[test]
-    fn a_subtree_summary_counts_what_needs_you() {
-        assert_eq!(
-            subtree_summary(&[CardState::Working, CardState::NeedsInput]),
-            "2 sub-agents · 1 need you"
-        );
-        assert_eq!(subtree_summary(&[CardState::Working]), "1 sub-agent");
     }
 }

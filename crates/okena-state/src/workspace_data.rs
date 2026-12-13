@@ -186,6 +186,33 @@ impl ProjectData {
             || self.is_task_draft_session()
     }
 
+    /// The OpenSpec change this session works on: the one linked to it
+    /// (`AgentSessionState::spec`), else the one it drafts. What groups the
+    /// agents on one change in the Agents list.
+    pub fn spec_key(&self) -> Option<&str> {
+        self.agent
+            .as_ref()
+            .and_then(|a| a.spec.as_ref())
+            .and_then(|link| link.change.as_deref())
+            .or(self.spec_change.as_deref())
+            .filter(|change| !change.trim().is_empty())
+    }
+
+    /// Which of this session's panes runs its own agent, and which other
+    /// panes run agents of their own ("pane agents"), given which terminals
+    /// run an agent at all. See [`crate::agent_groups::split_panes`].
+    pub fn pane_split(&self, runs_agent: impl Fn(&str) -> bool) -> crate::agent_groups::PaneSplit {
+        let Some(layout) = self.layout.as_ref() else {
+            return crate::agent_groups::PaneSplit::default();
+        };
+        crate::agent_groups::split_panes(
+            layout.agent_terminal_path().is_some(),
+            layout.agent_terminal_id().as_deref(),
+            &layout.collect_terminal_ids(),
+            runs_agent,
+        )
+    }
+
     /// The shell a pane that inherits (`ShellType::Default`) takes from this
     /// project, before the global setting.
     ///

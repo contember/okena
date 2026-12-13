@@ -266,6 +266,57 @@ how those agents link the session they were started for.
   (`task_change`).
 - **Agents on this change** on the panel lists every open session whose link,
   automatic or not, or whose starter's link, is on the change.
+- **Tasks view project headings** carry the project's change as a chip
+  (`spec <id> · 3/7 · 2 agents`, amber when an agent waits on you); a click
+  opens the change. The chevron folds the project; the rest of the heading
+  selects it.
+
+### A Linear project in the Tasks view
+
+Selecting a project's heading shows the project in the detail pane, in place
+of a task:
+
+- **Where it stands:** its status, progress (with a bar), lead, start and
+  target dates, and **Copy link** / **Open in Linear**.
+- **SPEC:** the change as one card: its id, phase, the proposal's title and
+  tasks done/total with a bar. A click opens its `proposal.md` in the Library,
+  as the session panel's change chip does; nothing opens while the change is
+  only on `origin/spec/<id>` or not found on this machine. The tooltip says how
+  the change was found.
+- **AGENTS:** every open agent session started on one of the project's tasks,
+  linked to the project or one of its tickets, or on its change
+  (`project_sessions`), with who waits on you. A click focuses the session.
+- **STATUS:** the project's tasks counted by status in workflow order
+  (`3 Todo · 2 In Progress · 1 In Review · 5 Done`, `state_counts`).
+- **MILESTONES:** each with its target date and tasks done/total, counted from
+  the tasks in it (`milestone_progress`).
+- **TASKS:** every task in the project, open or closed, by status; a click
+  selects the task.
+- **DESCRIPTION:** the project's document as Markdown, else its one-line
+  summary.
+
+The project is read by `task_group_detail` (Linear's `project` query: up to 250
+issues, saying when there are more). A daemon without it still shows the
+heading's status and progress and the tasks the list holds, with a note to
+update it.
+
+The change a project carries (`project_change`), first match wins:
+
+1. the project's description naming one (``Part of OpenSpec change `<id>` ``
+   or `openspec/changes/<id>/`);
+2. a session linked to the project (`linear_project` is its name or page URL)
+   with a change;
+3. the change most of the project's tickets name in their descriptions (on a
+   tie, the first named);
+4. a session linked to one of the project's tickets with a change.
+
+The change is read by `spec_change_locate`, which needs no session: it looks,
+in order, in the roots of sessions on the change, every session link's root,
+the workspace's projects holding an `openspec/` tree, and the machine's
+registered OpenSpec stores, the same way `spec_change_status` does (spec
+worktree, checkout, `origin/spec/<id>`, archive). A daemon without it is asked
+`spec_change_status` for a session on the change instead. Changes are read
+when the task list loads and when a project is selected.
 
 ### On the session panel
 
@@ -307,9 +358,15 @@ The section is a heading (**SPEC**, with a ⋯ menu) over one card
 Under the card: "Linked from <source>" in muted text, with **Undo** as a text
 link only when detection made the link, then the other open agents on the
 change (a click opens one). The ⋯ menu holds the rest: Open change, Open in
-Linear, Change link…, Undo auto-link, Make this a task (when there is no
-ticket), Detect again, Unlink. A session on its starter's change shows the
-card with "via the session that started it" and only the Open entries.
+Linear, **New agent on this spec** (when there is a change), Change link…,
+Undo auto-link, Make this a task (when there is no ticket), Detect again,
+Unlink. A session on its starter's change shows the card with "via the
+session that started it" and only the Open entries and New agent.
+
+**New agent on this spec** starts another agent on the same change
+(`agent_start_in_group`): its own session, terminal and panel, in the same
+directory, carrying the change, listed in this session's group in the Agents
+list. See [agent groups](agent-status.md#agent-groups).
 
 The unlinked placeholder is one card: a sentence (not linked; looking…; no
 match found; detection failed), one primary button, and the other actions as

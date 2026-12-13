@@ -23,6 +23,7 @@ use std::path::{Path, PathBuf};
 
 pub use okena_layout::{LayoutNode, SplitDirection};
 pub use okena_state::active_agents;
+pub use okena_state::agent_groups;
 pub use okena_state::agent_links;
 pub use okena_state::agent_order;
 pub use okena_state::agent_tree;

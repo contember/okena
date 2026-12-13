@@ -11,6 +11,10 @@
 //! [`AgentTier::of`] is also what the agent cards are styled by, in both the
 //! Active view and the project-grouped one, so a card's look and its place in
 //! the list come from one classification.
+//!
+//! The Projects overview's cards list a repository's agents by the same
+//! tiers and the same idle cutoff, through [`pick_for_card`]: every live
+//! agent, a few recent ones, the rest behind a footer.
 
 use okena_core::agent_activity::AgentActivity;
 
@@ -145,6 +149,68 @@ pub fn hold_order(
     out
 }
 
+/// Most agents that are no longer live a Projects overview card lists
+/// outright; older ones wait behind the card's "older agents" footer.
+pub const CARD_RECENT_CAP: usize = 5;
+
+/// Whether an agent doing `activity` is live: it needs you, it is working,
+/// or it sits at its prompt waiting for a next turn. Done and stopped
+/// sessions are not.
+pub const fn is_live(activity: AgentActivity) -> bool {
+    !matches!(AgentTier::of(activity), AgentTier::Idle)
+        || matches!(activity, AgentActivity::Waiting)
+}
+
+/// What a Projects overview card lists of a repository's agents.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CardAgents {
+    /// Listed outright, in display order: every live agent, then the most
+    /// recent of the rest.
+    pub shown: Vec<String>,
+    /// Behind the footer, most recent first (never active last).
+    pub older: Vec<String>,
+}
+
+/// Split a card's agents into the ones it lists and the older ones.
+///
+/// Every live agent ([`is_live`]) is listed, however long ago it last
+/// stamped activity: the ones that need you first, then the working ones,
+/// then the ones waiting at their prompt. After them come agents that are no
+/// longer live but were active within `cutoff_ms` of `now`, most recent
+/// first, at most `cap` of them. Everything else is older: quiet for longer
+/// than the cutoff, never stamped any activity, or past the cap.
+pub fn pick_for_card(agents: Vec<ActiveAgent>, now: u64, cutoff_ms: u64, cap: usize) -> CardAgents {
+    let live_rank = |a: AgentActivity| match AgentTier::of(a) {
+        AgentTier::NeedsYou => 0,
+        AgentTier::Working => 1,
+        AgentTier::Idle => 2,
+    };
+    let by_recency = |a: &ActiveAgent, b: &ActiveAgent| {
+        b.last_activity_at
+            .cmp(&a.last_activity_at)
+            .then_with(|| a.id.cmp(&b.id))
+    };
+    let (mut live, rest): (Vec<ActiveAgent>, Vec<ActiveAgent>) =
+        agents.into_iter().partition(|a| is_live(a.activity));
+    live.sort_by(|a, b| {
+        live_rank(a.activity)
+            .cmp(&live_rank(b.activity))
+            .then_with(|| by_recency(a, b))
+    });
+    let (mut recent, mut older): (Vec<ActiveAgent>, Vec<ActiveAgent>) =
+        rest.into_iter().partition(|a| {
+            a.last_activity_at
+                .is_some_and(|at| now.saturating_sub(at) <= cutoff_ms)
+        });
+    recent.sort_by(by_recency);
+    older.extend(recent.drain(cap.min(recent.len())..));
+    older.sort_by(by_recency);
+    CardAgents {
+        shown: live.into_iter().chain(recent).map(|a| a.id).collect(),
+        older: older.into_iter().map(|a| a.id).collect(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -162,6 +228,83 @@ mod tests {
 
     fn ids(list: &[(AgentTier, String)]) -> Vec<&str> {
         list.iter().map(|(_, id)| id.as_str()).collect()
+    }
+
+    fn card(agents: Vec<ActiveAgent>, cap: usize) -> CardAgents {
+        pick_for_card(agents, NOW, DEFAULT_IDLE_CUTOFF_MS, cap)
+    }
+
+    #[test]
+    fn a_card_lists_every_live_agent_however_old() {
+        let old = Some(NOW - 1000 * HOUR);
+        let picked = card(
+            vec![
+                agent("asks", AgentActivity::NeedsInput, old),
+                agent("busy", AgentActivity::Working, None),
+                agent("prompt", AgentActivity::Waiting, old),
+            ],
+            0,
+        );
+        assert_eq!(picked.shown, ["asks", "busy", "prompt"]);
+        assert!(picked.older.is_empty());
+    }
+
+    #[test]
+    fn a_card_lists_quiet_agents_only_within_the_window() {
+        let picked = card(
+            vec![
+                agent("today", AgentActivity::Stopped, Some(NOW - HOUR)),
+                agent("edge", AgentActivity::Done, Some(NOW - 24 * HOUR)),
+                agent("last-week", AgentActivity::Stopped, Some(NOW - 7 * 24 * HOUR)),
+                agent("never", AgentActivity::Stopped, None),
+            ],
+            CARD_RECENT_CAP,
+        );
+        assert_eq!(picked.shown, ["today", "edge"]);
+        assert_eq!(picked.older, ["last-week", "never"]);
+    }
+
+    #[test]
+    fn a_card_caps_recent_agents_and_counts_the_rest_as_older() {
+        let agents = (0..8)
+            .map(|i| agent(&format!("s{i}"), AgentActivity::Stopped, Some(NOW - i * HOUR)))
+            .chain([agent("old", AgentActivity::Stopped, Some(NOW - 100 * HOUR))])
+            .collect();
+        let picked = card(agents, 5);
+        assert_eq!(picked.shown, ["s0", "s1", "s2", "s3", "s4"]);
+        // Past the cap, then past the window, most recent first.
+        assert_eq!(picked.older, ["s5", "s6", "s7", "old"]);
+    }
+
+    #[test]
+    fn a_card_orders_needs_you_then_working_then_waiting_then_recent() {
+        let picked = card(
+            vec![
+                agent("recent", AgentActivity::Done, Some(NOW)),
+                agent("prompt", AgentActivity::Waiting, Some(NOW)),
+                agent("busy-old", AgentActivity::Working, Some(NOW - 2 * HOUR)),
+                agent("busy-new", AgentActivity::Working, Some(NOW - HOUR)),
+                agent("blocked", AgentActivity::Blocked, Some(NOW - 3 * HOUR)),
+            ],
+            CARD_RECENT_CAP,
+        );
+        assert_eq!(
+            picked.shown,
+            ["blocked", "busy-new", "busy-old", "prompt", "recent"]
+        );
+    }
+
+    #[test]
+    fn a_card_with_only_old_agents_lists_none() {
+        let picked = card(
+            vec![
+                agent("a", AgentActivity::Stopped, Some(NOW - 48 * HOUR)),
+                agent("b", AgentActivity::Done, Some(NOW - 30 * HOUR)),
+            ],
+            CARD_RECENT_CAP,
+        );
+        assert!(picked.shown.is_empty());
+        assert_eq!(picked.older, ["b", "a"]);
     }
 
     #[test]

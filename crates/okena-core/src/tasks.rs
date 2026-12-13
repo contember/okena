@@ -385,6 +385,105 @@ impl Task {
     }
 }
 
+/// One group in full — a Linear project, say: what the Tasks view shows when
+/// the group's own heading is selected rather than one of its tasks.
+///
+/// Every field past `group` is optional on the wire, so a provider that knows
+/// less (or a daemon that knew less when this was written) still answers.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct TaskGroupDetail {
+    /// Its id, name, status, progress and page, as a task's `groups` carry it.
+    pub group: TaskGroup,
+    /// The group's own write-up, as Markdown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    /// Who leads it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lead: Option<String>,
+    /// Planned dates, as the provider writes them (`2026-03-31`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_date: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_date: Option<String>,
+    /// Its milestones, in the provider's order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub milestones: Vec<GroupMilestone>,
+    /// Every task in it, open or closed, whoever holds it.
+    #[serde(default)]
+    pub tasks: Vec<Task>,
+    /// The provider had more tasks than one answer carries: counts made from
+    /// `tasks` are a lower bound.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub truncated: bool,
+}
+
+/// A milestone inside a group.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GroupMilestone {
+    pub id: String,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_date: Option<String>,
+}
+
+/// How many tasks share one status.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StateCount {
+    /// The status as shown: the provider's word, see [`Task::status_name`].
+    pub name: String,
+    pub state: TaskState,
+    pub count: usize,
+}
+
+/// Count `tasks` by status, in the order work moves through them: Backlog,
+/// Todo, In Progress, In Review, Done, Canceled. Statuses of one category
+/// (a team's "In Review" and "QA" are both review) keep the order they were
+/// first seen in.
+pub fn state_counts(tasks: &[Task]) -> Vec<StateCount> {
+    let mut out: Vec<StateCount> = Vec::new();
+    for task in tasks {
+        let name = task.status_name();
+        match out.iter_mut().find(|c| c.name == name) {
+            Some(c) => c.count += 1,
+            None => out.push(StateCount {
+                name: name.to_string(),
+                state: task.state,
+                count: 1,
+            }),
+        }
+    }
+    out.sort_by_key(|c| workflow_rank(c.state));
+    out
+}
+
+/// Where a state sits along the work, first to last.
+fn workflow_rank(state: TaskState) -> u8 {
+    match state {
+        TaskState::Backlog => 0,
+        TaskState::Todo => 1,
+        TaskState::InProgress => 2,
+        TaskState::InReview => 3,
+        TaskState::Done => 4,
+        TaskState::Canceled => 5,
+        TaskState::Unknown => 6,
+    }
+}
+
+/// How far a milestone has come, counted from the tasks in it: `(done,
+/// total)`, where cancelled tasks count for neither.
+pub fn milestone_progress(tasks: &[Task], milestone_id: &str) -> (usize, usize) {
+    tasks
+        .iter()
+        .filter(|t| t.state != TaskState::Canceled)
+        .filter(|t| {
+            t.group(&GroupAxis::Milestone)
+                .is_some_and(|g| g.id == milestone_id)
+        })
+        .fold((0, 0), |(done, total), t| {
+            (done + usize::from(t.state == TaskState::Done), total + 1)
+        })
+}
+
 /// A saved, hard scope on one connection's tasks.
 ///
 /// The Tasks filter bar's two rules, kept somewhere they can be persisted and
@@ -1125,5 +1224,100 @@ mod task_scope_tests {
         scope.toggle_label("infra");
         scope.toggle_status("Todo");
         assert_eq!(scope.selected_count(), 4);
+    }
+}
+
+#[cfg(test)]
+mod group_detail_tests {
+    use super::*;
+
+    fn task(key: &str, state: TaskState, name: &str, milestone: Option<&str>) -> Task {
+        Task {
+            id: TaskId::new("linear", key),
+            display_key: key.into(),
+            title: key.into(),
+            description: None,
+            state,
+            state_name: name.into(),
+            url: String::new(),
+            branch_name: String::new(),
+            updated_at: String::new(),
+            kind: Default::default(),
+            parent_id: None,
+            parent_key: None,
+            labels: Vec::new(),
+            groups: milestone
+                .map(|m| TaskGroup::new(GroupAxis::Milestone, m, m))
+                .into_iter()
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn counts_follow_the_work_from_todo_to_done() {
+        let tasks = [
+            task("ENG-1", TaskState::Done, "Done", None),
+            task("ENG-2", TaskState::Todo, "Todo", None),
+            task("ENG-3", TaskState::InReview, "In Review", None),
+            task("ENG-4", TaskState::Todo, "Todo", None),
+            task("ENG-5", TaskState::InProgress, "In Progress", None),
+        ];
+        let counts: Vec<(String, usize)> = state_counts(&tasks)
+            .into_iter()
+            .map(|c| (c.name, c.count))
+            .collect();
+        assert_eq!(
+            counts,
+            vec![
+                ("Todo".into(), 2),
+                ("In Progress".into(), 1),
+                ("In Review".into(), 1),
+                ("Done".into(), 1),
+            ]
+        );
+    }
+
+    #[test]
+    fn two_statuses_of_one_category_are_counted_apart() {
+        let tasks = [
+            task("ENG-1", TaskState::InReview, "QA", None),
+            task("ENG-2", TaskState::InReview, "In Review", None),
+            task("ENG-3", TaskState::InReview, "QA", None),
+        ];
+        let counts: Vec<(String, usize)> = state_counts(&tasks)
+            .into_iter()
+            .map(|c| (c.name, c.count))
+            .collect();
+        assert_eq!(counts, vec![("QA".into(), 2), ("In Review".into(), 1)]);
+    }
+
+    #[test]
+    fn no_tasks_count_nothing() {
+        assert!(state_counts(&[]).is_empty());
+    }
+
+    #[test]
+    fn a_milestone_counts_its_own_tasks_and_skips_cancelled_ones() {
+        let tasks = [
+            task("ENG-1", TaskState::Done, "Done", Some("m1")),
+            task("ENG-2", TaskState::Todo, "Todo", Some("m1")),
+            task("ENG-3", TaskState::Canceled, "Canceled", Some("m1")),
+            task("ENG-4", TaskState::Done, "Done", Some("m2")),
+            task("ENG-5", TaskState::Done, "Done", None),
+        ];
+        assert_eq!(milestone_progress(&tasks, "m1"), (1, 2));
+        assert_eq!(milestone_progress(&tasks, "m2"), (1, 1));
+        assert_eq!(milestone_progress(&tasks, "m3"), (0, 0));
+    }
+
+    #[test]
+    fn a_detail_from_a_daemon_that_sends_only_the_group_still_reads() {
+        let detail: TaskGroupDetail = serde_json::from_value(serde_json::json!({
+            "group": { "axis": "project", "id": "p1", "name": "Export" }
+        }))
+        .expect("decodes");
+        assert_eq!(detail.group.name, "Export");
+        assert!(detail.tasks.is_empty() && detail.milestones.is_empty());
+        assert!(!detail.truncated);
     }
 }

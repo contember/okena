@@ -262,10 +262,22 @@ agent's CLI can take them.
 
 Projects and context are picked with a **Projects** and a **Context** chip
 search, always in a dialog. The New agent dialog shows them directly. Every
-other launcher — Start work, Break down, Refine, New change, Write with an
-agent and Refine with agent — stays uncluttered: its gear opens a dialog with
-the chip searches, and what is picked there stays with the launcher until it
-starts.
+other launcher — a task's launcher, New change, Write with an agent and Refine
+with agent — stays uncluttered: its gear opens a dialog with the chip searches,
+and what is picked there stays with the launcher until it starts.
+
+A task's detail has one launcher. Its top row picks what to do — **Start
+work** (`task-start`, or `task-coordinate` when the parent splits it), **Refine**
+(`task-refine`) or **Break down** (`break-down`, which files sub-tasks) — and
+the line under its title says what that does: the branch and projects for
+Start work, a one-line description for the others. The default is Start work,
+or Refine once the task has work under way. The agent and model picked on the
+pill are kept per kind while the task is shown, so switching kinds keeps each
+one's choice. Under it, every session on the task is listed with what it was
+started for — implementation, refinement or break-down — its agent and how it
+is doing; clicking one opens it. Several at once are expected, and a running
+one never hides the way to start another. Start work on a task whose branch is
+taken opens the Start work dialog for a new branch.
 
 - **Search:** type to narrow the results. ↑/↓ move, Enter adds the highlighted
   result as a chip, Backspace in an empty box removes the last chip, Esc closes
@@ -291,7 +303,7 @@ starts.
 - **Not mapped:** a chosen project that has never been scanned gets a hint row
   in the results. **Scan** starts its [project scan](project-map.md#scanning),
   and its entries show up once the map is written.
-- **On a card:** the projects on Break down, Refine and the document cards only
+- **On a card:** the projects on a task's Break down and Refine, and on the document cards, only
   rank context and are named in the brief; they create nothing.
 
 ### What the agent gets

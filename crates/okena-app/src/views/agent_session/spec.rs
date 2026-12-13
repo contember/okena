@@ -479,6 +479,7 @@ impl AgentSessionPanel {
                     SpecAction::Detect => "icons/search.svg",
                     SpecAction::CreateSpec => "icons/sparkles.svg",
                     SpecAction::MakeTask => "icons/kanban.svg",
+                    SpecAction::NewAgent => "icons/plus.svg",
                 };
                 if action == SpecAction::Unlink {
                     panel = panel.child(okena_ui::menu::menu_separator(&t));
@@ -526,6 +527,7 @@ impl AgentSessionPanel {
             SpecAction::Detect => self.detect_again(cx),
             SpecAction::CreateSpec => self.make_tracked("spec", cx),
             SpecAction::MakeTask => self.make_tracked("task", cx),
+            SpecAction::NewAgent => self.start_in_group(cx),
             SpecAction::OpenChange | SpecAction::OpenInLinear => {
                 let Some(link) = self.spec.link.clone() else { return };
                 let chips = spec_card::chips(&link, self.spec.status.as_ref(), &self.spec_root(&link, cx), &self.known_tickets());

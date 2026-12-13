@@ -557,3 +557,139 @@ fn an_instruction_goes_to_the_agent_not_the_shell_in_front() {
     );
     assert!(matches!(result, super::ActionResult::Err(_)));
 }
+
+/// A session whose agent runs in `a`, with a split `b` beside it.
+fn session_with_a_split() -> Workspace {
+    workspace(project(
+        true,
+        Some(agent_launch()),
+        LayoutNode::Split {
+            direction: SplitDirection::Horizontal,
+            sizes: vec![50.0, 50.0],
+            children: vec![pane(Some("a"), true), pane(Some("b"), false)],
+        },
+    ))
+}
+
+fn report(ws: &mut Workspace, terminal: Option<&str>, status: &str) {
+    let result = super::tasks::report_status(
+        ws,
+        "session".into(),
+        status.into(),
+        Some(okena_core::harness::AgentState::NeedsInput),
+        Some("which one?".into()),
+        Vec::new(),
+        terminal.map(str::to_string),
+        &mut TestCx,
+    );
+    if let super::ActionResult::Err(e) = result {
+        panic!("{e}");
+    }
+}
+
+#[test]
+fn a_pane_agents_report_is_its_own_not_the_sessions() {
+    let mut ws = session_with_a_split();
+    report(&mut ws, Some("b"), "reviewing the diff");
+    let agent = ws
+        .project("session")
+        .and_then(|p| p.agent.clone())
+        .expect("agent state");
+    assert_eq!(agent.status, None, "the session agent's report is untouched");
+    let pane = agent.panes.get("b").expect("the pane's report");
+    assert_eq!(pane.status.as_deref(), Some("reviewing the diff"));
+    assert_eq!(pane.question.as_deref(), Some("which one?"));
+    assert!(pane.reported_at.is_some());
+}
+
+#[test]
+fn the_agent_panes_report_and_one_without_a_terminal_are_the_sessions() {
+    let mut ws = session_with_a_split();
+    report(&mut ws, Some("a"), "from the agent pane");
+    report(&mut ws, None, "from an older agent");
+    let agent = ws
+        .project("session")
+        .and_then(|p| p.agent.clone())
+        .expect("agent state");
+    assert_eq!(agent.status.as_deref(), Some("from an older agent"));
+    assert!(agent.panes.is_empty());
+}
+
+#[test]
+fn another_agent_in_the_group_runs_beside_it_on_the_same_change() {
+    let dir = std::env::temp_dir();
+    let mut p = project(true, Some(agent_launch()), pane(Some("a"), true));
+    p.path = dir.to_string_lossy().into_owned();
+    p.agent = Some(okena_core::harness::AgentSessionState {
+        spec: Some(okena_core::spec_work::SpecLink {
+            change: Some("add-search".into()),
+            group: Some(2),
+            ticket: Some("ENG-123".into()),
+            ..Default::default()
+        }),
+        ..Default::default()
+    });
+    let mut ws = workspace(p);
+    let terminals: TerminalsRegistry = Arc::new(Default::default());
+    let backend = RecordingBackend::default();
+
+    let result = super::tasks::start_in_group(
+        &mut ws,
+        crate::workspace::state::WindowId::Main,
+        "session".into(),
+        None,
+        String::new(),
+        &backend,
+        &terminals,
+        &settings(),
+        &mut TestCx,
+    );
+    let reply = match result {
+        super::ActionResult::Ok(Some(reply)) => reply,
+        super::ActionResult::Ok(None) => panic!("no reply"),
+        super::ActionResult::Err(e) => panic!("{e}"),
+    };
+    assert_eq!(reply["group"], "session");
+    let id = reply["project_id"].as_str().expect("new id");
+    let started = ws.project(id).expect("the new session");
+    assert_eq!(started.started_by.as_deref(), Some("session"));
+    assert_eq!(started.path, dir.to_string_lossy());
+    assert_eq!(started.name, "Session #2");
+    let link = started
+        .agent
+        .as_ref()
+        .and_then(|a| a.spec.clone())
+        .expect("the change is carried");
+    assert_eq!(link.change.as_deref(), Some("add-search"));
+    assert_eq!(link.ticket, None, "the other agent's part is not");
+    assert_eq!(started.spec_key(), Some("add-search"));
+
+    // A third, started from the second, joins the same group.
+    let result = super::tasks::start_in_group(
+        &mut ws,
+        crate::workspace::state::WindowId::Main,
+        id.to_string(),
+        None,
+        String::new(),
+        &backend,
+        &terminals,
+        &settings(),
+        &mut TestCx,
+    );
+    let reply = match result {
+        super::ActionResult::Ok(Some(reply)) => reply,
+        super::ActionResult::Ok(None) => panic!("no reply"),
+        super::ActionResult::Err(e) => panic!("{e}"),
+    };
+    assert_eq!(reply["group"], "session");
+    let third = ws
+        .project(reply["project_id"].as_str().expect("id"))
+        .expect("third");
+    assert_eq!(third.name, "Session #3");
+}
+
+#[test]
+fn the_default_brief_names_the_change_or_the_task() {
+    assert!(super::tasks::group_goal(Some("add-search"), None).contains("`add-search`"));
+    assert_eq!(super::tasks::group_goal(None, None), "");
+}

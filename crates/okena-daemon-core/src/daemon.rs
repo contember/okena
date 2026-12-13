@@ -730,6 +730,7 @@ impl DaemonCore {
                 agent_activity.clone(),
                 reactor.workspace.clone(),
                 terminals.clone(),
+                backend.clone(),
                 reactor.workspace_tick.clone(),
                 reactor.hook_runner.clone(),
                 reactor.hook_monitor.clone(),

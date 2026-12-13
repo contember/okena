@@ -15,6 +15,12 @@
 //! starts agents on tickets that are not children of its own. Those sessions
 //! record who started them, and that wins — okena did start them together.
 //!
+//! Nor can the tickets say that two sessions are on the same piece of work
+//! when neither is above the other: a second agent started on one task, or
+//! several agents building one OpenSpec change. Those are grouped under the
+//! earliest of them — see [`arrange`] — so one piece of work reads as one
+//! entry however many agents are on it.
+//!
 //! Kept apart from the sidebar because it is the foundation for more than
 //! drawing an indent: handing a parent's context down to its children, rolling
 //! a subtree's status up to the epic, and stopping a tree at once all need the
@@ -23,7 +29,7 @@
 use std::collections::{HashMap, HashSet};
 
 /// One agent session, as far as the hierarchy is concerned.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct AgentNode {
     /// The session's project id — how a caller gets back to the real thing.
     pub id: String,
@@ -31,8 +37,18 @@ pub struct AgentNode {
     pub task_id: Option<String>,
     /// Provider id of that task's parent, if it has one.
     pub parent_task_id: Option<String>,
-    /// The session that started this one, if an agent did.
+    /// The session that started this one, if an agent did — or the session
+    /// the user started it beside (the group's umbrella).
     pub started_by: Option<String>,
+    /// The OpenSpec change the session works on, if any.
+    pub spec_change: Option<String>,
+    /// Which machine runs it (`None` for this one). Sessions are grouped by a
+    /// shared task or change only on the same machine.
+    pub machine: Option<String>,
+    /// When it was created relative to the others: lower is earlier. Picks
+    /// the anchor of a group made by a shared task or change, so the anchor
+    /// does not change as the list re-sorts.
+    pub seq: usize,
 }
 
 /// A session placed in the tree.
@@ -52,6 +68,12 @@ pub struct PlacedAgent {
 /// running: an orphan is shown at the top level rather than hidden or
 /// indented under nothing, because the alternative is work that has quietly
 /// left the list.
+///
+/// A session with neither is grouped by what it works on: under the earliest
+/// (lowest `seq`) session on the same task, else under the earliest on the
+/// same spec change, on the same machine. Only a session that has neither
+/// parent itself can be such an anchor, so a derived group never loops back
+/// into the tree it hangs from.
 ///
 /// Incoming order is preserved among siblings and among roots, so whatever the
 /// caller sorted by — activity, name — survives inside each level.
@@ -74,7 +96,7 @@ pub fn arrange(nodes: &[AgentNode]) -> Vec<PlacedAgent> {
 
     // A node's parent session: the one that started it when that is running,
     // else the one on its task's parent. Never the node itself.
-    let parent_of: HashMap<&str, &str> = nodes
+    let mut parent_of: HashMap<&str, &str> = nodes
         .iter()
         .filter_map(|node| {
             let starter = node
@@ -89,6 +111,34 @@ pub fn arrange(nodes: &[AgentNode]) -> Vec<PlacedAgent> {
             (parent != node.id).then_some((node.id.as_str(), parent))
         })
         .collect();
+
+    // Grouped by shared work: the anchor of a task or a change is its
+    // earliest session that hangs from nothing else.
+    let free: Vec<&AgentNode> = nodes
+        .iter()
+        .filter(|node| !parent_of.contains_key(node.id.as_str()))
+        .collect();
+    let anchor = |key: fn(&AgentNode) -> Option<&str>, node: &AgentNode| -> Option<&str> {
+        let wanted = key(node)?;
+        free.iter()
+            .filter(|other| key(other) == Some(wanted) && other.machine == node.machine)
+            .min_by_key(|other| other.seq)
+            .map(|other| other.id.as_str())
+    };
+    let derived: Vec<(&str, &str)> = free
+        .iter()
+        .filter_map(|node| {
+            let parent = match anchor(|n| n.task_id.as_deref(), node) {
+                Some(a) if a != node.id => a,
+                // The anchor of its task's agents stays one: hanging it under
+                // a change's anchor could bring its own group back above it.
+                Some(_) if shares_task(&free, node) => return None,
+                _ => anchor(|n| n.spec_change.as_deref(), node)?,
+            };
+            (parent != node.id).then_some((node.id.as_str(), parent))
+        })
+        .collect();
+    parent_of.extend(derived);
 
     let mut children: HashMap<&str, Vec<&str>> = HashMap::new();
     for node in nodes {
@@ -114,6 +164,16 @@ pub fn arrange(nodes: &[AgentNode]) -> Vec<PlacedAgent> {
         }
     }
     out
+}
+
+/// Whether another free session in `free` is on `node`'s task, on its machine.
+fn shares_task(free: &[&AgentNode], node: &AgentNode) -> bool {
+    free.iter().any(|other| {
+        other.id != node.id
+            && other.task_id.is_some()
+            && other.task_id == node.task_id
+            && other.machine == node.machine
+    })
 }
 
 fn place<'a>(
@@ -146,7 +206,17 @@ mod tests {
             id: id.into(),
             task_id: task.map(str::to_string),
             parent_task_id: parent.map(str::to_string),
-            started_by: None,
+            ..Default::default()
+        }
+    }
+
+    /// A session on the change `change`, created `seq`-th.
+    fn on_spec(id: &str, change: &str, seq: usize) -> AgentNode {
+        AgentNode {
+            id: id.into(),
+            spec_change: Some(change.into()),
+            seq,
+            ..Default::default()
         }
     }
 
@@ -366,5 +436,92 @@ mod tests {
         let mut ids: Vec<&str> = placed.iter().map(|p| p.id.as_str()).collect();
         ids.sort_unstable();
         assert_eq!(ids, ["epic", "loose", "orphan", "s1", "s2"]);
+    }
+
+    #[test]
+    fn agents_on_one_change_group_under_the_earliest() {
+        // Listed most recent first; the anchor is the one started first.
+        let nodes = [
+            on_spec("third", "add-search", 2),
+            node("loose", None, None),
+            on_spec("first", "add-search", 0),
+            on_spec("second", "add-search", 1),
+        ];
+        assert_eq!(
+            shape(&nodes),
+            [
+                ("loose".into(), 0),
+                ("first".into(), 0),
+                ("third".into(), 1),
+                ("second".into(), 1)
+            ]
+        );
+    }
+
+    #[test]
+    fn a_second_agent_on_a_task_with_no_parent_groups_under_the_first() {
+        let first = AgentNode {
+            seq: 0,
+            ..node("first", Some("T"), None)
+        };
+        let second = AgentNode {
+            seq: 1,
+            ..node("second", Some("T"), None)
+        };
+        assert_eq!(
+            shape(&[second, first]),
+            [("first".into(), 0), ("second".into(), 1)]
+        );
+    }
+
+    #[test]
+    fn the_same_change_on_another_machine_is_not_grouped() {
+        let here = on_spec("here", "add-search", 0);
+        let there = AgentNode {
+            machine: Some("box".into()),
+            ..on_spec("there", "add-search", 1)
+        };
+        assert_eq!(shape(&[here, there]), [("here".into(), 0), ("there".into(), 0)]);
+    }
+
+    #[test]
+    fn a_session_with_a_parent_is_never_a_change_anchor() {
+        // `child` is the earliest on the change, but it already sits under
+        // `epic`; anchoring `late` on it would loop if `epic` were on the
+        // change too. The free session is the anchor instead.
+        let epic = AgentNode {
+            seq: 5,
+            ..on_spec("epic", "add-search", 5)
+        };
+        let epic = AgentNode {
+            task_id: Some("E".into()),
+            ..epic
+        };
+        let child = AgentNode {
+            task_id: Some("S".into()),
+            parent_task_id: Some("E".into()),
+            ..on_spec("child", "add-search", 0)
+        };
+        let late = on_spec("late", "add-search", 9);
+        assert_eq!(
+            shape(&[child, late, epic]),
+            [("epic".into(), 0), ("child".into(), 1), ("late".into(), 1)]
+        );
+    }
+
+    #[test]
+    fn started_by_wins_over_a_shared_change() {
+        let nodes = [
+            on_spec("a", "add-search", 0),
+            node("lead", None, None),
+            AgentNode {
+                started_by: Some("lead".into()),
+                ..on_spec("b", "add-search", 1)
+            },
+        ];
+        assert_eq!(
+            shape(&nodes),
+            [("a".into(), 0), ("lead".into(), 0), ("b".into(), 1)]
+        );
     }
 }

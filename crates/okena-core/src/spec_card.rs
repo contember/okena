@@ -218,6 +218,8 @@ pub enum SpecAction {
     MakeTask,
     OpenInLinear,
     OpenChange,
+    /// Start another agent on the change, grouped with this session.
+    NewAgent,
 }
 
 impl SpecAction {
@@ -234,6 +236,7 @@ impl SpecAction {
             SpecAction::MakeTask => "make-task",
             SpecAction::OpenInLinear => "open-linear",
             SpecAction::OpenChange => "open-change",
+            SpecAction::NewAgent => "new-agent",
         }
     }
 
@@ -253,6 +256,7 @@ impl SpecAction {
             SpecAction::MakeTask => "Make this a task",
             SpecAction::OpenInLinear => "Open in Linear",
             SpecAction::OpenChange => "Open change",
+            SpecAction::NewAgent => "New agent on this spec",
         }
     }
 }
@@ -294,6 +298,10 @@ pub fn actions(
             }
             if linear {
                 more.push(SpecAction::OpenInLinear);
+            }
+            // Another agent on the same change, in this one's group.
+            if link.change.is_some() {
+                more.push(SpecAction::NewAgent);
             }
             if !inherited {
                 more.push(SpecAction::Link);
@@ -478,10 +486,13 @@ mod tests {
         };
         assert!(actions(Some(&change), false, Some(&auto), &c).more.contains(&SpecAction::UndoAutoLink));
 
-        // Through a parent: open, but nothing to change here.
+        assert!(a.more.contains(&SpecAction::NewAgent), "another agent on the change");
+
+        // Through a parent: open, or join with another agent, but nothing to
+        // change here.
         let a = actions(Some(&change), true, None, &c);
         assert_eq!(a.primary, None);
-        assert_eq!(a.more, [SpecAction::OpenChange]);
+        assert_eq!(a.more, [SpecAction::OpenChange, SpecAction::NewAgent]);
     }
 
     #[test]

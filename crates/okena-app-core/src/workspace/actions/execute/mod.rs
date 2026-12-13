@@ -74,8 +74,10 @@ pub use project::{
 pub use project_links::{MapSource, map_sources, read_project_links};
 pub use project_scan::read_project_map;
 pub use spec_work::{
-    ChangeSession, change_status as spec_change_status, resolve_link as spec_link_of,
-    sessions_on_change, studio_facts as agent_studio_facts, task_change,
+    ChangeSession, ProjectChange, ProjectChangeSource, change_status as spec_change_status,
+    locate_change as spec_change_locate, project_change, project_sessions,
+    resolve_link as spec_link_of, sessions_on_change, studio_facts as agent_studio_facts,
+    task_change,
 };
 pub use specs::spec_sources;
 
@@ -190,6 +192,11 @@ pub fn execute_task_provider_action(action: &ActionRequest) -> Option<ActionResu
             axis,
             group_id,
         } => tasks::group_tasks(provider.clone(), axis.clone(), group_id.clone()),
+        ActionRequest::TaskGroupDetail {
+            provider,
+            axis,
+            group_id,
+        } => tasks::group_detail(provider.clone(), axis.clone(), group_id.clone()),
         _ => return None,
     })
 }
@@ -903,7 +910,17 @@ pub fn execute_action(
             state,
             question,
             suggestions,
-        } => tasks::report_status(ws, project_id, status, state, question, suggestions, cx),
+            terminal_id,
+        } => tasks::report_status(
+            ws,
+            project_id,
+            status,
+            state,
+            question,
+            suggestions,
+            terminal_id,
+            cx,
+        ),
         ActionRequest::AgentReportSpec { project_id, spec } => {
             spec_work::report(ws, project_id, spec, cx)
         }
@@ -935,6 +952,10 @@ pub fn execute_action(
         // A disk and git read: the daemon answers it off the workspace lock.
         ActionRequest::SpecChangeStatus { project_id } => {
             spec_work::change_status(&ws.data.projects, &project_id)
+        }
+        // Likewise: the daemon looks for a change off the lock.
+        ActionRequest::SpecChangeLocate { change } => {
+            spec_work::locate_change(&ws.data.projects, &change)
         }
         // Likewise a disk read the daemon answers off the lock.
         ActionRequest::AgentStudio { project_id } => {
@@ -1142,6 +1163,21 @@ pub fn execute_action(
             settings,
             cx,
         ),
+        ActionRequest::AgentStartInGroup {
+            project_id,
+            agent_command,
+            goal,
+        } => tasks::start_in_group(
+            ws,
+            window_id,
+            project_id,
+            agent_command,
+            goal,
+            backend,
+            terminals,
+            settings,
+            cx,
+        ),
         ActionRequest::PromptRender { flow, vars } => {
             briefs::render_action(&flow, &vars, &ws.data.projects, settings)
         }
@@ -1342,7 +1378,8 @@ pub fn execute_action(
         | ActionRequest::TaskSetState { .. }
         | ActionRequest::TaskComment { .. }
         | ActionRequest::TaskGetMany { .. }
-        | ActionRequest::TaskGroupList { .. }) => execute_task_provider_action(&action)
+        | ActionRequest::TaskGroupList { .. }
+        | ActionRequest::TaskGroupDetail { .. }) => execute_task_provider_action(&action)
             .unwrap_or_else(|| ActionResult::Err("not a task provider action".into())),
         ActionRequest::TaskStartWork {
             provider,

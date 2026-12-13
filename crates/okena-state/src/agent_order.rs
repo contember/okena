@@ -53,6 +53,13 @@ pub fn order_live(
     project_order: &[String],
     mode: AgentSortMode,
 ) -> Vec<OrderedAgent> {
+    // Where each session stands in the order it was created, before sorting:
+    // what anchors a group of agents on one task or one change.
+    let seq: HashMap<&str, usize> = sessions
+        .iter()
+        .enumerate()
+        .map(|(i, p)| (p.id.as_str(), i))
+        .collect();
     let mut sorted: Vec<&ProjectData> = sessions.to_vec();
     match mode {
         // Most recent first. A session that has never run anything has no
@@ -75,6 +82,9 @@ pub fn order_live(
             task_id: p.task_ref.as_ref().map(|t| t.id.external_id.clone()),
             parent_task_id: p.task_ref.as_ref().and_then(|t| t.parent_id.clone()),
             started_by: p.started_by.clone(),
+            spec_change: p.spec_key().map(str::to_string),
+            machine: p.connection_id.clone(),
+            seq: seq.get(p.id.as_str()).copied().unwrap_or(usize::MAX),
         })
         .collect();
     let placed = agent_tree::arrange(&nodes);

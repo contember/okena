@@ -399,7 +399,9 @@ mod tests {
         newer.last_activity_at = Some(20);
         let projects = vec![worktree("wt1", "okena", &["u1"]), older, newer];
         let placed = place_sessions(&projects, &[], AgentSortMode::Activity);
-        assert_eq!(placed.for_worktree("wt1"), ["s-new", "s-old"]);
+        // Two agents on one task are one group, under the one started first,
+        // however recently the other was active.
+        assert_eq!(placed.for_worktree("wt1"), ["s-old", "s-new"]);
     }
 
     #[test]
@@ -449,18 +451,19 @@ mod tests {
 
     #[test]
     fn closed_sessions_follow_live_ones_newest_closed_first() {
+        // Each on a task of its own, all in one worktree: not one group.
         let mut closed_old = session("closed-old", &["u1"]);
         closed_old.closed_at = Some(100);
-        let mut closed_new = session("closed-new", &["u1"]);
+        let mut closed_new = session("closed-new", &["u2"]);
         closed_new.closed_at = Some(300);
-        let mut live_idle = session("live-idle", &["u1"]);
+        let mut live_idle = session("live-idle", &["u3"]);
         live_idle.last_activity_at = None;
-        let mut live_busy = session("live-busy", &["u1"]);
+        let mut live_busy = session("live-busy", &["u4"]);
         live_busy.last_activity_at = Some(50);
         let projects = vec![
             closed_old,
             live_idle,
-            worktree("wt1", "okena", &["u1"]),
+            worktree("wt1", "okena", &["u1", "u2", "u3", "u4"]),
             closed_new,
             live_busy,
         ];
@@ -480,18 +483,25 @@ mod tests {
     fn pinned_sessions_lead_a_worktrees_agents_as_they_lead_the_agents_list() {
         // Three sessions share the worktree. `quiet` and `old` are pinned and
         // arranged quiet-then-old; `busy` is the most recent and not pinned.
+        // Each on a task of its own, so none is grouped under another.
         let mut busy = session("busy", &["u1"]);
         busy.last_activity_at = Some(90);
-        let mut old = session("old", &["u1"]);
+        let mut old = session("old", &["u2"]);
         old.last_activity_at = Some(50);
         old.pinned = true;
-        let mut quiet = session("quiet", &["u1"]);
+        let mut quiet = session("quiet", &["u3"]);
         quiet.last_activity_at = Some(10);
         quiet.pinned = true;
-        let mut closed = session("closed", &["u1"]);
+        let mut closed = session("closed", &["u4"]);
         closed.closed_at = Some(5);
         closed.pinned = true;
-        let projects = vec![busy, closed, old, worktree("wt1", "okena", &["u1"]), quiet];
+        let projects = vec![
+            busy,
+            closed,
+            old,
+            worktree("wt1", "okena", &["u1", "u2", "u3", "u4"]),
+            quiet,
+        ];
         let arranged = ids(&["quiet", "busy", "old"]);
         for mode in [AgentSortMode::Activity, AgentSortMode::Name] {
             // A pin is for live work: the closed session stays in the history.

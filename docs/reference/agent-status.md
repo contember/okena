@@ -44,12 +44,12 @@ shown verbatim.
   counts them. A card's badge is its ticket key when it has one (its kind
   otherwise); more tickets add `+N`, and hovering the badge lists them all.
   Cards working in several repos name their projects under the title.
-  A session started by another (`ProjectData::started_by`: set by
-  `okena_start_work`, by the orchestrator's `okena_start_session`, or after
-  the fact with `okena project nest <session> <parent>`) is listed under its
-  parent's card as one line (state dot, ticket key, name, state; its last
-  status on hover) on a thin guide line, in the parent's project section. A
-  fold row under the parent counts them and hides them.
+  Agents on one piece of work are one [group](#agent-groups): the members
+  are listed under the top session's card as one line each (state dot,
+  ticket key, name, state; its last status on hover) on a thin guide line, in
+  its project section, after the agents opened in its own panes. A fold row
+  under the card counts them and those that need you; folding hides only the
+  quiet members.
   While the grid shows the Agents overview, every card and sub-agent line
   has a tick box: ticked means the session has a column in the overview. A row
   above the list counts them ("In overview: 4 of 9") and ticks All or None.
@@ -77,7 +77,9 @@ shown verbatim.
 - **Sidebar → AGENTS** — a flat, cross-project list of every pane in the
   active space that reports a status and belongs to no agent session (a
   `claude` started by hand in a project); sessions have their own cards in
-  the Agents list and under their worktree. Sorted by attention (blocked → error → done → working →
+  the Agents list and under their worktree, and an agent opened in a pane of
+  a session is a line under that session's card (a
+  [pane agent](#agent-groups)). Sorted by attention (blocked → error → done → working →
   idle), then by project, then by terminal. The title is not a sort key, so
   rows don't swap places while agents retitle their panes.
   Each row shows the lifecycle dot, the terminal name, its project, and the
@@ -138,17 +140,70 @@ active more than a day ago are left out; a line at the foot counts them and
 **Show all** brings them back (until the sidebar restarts). An agent that needs
 you or is working is never left out, however old its last activity stamp.
 
-The cards are the grouped view's, plus how long ago the agent was last active;
-pins and sub-agent nesting do not apply. A click focuses the session exactly
+The unit listed is the [group](#agent-groups), placed by the member that asks
+most of you (`agent_groups::as_entry`): a group with one agent that needs you
+is under "Needs you", and one with a working member is never left out as
+quiet. It is drawn as in the grouped view — the top session's card, plus how
+long ago it was last active, the other members as lines, each with its own
+emphasis. Pins do not apply. A click focuses the session exactly
 as in the grouped view. While the pointer is over the list the order is held —
 rows keep their places and sections, new ones are appended, gone ones drop —
 and it re-sorts when the pointer leaves; the cards restyle live meanwhile.
-`NextAgent` steps in the Active order while it is on.
+`NextAgent` steps in the Active order while it is on, through each group's
+members after its top session.
 
 The ordering, the cutoff, the hold and the tier are pure functions in
 `okena-state/src/active_agents.rs`, unit-tested; the tier also drives card
 emphasis above. The view reads only what the desktop mirrors from the daemon
 (each session's resolved activity and stamp) and writes nothing the daemon owns.
+
+### Agent groups
+
+Several agents on one piece of work read as one entry, each keeping its own
+terminal, state and session panel. A session's group is everything
+`agent_tree::arrange` puts under it, in this order of precedence:
+
+1. the session that started it, or that it was started beside
+   (`ProjectData::started_by`: set by `okena_start_work`, the orchestrator's
+   `okena_start_session`, **New agent on this …**, or
+   `okena project nest <session> <parent>`);
+2. the agent on its task's parent task;
+3. the earliest session (workspace order) on the **same task**;
+4. the earliest session on the **same OpenSpec change** (the session's spec
+   link, else the change it drafts: `ProjectData::spec_key`).
+
+3 and 4 group only sessions on the same machine, and only under a session
+that hangs from nothing itself, so a group never loops. The pure parts —
+cutting a list into groups, the group's lead, what a folded group still
+shows — are `okena-state/src/agent_groups.rs`.
+
+**Pane agents.** An agent opened in another pane of a session's window — a
+split of the orchestrator running `claude`, OpenCode in a new tab — is an
+agent of its own in that session's group, without a session of its own. The
+daemon counts a pane other than the session's agent pane as an agent when
+its launch or title names one, its foreground process is a known agent
+(probed every 2 s off the loop), or it carries an agent status
+(`okena_core::agents::detect_pane_agent`). An identity or a hook event alone
+does not count: both outlive the agent. The session's own report
+(`okena_report_status`) applies to its agent pane only; a pane agent's
+report is sent with its terminal (`AgentReportStatus::terminal_id`), kept in
+`AgentSessionState::panes` under that pane, answered by input into that
+pane, and dropped with the pane. A session's card shows its agent pane's
+state; each pane agent is a line under it (state dot, pane name, state, its
+report on hover) and a click focuses its pane. A session with no agent pane
+takes the first pane running an agent as its own. Resume works per pane as
+for any pane (below).
+
+**Starting another agent in a group.** "New agent on this spec" (on this
+task, or beside it, for a session with neither) in the sidebar card's menu,
+the session panel's ⋯ menu and the spec card's ⋯ menu sends
+`AgentStartInGroup`: a new free-form session in the same directory, linked
+to the same task (a link, not a work session: no worktrees, no ticket
+moved), carrying the same change, named after the group's top session with
+its number in the group (`Search #2`), and nested under that top session.
+It is briefed to work alongside the others when there is a change or a task,
+and starts bare otherwise. A daemon from before groups refuses it, and the
+panel says to update it.
 
 Agent status is **runtime-only** — it is never written to `workspace.json` and
 does not survive a restart. (The *agent session* below is the part that is

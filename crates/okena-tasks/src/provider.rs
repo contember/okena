@@ -325,6 +325,20 @@ pub trait TaskProvider: Send + Sync {
         })
     }
 
+    /// One group in full: its write-up, lead, dates, milestones and every
+    /// task in it, open or closed. What the Tasks view shows when a project's
+    /// heading is selected.
+    fn group_detail(
+        &self,
+        _axis: &okena_core::tasks::GroupAxis,
+        _group_id: &str,
+    ) -> Result<okena_core::tasks::TaskGroupDetail, TaskError> {
+        Err(TaskError::Unsupported {
+            provider: self.id(),
+            what: "reading a group in full",
+        })
+    }
+
     /// Branch name to use when starting a worktree for `task`.
     ///
     /// okena's own format for every provider, rebuilt from the task rather

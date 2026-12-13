@@ -93,6 +93,54 @@ pub fn detect_session_agent(
     }
 }
 
+/// What okena can see of a pane that is not its session's agent pane, to
+/// tell whether someone opened an agent there.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct PaneSignals<'a> {
+    /// The agent its launch command or OSC title names ([`detect_agent`]).
+    pub by_launch: Option<&'a str>,
+    /// The name of the process in the pane's foreground, under its shell.
+    pub foreground: Option<&'a str>,
+    /// The harness id of an agent that reported a session identity there
+    /// (`claude-code`, `codex`, `opencode`, …).
+    pub reported_agent: Option<&'a str>,
+    /// Whether the pane carries an agent status (`OSC 7501` / `OSC 9001`).
+    pub has_status: bool,
+}
+
+/// The agent a pane runs, when it is not its session's agent pane: an agent
+/// someone opened beside the session's own — a split of the orchestrator
+/// running `claude`, OpenCode in a new tab. `None` for a plain shell.
+///
+/// An agent typed at a prompt runs on the pane's shell and titles itself
+/// with its task, so its launch and title rarely say so. Its process does,
+/// and so does the status it sets on the pane, which it clears when it exits.
+/// The process wins for the name, since it is what runs now; a status alone
+/// names the agent by the harness that reported an identity there. Neither a
+/// hook event nor an identity counts by itself: both outlive the agent.
+pub fn detect_pane_agent(signals: &PaneSignals) -> Option<String> {
+    if let Some(cmd) = signals.by_launch {
+        return Some(cmd.to_string());
+    }
+    if let Some(name) = signals.foreground.map(command_name)
+        && let Some(cmd) = AGENT_COMMANDS.iter().find(|c| name == **c)
+    {
+        return Some((*cmd).to_string());
+    }
+    if !signals.has_status {
+        return None;
+    }
+    Some(
+        signals
+            .reported_agent
+            .map(|agent| match agent {
+                "claude-code" => "claude".to_string(),
+                other => command_name(other),
+            })
+            .unwrap_or_else(|| "agent".to_string()),
+    )
+}
+
 /// How to name an agent to a reader: "Claude" for `claude`, and an agent
 /// okena does not know by its command, capitalised.
 pub fn display_name(command: &str) -> String {
@@ -121,6 +169,45 @@ mod tests {
             path: path.to_string(),
             args: Vec::new(),
         }
+    }
+
+    #[test]
+    fn a_pane_agent_is_found_by_its_process_or_its_own_reports() {
+        use super::{PaneSignals, detect_pane_agent};
+        assert_eq!(detect_pane_agent(&PaneSignals::default()), None);
+        let by_process = PaneSignals {
+            foreground: Some("claude"),
+            ..Default::default()
+        };
+        assert_eq!(detect_pane_agent(&by_process).as_deref(), Some("claude"));
+        let vim = PaneSignals {
+            foreground: Some("vim"),
+            ..Default::default()
+        };
+        assert_eq!(detect_pane_agent(&vim), None);
+        let reported = PaneSignals {
+            has_status: true,
+            reported_agent: Some("claude-code"),
+            ..Default::default()
+        };
+        assert_eq!(detect_pane_agent(&reported).as_deref(), Some("claude"));
+        let status_only = PaneSignals {
+            has_status: true,
+            ..Default::default()
+        };
+        assert_eq!(detect_pane_agent(&status_only).as_deref(), Some("agent"));
+        // An identity alone is sticky — it outlives the agent — so it does
+        // not make a pane an agent by itself.
+        let identity_only = PaneSignals {
+            reported_agent: Some("codex"),
+            ..Default::default()
+        };
+        assert_eq!(detect_pane_agent(&identity_only), None);
+        let launched = PaneSignals {
+            by_launch: Some("opencode"),
+            ..Default::default()
+        };
+        assert_eq!(detect_pane_agent(&launched).as_deref(), Some("opencode"));
     }
 
     #[test]

@@ -1348,12 +1348,14 @@ fn strip_remote_ids(action: ActionRequest, connection_id: &str) -> ActionRequest
             state,
             question,
             suggestions,
+            terminal_id,
         } => ActionRequest::AgentReportStatus {
             project_id: s(&project_id),
             status,
             state,
             question,
             suggestions,
+            terminal_id: terminal_id.map(|id| s(&id)),
         },
         ActionRequest::AgentTestPlan {
             project_id,
@@ -1623,7 +1625,9 @@ fn strip_remote_ids(action: ActionRequest, connection_id: &str) -> ActionRequest
         | ActionRequest::TaskSetState { .. }
         | ActionRequest::TaskComment { .. }
         | ActionRequest::TaskGetMany { .. }
-        | ActionRequest::TaskGroupList { .. }) => passthrough,
+        | ActionRequest::TaskGroupList { .. }
+        | ActionRequest::TaskGroupDetail { .. }
+        | ActionRequest::SpecChangeLocate { .. }) => passthrough,
         ActionRequest::TasksAuthStatus => ActionRequest::TasksAuthStatus,
         ActionRequest::TasksConnectApiKey {
             provider,
@@ -2045,6 +2049,15 @@ fn strip_remote_ids(action: ActionRequest, connection_id: &str) -> ActionRequest
         },
         ActionRequest::ToggleProjectPinned { project_id } => ActionRequest::ToggleProjectPinned {
             project_id: s(&project_id),
+        },
+        ActionRequest::AgentStartInGroup {
+            project_id,
+            agent_command,
+            goal,
+        } => ActionRequest::AgentStartInGroup {
+            project_id: s(&project_id),
+            agent_command,
+            goal,
         },
         ActionRequest::AgentSetStartedBy {
             project_id,

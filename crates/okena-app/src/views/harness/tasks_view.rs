@@ -31,7 +31,7 @@ use super::HarnessPane;
 ///
 /// Keyed on the normalized category, not the provider's state name, so a team
 /// that renames "In Progress" to "Cooking" still gets the right colour.
-fn state_color(state: TaskState, t: &crate::theme::ThemeColors) -> u32 {
+pub(super) fn state_color(state: TaskState, t: &crate::theme::ThemeColors) -> u32 {
     match state {
         TaskState::InProgress => t.success,
         TaskState::InReview => t.warning,
@@ -215,8 +215,11 @@ pub(super) struct TaskLinks {
     /// task into "in progress" the moment you asked an agent for a breakdown.
     pub breakdowns: Vec<String>,
     /// Sessions refining what this task says, by project id. Apart from
-    /// `breakdowns` so each card lists only the agents it started.
+    /// `breakdowns` so the launcher can say which is which.
     pub refines: Vec<String>,
+    /// Every agent session doing the work, by project id. A task can have
+    /// several: a second run on a branch of its own, or a fan-out.
+    pub work_sessions: Vec<String>,
 }
 
 /// What okena knows about the sessions linked to one task.
@@ -424,6 +427,131 @@ impl StartStrategy {
             ]
         }
     }
+}
+
+/// What the task's one launcher is set to do.
+///
+/// Three agents can be put on a task — one doing it, one sharpening what it
+/// says, one splitting it into sub-tasks — and they are one choice on one card
+/// rather than three cards, each with a pill of its own. Each keeps its own
+/// brief, its own purpose and its own agent and model choice.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum TaskAction {
+    StartWork,
+    Refine,
+    BreakDown,
+}
+
+impl TaskAction {
+    pub(super) const ALL: [TaskAction; 3] =
+        [TaskAction::StartWork, TaskAction::Refine, TaskAction::BreakDown];
+
+    /// Its id on the launcher, and part of the key its agent choice is kept
+    /// under.
+    pub(super) const fn id(self) -> &'static str {
+        match self {
+            TaskAction::StartWork => "work",
+            TaskAction::Refine => "refine",
+            TaskAction::BreakDown => "breakdown",
+        }
+    }
+
+    /// Its name in the launcher's choice row.
+    pub(super) const fn label(self) -> &'static str {
+        match self {
+            TaskAction::StartWork => "Start work",
+            TaskAction::Refine => "Refine",
+            TaskAction::BreakDown => "Break down",
+        }
+    }
+
+    pub(super) fn from_id(id: &str) -> Option<TaskAction> {
+        Self::ALL.into_iter().find(|a| a.id() == id)
+    }
+
+    /// What the launcher does when nobody has picked: start the work, unless
+    /// it has already started — then a second run is a deliberate act, and
+    /// sharpening what the task says is the likelier next step.
+    pub(super) fn default_for(has_work: bool) -> TaskAction {
+        if has_work {
+            TaskAction::Refine
+        } else {
+            TaskAction::StartWork
+        }
+    }
+
+    /// The helper it starts, for the two that are not the work itself.
+    pub(super) fn helper(self) -> Option<TaskHelper> {
+        match self {
+            TaskAction::StartWork => None,
+            TaskAction::Refine => Some(TaskHelper::Refine),
+            TaskAction::BreakDown => Some(TaskHelper::BreakDown),
+        }
+    }
+
+    /// The launcher's title once this is chosen.
+    pub(super) fn title(self, has_work: bool, has_children: bool) -> &'static str {
+        match self {
+            TaskAction::StartWork if has_work => "Start another run",
+            TaskAction::StartWork => "Start work",
+            TaskAction::Refine => "Refine with agent",
+            // Same agent, same tools: it lists what exists before adding, so
+            // refining is breaking down again with the children already there.
+            TaskAction::BreakDown if has_children => "Refine sub-tasks",
+            TaskAction::BreakDown => "Break down with agent",
+        }
+    }
+
+    /// The one line under the title saying what this will do. Start work's is
+    /// built by the caller: it names the branch and where.
+    pub(super) fn hint(self, has_children: bool) -> Option<&'static str> {
+        match self {
+            TaskAction::StartWork => None,
+            TaskAction::Refine => {
+                Some("Asks what it would otherwise guess, then rewrites the title and description")
+            }
+            TaskAction::BreakDown if has_children => {
+                Some("Reads the sub-tasks there are, then adds or sharpens them")
+            }
+            TaskAction::BreakDown => Some("Files sub-tasks under this one"),
+        }
+    }
+}
+
+/// What a session linked to a task was started to do.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum SessionKind {
+    Implementation,
+    Refinement,
+    BreakDown,
+}
+
+impl SessionKind {
+    pub(super) const fn label(self) -> &'static str {
+        match self {
+            SessionKind::Implementation => "implementation",
+            SessionKind::Refinement => "refinement",
+            SessionKind::BreakDown => "break-down",
+        }
+    }
+}
+
+/// Every session on a task, in the order the launcher lists them: the work
+/// first, then the helpers.
+///
+/// The work is every agent session on the task; with none, the worktree okena
+/// would open instead, so a task worked in plain worktrees still shows where.
+pub(super) fn listed_sessions(links: &TaskLinks) -> Vec<(String, SessionKind)> {
+    let work: Vec<String> = if links.work_sessions.is_empty() {
+        links.open_target.iter().cloned().collect()
+    } else {
+        links.work_sessions.clone()
+    };
+    work.into_iter()
+        .map(|id| (id, SessionKind::Implementation))
+        .chain(links.refines.iter().map(|id| (id.clone(), SessionKind::Refinement)))
+        .chain(links.breakdowns.iter().map(|id| (id.clone(), SessionKind::BreakDown)))
+        .collect()
 }
 
 /// How to put agents on several tasks ticked to start together.
@@ -654,6 +782,8 @@ impl HarnessPane {
         self.tasks.ancestors_generation += 1;
         self.tasks.selected = None;
         self.tasks.opened = None;
+        self.tasks.selected_project = None;
+        self.tasks.projects = Default::default();
         self.tasks.checked.clear();
         self.tasks.filter = super::task_filter::TaskFilter::default();
         self.tasks
@@ -788,6 +918,7 @@ impl HarnessPane {
                             for project in this.tasks.whole_projects.clone() {
                                 this.load_project_issues(project, cx);
                             }
+                            this.request_project_changes(cx);
                         }
                         Err(e) => {
                             // A rejected credential is the one failure with a
@@ -1827,6 +1958,7 @@ impl HarnessPane {
             // The agent session spans every repo, so it is the better landing
             // place than an arbitrary one of the task's worktrees.
             if project.is_agent_session() {
+                links.work_sessions.push(project.id.clone());
                 links.session = Some(project.id.clone());
                 links.open_target = Some(project.id.clone());
             } else if links.open_target.is_none() {
@@ -1936,6 +2068,7 @@ impl HarnessPane {
         // The form and a task's detail share the one panel, so picking a row
         // hides the form. Only hides it: the draft comes back with New.
         self.tasks.new_task_open = false;
+        self.tasks.selected_project = None;
         self.tasks.selected = Some(external_id.clone());
         self.fetch_children(external_id, cx);
         cx.notify();
@@ -2065,7 +2198,7 @@ impl HarnessPane {
     }
 
     /// A clickable row for a task in the hierarchy section.
-    fn render_related_task(&self, task: &Task, cx: &mut Context<Self>) -> AnyElement {
+    pub(super) fn render_related_task(&self, task: &Task, cx: &mut Context<Self>) -> AnyElement {
         let t = theme(cx);
         let id = task.id.external_id.clone();
         let state_label = status_name(task).to_string();
@@ -2253,7 +2386,7 @@ impl HarnessPane {
     }
 
     /// Fold or unfold a project or milestone heading.
-    fn toggle_list_heading(&mut self, key: &str, cx: &mut Context<Self>) {
+    pub(super) fn toggle_list_heading(&mut self, key: &str, cx: &mut Context<Self>) {
         if !self.tasks.sections_collapsed.remove(key) {
             self.tasks.sections_collapsed.insert(key.to_string());
         }
@@ -2319,6 +2452,15 @@ impl HarnessPane {
             });
 
         let toggle = key.clone();
+        let fold_key = key.clone();
+        let selected = project.is_some_and(|p| {
+            self.tasks
+                .selected_project
+                .as_ref()
+                .is_some_and(|s| s.id == p.id)
+        });
+        let spec_chip = project.and_then(|p| self.project_spec_chip(&key, p, cx));
+        let select = project.cloned();
         h_flex()
             .id(SharedString::from(format!("task-{key}")))
             .cursor_pointer()
@@ -2327,17 +2469,27 @@ impl HarnessPane {
             .gap(px(6.0))
             .px(px(12.0))
             .py(px(5.0))
-            .bg(rgb(t.bg_secondary))
+            .bg(rgb(if selected { t.bg_selection } else { t.bg_secondary }))
             .border_b_1()
             .border_color(rgb(t.border))
             .hover(|s| s.bg(rgb(t.bg_hover)))
+            // The chevron folds; the rest of the heading selects the project.
             .child(
                 div()
-                    .w(px(10.0))
+                    .id(SharedString::from(format!("task-{key}-fold")))
+                    .w(px(14.0))
                     .flex_shrink_0()
                     .text_size(ui_text_ms(cx))
                     .text_color(rgb(t.text_muted))
-                    .child(if collapsed { "›" } else { "⌄" }),
+                    .hover(|s| s.text_color(rgb(t.text_primary)))
+                    .child(if collapsed { "›" } else { "⌄" })
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _window, cx| {
+                            cx.stop_propagation();
+                            this.toggle_list_heading(&toggle, cx);
+                        }),
+                    ),
             )
             .child(div().size(px(7.0)).flex_shrink_0().rounded_full().bg(dot))
             .child(
@@ -2363,6 +2515,7 @@ impl HarnessPane {
                     .and_then(|p| p.progress)
                     .map(|done| muted(format!("· {done}%"))),
             )
+            .children(spec_chip)
             .child(div().flex_1())
             .children(project.map(|p| {
                 let id = p.id.clone();
@@ -2394,7 +2547,11 @@ impl HarnessPane {
             }))
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(move |this, _, _window, cx| this.toggle_list_heading(&toggle, cx)),
+                cx.listener(move |this, _, _window, cx| match select.clone() {
+                    Some(group) => this.select_project(group, cx),
+                    // "No project" has nothing to show: it still folds.
+                    None => this.toggle_list_heading(&fold_key, cx),
+                }),
             )
             .into_any_element()
     }
@@ -3019,10 +3176,10 @@ impl HarnessPane {
                     .text_color(rgb(t.text_primary))
                     .child(task.title.clone()),
             )
-            .child(self.render_work_launcher(&task, &links, cx))
-            // Beside doing it: what the task says is what the work is judged
-            // by, so sharpening it belongs next to starting it.
-            .child(self.render_refine_launcher(&task, &links, cx));
+            // One launcher for every agent the task can have — doing it,
+            // sharpening what it says, splitting it — and every session already
+            // on it.
+            .child(self.render_task_launcher(&task, &links, cx));
 
         // Where it sits in the breakdown. The parent is clickable when okena
         // knows it; when it does not — a parent assigned to somebody else and
@@ -3075,6 +3232,7 @@ impl HarnessPane {
                 div()
                     .text_size(ui_text_ms(cx))
                     .text_color(rgb(t.text_muted))
+                    // "Break down" on the launcher above is what does it.
                     .child("None yet — break it down, or add one."),
             );
         } else {
@@ -3082,11 +3240,6 @@ impl HarnessPane {
                 body = body.child(self.render_related_task(child, cx));
             }
         }
-
-        // The breakdown control belongs to the list it acts on, so it sits at
-        // the foot of it.
-        let has_children = !children.is_empty();
-        body = body.child(self.render_breakdown_launcher(&task, &links, has_children, cx));
 
         body = body.child(self.detail_label("BRANCH", cx)).child(
             div()
@@ -3127,7 +3280,7 @@ impl HarnessPane {
         }
 
         // What the work left behind — its checkouts and its output. The
-        // sessions themselves, and how they are doing, are on the launchers.
+        // sessions themselves, and how they are doing, are on the launcher.
         let session_info = links.session.as_ref().and_then(|id| {
             crate::views::agent_session::AgentSessionInfo::collect(
                 self.workspace.read(cx),
@@ -3465,12 +3618,46 @@ impl HarnessPane {
             .collect()
     }
 
-    /// Doing the task: start it with an agent, configure the start first, or —
-    /// once it has begun — see how it is going and get into it.
+    /// The task's sessions, each labelled with what it was started to do.
+    fn task_sessions(
+        &self,
+        links: &TaskLinks,
+        cx: &App,
+    ) -> Vec<okena_ui::agent_launcher::LauncherSession> {
+        let t = theme(cx);
+        listed_sessions(links)
+            .into_iter()
+            .filter_map(|(id, kind)| {
+                crate::views::agent_session::AgentSessionInfo::collect(
+                    self.workspace.read(cx),
+                    &self.terminals,
+                    &id,
+                )
+                .map(|info| {
+                    let mut session = crate::views::agent_session::launcher_session(&info, &t);
+                    session.kind = Some(kind.label().into());
+                    session
+                })
+            })
+            .collect()
+    }
+
+    /// What the task's launcher is set to do: the pick, else the default.
+    fn action_for(&self, external_id: &str, has_work: bool) -> TaskAction {
+        self.tasks
+            .action
+            .get(external_id)
+            .copied()
+            .unwrap_or_else(|| TaskAction::default_for(has_work))
+    }
+
+    /// The one launcher on a task: what to do — start the work, refine what
+    /// the task says, break it down — the agent and model to do it with, and
+    /// every session already on the task, whatever it was started to do.
     ///
-    /// No second start once there is a session: it would create a second set
-    /// of worktrees on the same branch.
-    fn render_work_launcher(
+    /// Each kind keeps its own brief and its own agent and model choice; the
+    /// launcher remembers those per kind while the task is shown.
+    fn render_task_launcher(
         &self,
         task: &Task,
         links: &TaskLinks,
@@ -3478,66 +3665,113 @@ impl HarnessPane {
     ) -> AnyElement {
         let t = theme(cx);
         let external_id = task.id.external_id.clone();
-        let starting = self.tasks.starting.as_deref() == Some(external_id.as_str());
-        // The agent session is where the agent runs, for one repo or several,
-        // so it is the one to show.
-        let sessions = self.launcher_sessions(links.open_target.clone(), cx);
+        let sessions = self.task_sessions(links, cx);
+        // Work already under way: a session doing it, or the worktrees it
+        // left. A second start needs a branch of its own.
+        let has_work = !links.work_sessions.is_empty() || links.open_target.is_some();
+        let children = self.children_of(&external_id, cx).len();
+        let action = self.action_for(&external_id, has_work);
 
-        let (title, subtitle) = if sessions.is_empty() {
-            let place = match self.quick_start_projects(cx) {
-                Some(ids) => {
-                    let ws = self.workspace.read(cx);
-                    let names: Vec<String> = ids
-                        .iter()
-                        .filter_map(|id| ws.project(id).map(|p| p.name.clone()))
-                        .collect();
-                    format!("in {}", names.join(", "))
-                }
-                None => "pick where to work".to_string(),
-            };
-            // A coordinator starts on a branch of its own; say which.
-            let branch = if !StartStrategy::offered(self.children_of(&external_id, cx).len())
-                .is_empty()
-                && self.strategy_for(&external_id) == StartStrategy::Coordinated
-            {
-                okena_core::tasks::coordinator_branch(&task.branch_name)
-            } else {
-                task.branch_name.clone()
-            };
-            ("Start work".to_string(), format!("{branch} · {place}"))
+        let kinds = TaskAction::ALL
+            .iter()
+            .map(|a| okena_ui::agent_launcher::LaunchMode {
+                id: a.id().into(),
+                label: a.label().into(),
+                selected: *a == action,
+            })
+            .collect();
+        let for_kind = external_id.clone();
+
+        let title = action.title(has_work, children > 0);
+        let subtitle: String = match action.hint(children > 0) {
+            Some(hint) => hint.to_string(),
+            None if has_work => format!("{} is taken · pick a new branch", task.branch_name),
+            None => {
+                let place = match self.quick_start_projects(cx) {
+                    Some(ids) => {
+                        let ws = self.workspace.read(cx);
+                        let names: Vec<String> = ids
+                            .iter()
+                            .filter_map(|id| ws.project(id).map(|p| p.name.clone()))
+                            .collect();
+                        format!("in {}", names.join(", "))
+                    }
+                    None => "pick where to work".to_string(),
+                };
+                // A coordinator starts on a branch of its own; say which.
+                let branch = if !StartStrategy::offered(children).is_empty()
+                    && self.strategy_for(&external_id) == StartStrategy::Coordinated
+                {
+                    okena_core::tasks::coordinator_branch(&task.branch_name)
+                } else {
+                    task.branch_name.clone()
+                };
+                format!("{branch} · {place}")
+            }
+        };
+
+        // Whichever start is in flight on this task, so a second click during
+        // the wait cannot make a second agent.
+        let busy = if self.tasks.starting.as_deref() == Some(external_id.as_str()) {
+            Some("Creating worktrees…")
+        } else if self.tasks.refining.as_deref() == Some(external_id.as_str()) {
+            Some("Starting the refine…")
+        } else if self.tasks.breaking_down.as_deref() == Some(external_id.as_str()) {
+            Some("Starting the break-down…")
         } else {
-            ("Work session".to_string(), task.branch_name.clone())
+            None
         };
 
         let mut options =
             crate::views::agent_session::launch_options(self.tasks.default_agent.as_deref(), &t);
-        options.push(crate::views::agent_session::no_agent_option(
-            "Worktrees only",
-            &t,
-        ));
+        let flow = match action.helper() {
+            Some(helper) => helper.flow(),
+            None => {
+                options.push(crate::views::agent_session::no_agent_option(
+                    "Worktrees only",
+                    &t,
+                ));
+                // A split among agents is briefed by the coordinator's template.
+                match self.strategy_for(&external_id) {
+                    StartStrategy::Coordinated => "task-coordinate",
+                    StartStrategy::Single | StartStrategy::PerSubtask => "task-start",
+                }
+            }
+        };
+
+        // The split among agents is a question about doing the work only.
+        let (modes, mode_hint) = if action == TaskAction::StartWork {
+            let modes = self.strategy_modes(task, children);
+            let hint =
+                (!modes.is_empty()).then(|| self.strategy_for(&external_id).hint(children));
+            (modes, hint)
+        } else {
+            (Vec::new(), None)
+        };
+        let for_mode = external_id.clone();
 
         let for_launch = task.clone();
         let for_configure = task.clone();
-        let children = self.children_of(&task.id.external_id, cx).len();
-        let modes = self.strategy_modes(task, children);
-        let mode_hint =
-            (!modes.is_empty()).then(|| self.strategy_for(&task.id.external_id).hint(children));
-        let for_mode = task.id.external_id.clone();
-        // A split among agents is briefed by the coordinator's template.
-        let work_flow = match self.strategy_for(&task.id.external_id) {
-            StartStrategy::Coordinated => "task-coordinate",
-            StartStrategy::Single | StartStrategy::PerSubtask => "task-start",
+        let configure_tooltip = match action {
+            TaskAction::StartWork => "Choose projects, context and branch…",
+            TaskAction::Refine | TaskAction::BreakDown => "Choose projects and context…",
         };
-        // A session already listed here may be stopped, or be somebody else's
-        // run of the same task. Either way it must not be a dead end: without
-        // this the card showed a finished agent and offered no way to start
-        // another.
-        let has_work = !sessions.is_empty();
-        okena_ui::agent_launcher::AgentLauncher::new(format!("task-work-{external_id}"), title)
+
+        okena_ui::agent_launcher::AgentLauncher::new(format!("task-launcher-{external_id}"), title)
+            .kinds(kinds)
+            .on_kind(cx.listener(move |this, id: &SharedString, _window, cx| {
+                if let Some(choice) = TaskAction::from_id(id) {
+                    this.tasks.action.insert(for_kind.clone(), choice);
+                    cx.notify();
+                }
+            }))
             .subtitle(subtitle)
             .options(options)
             .preferred(self.tasks.default_agent.clone())
             .sessions(sessions)
+            // Several sessions on one task are expected — the work, a refine,
+            // a break-down — so a running one never hides the way to start
+            // another.
             .launch_alongside_sessions()
             .modes(modes)
             .when_some(mode_hint, |l, hint| l.mode_hint(hint))
@@ -3547,159 +3781,41 @@ impl HarnessPane {
                     cx.notify();
                 }
             }))
-            .busy(starting.then_some("Creating worktrees…"))
-            .brief(crate::views::launch_briefs::brief_for(
-                &self.client,
-                work_flow,
-                cx,
-            ))
+            .busy(busy)
+            .brief(crate::views::launch_briefs::brief_for(&self.client, flow, cx))
             .on_open_brief(self.open_brief())
             .on_launch(cx.listener(move |this, launch: &Launch, _window, cx| {
-                if has_work {
+                match action.helper() {
+                    Some(helper) => this.start_task_helper(
+                        &for_launch,
+                        helper,
+                        launch.command.to_string(),
+                        launch.model.clone(),
+                        Vec::new(),
+                        Vec::new(),
+                        cx,
+                    ),
                     // The branch is taken, so this one needs a name — and
                     // quick-starting onto it would only fail in git.
-                    this.open_start_form(&for_launch, cx);
-                    return;
+                    None if has_work => this.open_start_form(&for_launch, cx),
+                    None => this.quick_start_work(
+                        &for_launch,
+                        launch.command.to_string(),
+                        launch.model.clone(),
+                        cx,
+                    ),
                 }
-                this.quick_start_work(
-                    &for_launch,
-                    launch.command.to_string(),
-                    launch.model.clone(),
-                    cx,
-                );
             }))
             .on_configure(
-                "Choose projects, context and branch…",
-                cx.listener(move |this, _: &ClickEvent, _window, cx| {
-                    this.open_start_form(&for_configure, cx);
-                }),
-            )
-            .on_open(cx.listener(|this, id: &SharedString, _window, cx| {
-                this.open_session(id.to_string(), cx);
-            }))
-            .into_any_element()
-    }
-
-    /// Thinking about the task: an agent that breaks it into sub-tasks, and
-    /// the ones already doing so.
-    fn render_breakdown_launcher(
-        &self,
-        task: &Task,
-        links: &TaskLinks,
-        has_children: bool,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let t = theme(cx);
-        let external_id = task.id.external_id.clone();
-        let starting = self.tasks.breaking_down.as_deref() == Some(external_id.as_str());
-        let sessions = self.launcher_sessions(links.breakdowns.iter().cloned(), cx);
-
-        let title = if !sessions.is_empty() {
-            "Breaking down"
-        } else if has_children {
-            // Same agent, same tools: it lists what exists before adding, so
-            // refining is breaking down again with the children already there.
-            "Refine sub-tasks"
-        } else {
-            "Break down with agent"
-        };
-
-        let for_launch = task.clone();
-        let for_configure = task.clone();
-        okena_ui::agent_launcher::AgentLauncher::new(format!("task-breakdown-{external_id}"), title)
-            .options(crate::views::agent_session::launch_options(
-                self.tasks.default_agent.as_deref(),
-                &t,
-            ))
-            .preferred(self.tasks.default_agent.clone())
-            .sessions(sessions)
-            // No worktrees and no branch, so a second one costs nothing — and
-            // a finished breakdown must not hide the way to run another.
-            .launch_alongside_sessions()
-            .busy(starting.then_some("Starting…"))
-            .brief(crate::views::launch_briefs::brief_for(
-                &self.client,
-                TaskHelper::BreakDown.flow(),
-                cx,
-            ))
-            .on_open_brief(self.open_brief())
-            .on_launch(cx.listener(move |this, launch: &Launch, _window, cx| {
-                this.start_task_helper(
-                    &for_launch,
-                    TaskHelper::BreakDown,
-                    launch.command.to_string(),
-                    launch.model.clone(),
-                    Vec::new(),
-                    Vec::new(),
-                    cx,
-                );
-            }))
-            .on_configure(
-                "Choose projects and context…",
-                cx.listener(move |this, _: &ClickEvent, _window, cx| {
-                    this.open_launch_form(&for_configure, super::LaunchFlow::BreakDown, cx);
-                }),
-            )
-            .on_open(cx.listener(|this, id: &SharedString, _window, cx| {
-                this.open_session(id.to_string(), cx);
-            }))
-            .into_any_element()
-    }
-
-    /// Sharpening the task itself: an agent that asks what it would otherwise
-    /// guess, then rewrites the title and description in place — and the
-    /// sessions already doing so.
-    fn render_refine_launcher(
-        &self,
-        task: &Task,
-        links: &TaskLinks,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let t = theme(cx);
-        let external_id = task.id.external_id.clone();
-        let starting = self.tasks.refining.as_deref() == Some(external_id.as_str());
-        let sessions = self.launcher_sessions(links.refines.iter().cloned(), cx);
-
-        let title = if sessions.is_empty() {
-            "Refine with agent"
-        } else {
-            "Refining"
-        };
-
-        let for_launch = task.clone();
-        let for_configure = task.clone();
-        okena_ui::agent_launcher::AgentLauncher::new(format!("task-refine-{external_id}"), title)
-            .options(crate::views::agent_session::launch_options(
-                self.tasks.default_agent.as_deref(),
-                &t,
-            ))
-            .preferred(self.tasks.default_agent.clone())
-            .sessions(sessions)
-            // Nothing on disk to collide over, and a finished refine must not
-            // hide the way to run another once the task has moved on.
-            .launch_alongside_sessions()
-            .busy(starting.then_some("Starting…"))
-            .brief(crate::views::launch_briefs::brief_for(
-                &self.client,
-                TaskHelper::Refine.flow(),
-                cx,
-            ))
-            .on_open_brief(self.open_brief())
-            .on_launch(cx.listener(move |this, launch: &Launch, _window, cx| {
-                this.start_task_helper(
-                    &for_launch,
-                    TaskHelper::Refine,
-                    launch.command.to_string(),
-                    launch.model.clone(),
-                    Vec::new(),
-                    Vec::new(),
-                    cx,
-                );
-            }))
-            .on_configure(
-                "Choose projects and context…",
-                cx.listener(move |this, _: &ClickEvent, _window, cx| {
-                    this.open_launch_form(&for_configure, super::LaunchFlow::Refine, cx);
+                configure_tooltip,
+                cx.listener(move |this, _: &ClickEvent, _window, cx| match action {
+                    TaskAction::StartWork => this.open_start_form(&for_configure, cx),
+                    TaskAction::Refine => {
+                        this.open_launch_form(&for_configure, super::LaunchFlow::Refine, cx)
+                    }
+                    TaskAction::BreakDown => {
+                        this.open_launch_form(&for_configure, super::LaunchFlow::BreakDown, cx)
+                    }
                 }),
             )
             .on_open(cx.listener(|this, id: &SharedString, _window, cx| {
@@ -3775,7 +3891,7 @@ impl HarnessPane {
     ///
     /// The permalink used to be printed in full: a long opaque string nobody
     /// reads and could not click. Two icons do what the text only hinted at.
-    fn link_button(
+    pub(super) fn link_button(
         &self,
         id: String,
         icon: &'static str,
@@ -3816,7 +3932,7 @@ impl HarnessPane {
     }
 
     /// A heading with a count beside it, when there is one to give.
-    fn detail_label_with_count(
+    pub(super) fn detail_label_with_count(
         &self,
         label: &'static str,
         count: Option<usize>,
@@ -3847,7 +3963,7 @@ impl HarnessPane {
     ///
     /// Takes an owned string as well as a literal: an axis heading is the
     /// provider's word for the thing, known only at runtime.
-    fn detail_label(&self, label: impl Into<SharedString>, cx: &Context<Self>) -> AnyElement {
+    pub(super) fn detail_label(&self, label: impl Into<SharedString>, cx: &Context<Self>) -> AnyElement {
         let t = theme(cx);
         div()
             .pt(px(6.0))
@@ -4743,6 +4859,8 @@ impl HarnessPane {
                         self.render_new_task_form(1.0 - fraction, cx)
                     } else if picked.len() >= 2 {
                         self.render_selection_pane(picked, 1.0 - fraction, cx)
+                    } else if self.tasks.selected_project.is_some() {
+                        self.render_project_detail(1.0 - fraction, cx)
                     } else {
                         self.render_task_detail(1.0 - fraction, cx)
                     })
@@ -5349,5 +5467,96 @@ mod hierarchy_tests {
             task("a2", Some("a")),
         ]);
         assert_eq!(ids(&ordered), ["a", "a1", "a2"]);
+    }
+}
+
+#[cfg(test)]
+mod launcher_tests {
+    // Explicit imports: the `gpui::*` glob shadows `#[test]` with `gpui::test`.
+    use super::{SessionKind, TaskAction, TaskHelper, TaskLinks, listed_sessions};
+
+    #[test]
+    fn the_launcher_offers_the_three_things_an_agent_can_do_with_a_task() {
+        let labels: Vec<&str> = TaskAction::ALL.iter().map(|a| a.label()).collect();
+        assert_eq!(labels, ["Start work", "Refine", "Break down"]);
+        // Each reads back from the id the launcher hands back.
+        for action in TaskAction::ALL {
+            assert_eq!(TaskAction::from_id(action.id()), Some(action));
+        }
+        assert_eq!(TaskAction::from_id("nonsense"), None);
+    }
+
+    #[test]
+    fn each_kind_keeps_the_brief_it_had_on_a_card_of_its_own() {
+        assert_eq!(TaskAction::StartWork.helper(), None);
+        assert_eq!(TaskAction::Refine.helper(), Some(TaskHelper::Refine));
+        assert_eq!(TaskAction::BreakDown.helper(), Some(TaskHelper::BreakDown));
+        assert_eq!(TaskAction::Refine.helper().map(|h| h.flow()), Some("task-refine"));
+        assert_eq!(TaskAction::BreakDown.helper().map(|h| h.flow()), Some("break-down"));
+    }
+
+    #[test]
+    fn it_starts_the_work_until_the_work_has_started() {
+        assert_eq!(TaskAction::default_for(false), TaskAction::StartWork);
+        assert_eq!(TaskAction::default_for(true), TaskAction::Refine);
+    }
+
+    #[test]
+    fn titles_and_hints_follow_what_the_task_already_has() {
+        assert_eq!(TaskAction::StartWork.title(false, false), "Start work");
+        assert_eq!(TaskAction::StartWork.title(true, false), "Start another run");
+        assert_eq!(TaskAction::BreakDown.title(false, false), "Break down with agent");
+        assert_eq!(TaskAction::BreakDown.title(false, true), "Refine sub-tasks");
+        assert_eq!(TaskAction::Refine.title(true, true), "Refine with agent");
+        // Start work's line names the branch, which only the caller knows.
+        assert_eq!(TaskAction::StartWork.hint(false), None);
+        assert!(TaskAction::Refine.hint(false).is_some());
+        assert_ne!(
+            TaskAction::BreakDown.hint(false),
+            TaskAction::BreakDown.hint(true)
+        );
+    }
+
+    #[test]
+    fn every_session_on_a_task_is_listed_with_what_it_was_started_to_do() {
+        let links = TaskLinks {
+            open_target: Some("work-b".into()),
+            work_sessions: vec!["work-a".into(), "work-b".into()],
+            refines: vec!["refine-1".into()],
+            breakdowns: vec!["split-1".into(), "split-2".into()],
+            ..Default::default()
+        };
+        assert_eq!(
+            listed_sessions(&links),
+            vec![
+                ("work-a".to_string(), SessionKind::Implementation),
+                ("work-b".to_string(), SessionKind::Implementation),
+                ("refine-1".to_string(), SessionKind::Refinement),
+                ("split-1".to_string(), SessionKind::BreakDown),
+                ("split-2".to_string(), SessionKind::BreakDown),
+            ]
+        );
+        let labels: Vec<&str> = [
+            SessionKind::Implementation,
+            SessionKind::Refinement,
+            SessionKind::BreakDown,
+        ]
+        .iter()
+        .map(|k| k.label())
+        .collect();
+        assert_eq!(labels, ["implementation", "refinement", "break-down"]);
+    }
+
+    #[test]
+    fn work_in_plain_worktrees_still_shows_where_it_is() {
+        let links = TaskLinks {
+            open_target: Some("acme-api-ENG-123".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            listed_sessions(&links),
+            vec![("acme-api-ENG-123".to_string(), SessionKind::Implementation)]
+        );
+        assert!(listed_sessions(&TaskLinks::default()).is_empty());
     }
 }

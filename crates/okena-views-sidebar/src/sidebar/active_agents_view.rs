@@ -1,11 +1,15 @@
 //! The Agents tab's **Active** view: every live agent session of the space
 //! showing, in one flat list, the ones that need you on top.
 //!
-//! The alternative to grouping agents under their project. Ordering and the
-//! idle cutoff are `okena_state::active_agents`, pure and unit-tested; this
-//! file gathers the inputs from what the desktop already mirrors from the
-//! daemon (each session's resolved activity and `last_activity_at`) and draws
-//! the answer with the same cards the grouped view uses. Nothing here writes
+//! The alternative to grouping agents under their project. The unit listed is
+//! the agent *group* — a session with the sessions grouped under it and the
+//! agents opened in its panes (`okena_state::agent_groups`) — placed by the
+//! member that asks most of you, drawn as the top session's card with the
+//! others as lines. Ordering and the idle cutoff are
+//! `okena_state::active_agents`, pure and unit-tested; this file gathers the
+//! inputs from what the desktop already mirrors from the daemon (each
+//! session's resolved activity and `last_activity_at`) and draws the answer
+//! with the same cards the grouped view uses. Nothing here writes
 //! daemon-owned state: the view choice is the window's own, like its sort.
 //!
 //! The order is held while the pointer is over the list (the same hover
@@ -21,6 +25,7 @@ use okena_workspace::state::AgentListView;
 use okena_workspace::state::active_agents::{
     self, ActiveAgent, AgentTier, DEFAULT_IDLE_CUTOFF_MS,
 };
+use okena_workspace::state::agent_groups;
 use std::collections::HashMap;
 
 use super::agents_section::SessionRow;
@@ -68,37 +73,53 @@ impl Sidebar {
         self.set_agent_list_view(AgentListView::Active, cx);
     }
 
-    /// The Active view's rows, in the order last drawn. What Next Agent steps
-    /// through while the view is on, so the shortcut and the list agree.
-    pub(super) fn active_agents_step_order(&self) -> Vec<String> {
+    /// The Active view's agents, in the order last drawn: each group's top
+    /// session, then the rest of its group. What Next Agent steps through
+    /// while the view is on, so the shortcut and the list agree.
+    pub(super) fn active_agents_step_order(&self, cx: &App) -> Vec<String> {
+        let workspace = self.workspace.read(cx);
+        let rows: Vec<(String, usize)> = self
+            .live_agent_order(workspace)
+            .into_iter()
+            .map(|placed| (placed.id, placed.depth))
+            .collect();
+        let groups = agent_groups::groups_of(&rows);
         self.active_agents_order
             .iter()
-            .map(|(_, id)| id.clone())
+            .flat_map(|(_, root)| {
+                let members: Vec<String> = groups
+                    .iter()
+                    .find(|g| &g.root == root)
+                    .map(|g| g.members.iter().map(|(id, _)| id.clone()).collect())
+                    .unwrap_or_default();
+                std::iter::once(root.clone()).chain(members)
+            })
             .collect()
     }
 
-    /// Gather every live session of the space showing as a card row, plus
-    /// the Active ordering of them.
+    /// Gather every live group of the space showing — its rows in list
+    /// order, the top session first — plus the Active ordering of the groups.
     fn collect_active_agents(
         &self,
         now: u64,
         cx: &App,
-    ) -> (HashMap<String, SessionRow>, active_agents::ActiveList) {
+    ) -> (HashMap<String, Vec<SessionRow>>, active_agents::ActiveList) {
         let workspace = self.workspace.read(cx);
         let focused_id = self.focus_manager.read(cx).focused_project_id().cloned();
         let projects = &workspace.data().projects;
-        let mut rows: HashMap<String, SessionRow> = HashMap::new();
-        let mut entries: Vec<ActiveAgent> = Vec::new();
         // The space showing, like every other list in the sidebar: remote and
         // devbox sessions are in it too, mirrored into the same workspace.
-        for p in workspace
-            .projects_in_active_space()
-            .filter(|p| !p.is_closed())
-        {
+        let placed = self.live_agent_order(workspace);
+        let mut rows: Vec<SessionRow> = Vec::new();
+        for agent in &placed {
+            let Some(p) = workspace.project(&agent.id) else {
+                continue;
+            };
             let Some(role) = p.agent_role() else {
                 continue;
             };
             let mut row = self.live_session_row(p, role, workspace, focused_id.as_deref());
+            row.depth = agent.depth;
             row.repos = okena_workspace::state::agent_links::session_repos(p, projects)
                 .into_iter()
                 .filter_map(|id| {
@@ -109,12 +130,40 @@ impl Sidebar {
             row.last_active = p
                 .last_activity_at
                 .map(|at| okena_ui::ago::format_ago(at, now));
-            entries.push(ActiveAgent {
-                id: p.id.clone(),
-                activity: row.card,
-                last_activity_at: p.last_activity_at,
-            });
-            rows.insert(p.id.clone(), row);
+            rows.push(row);
+        }
+
+        let depths: Vec<(String, usize)> = rows
+            .iter()
+            .map(|row| (row.info.id.clone(), row.depth))
+            .collect();
+        let mut by_group: HashMap<String, Vec<SessionRow>> = HashMap::new();
+        let mut entries: Vec<ActiveAgent> = Vec::new();
+        let mut rows = rows.into_iter();
+        for group in agent_groups::groups_of(&depths) {
+            let members: Vec<SessionRow> = rows.by_ref().take(1 + group.members.len()).collect();
+            let agents: Vec<ActiveAgent> = members
+                .iter()
+                .flat_map(|row| {
+                    let last = workspace
+                        .project(&row.info.id)
+                        .and_then(|p| p.last_activity_at);
+                    std::iter::once(ActiveAgent {
+                        id: row.info.id.clone(),
+                        activity: row.card,
+                        last_activity_at: last,
+                    })
+                    .chain(row.panes.iter().map(move |pane| ActiveAgent {
+                        id: format!("{}/{}", pane.project_id, pane.terminal_id),
+                        activity: pane.card,
+                        last_activity_at: last,
+                    }))
+                })
+                .collect();
+            if let Some(entry) = agent_groups::as_entry(&group.root, &agents) {
+                entries.push(entry);
+            }
+            by_group.insert(group.root, members);
         }
         let list = active_agents::arrange(
             entries,
@@ -122,7 +171,7 @@ impl Sidebar {
             DEFAULT_IDLE_CUTOFF_MS,
             self.active_agents_show_all,
         );
-        (rows, list)
+        (by_group, list)
     }
 
     /// The Active view: section headers ("Needs you", "Working", "Recent"),
@@ -142,13 +191,16 @@ impl Sidebar {
         let mut children: Vec<AnyElement> = Vec::new();
         let mut current: Option<AgentTier> = None;
         for (tier, id) in &order {
-            let Some(row) = rows.remove(id) else { continue };
+            let Some(group) = rows.remove(id) else { continue };
+            if group.is_empty() {
+                continue;
+            }
             if current != Some(*tier) {
                 current = Some(*tier);
                 let count = order.iter().filter(|(t, _)| t == tier).count();
                 children.push(self.render_active_tier_header(*tier, count, cx));
             }
-            children.push(self.render_agent_card(&row, false, None, cx));
+            children.push(self.render_agent_group(&group, None, cx).0);
         }
 
         let empty = order.is_empty().then(|| {

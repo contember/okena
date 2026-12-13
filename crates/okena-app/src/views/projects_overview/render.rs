@@ -52,6 +52,7 @@ impl Render for ProjectsOverview {
                 self.window_id,
                 &|tid| registry.contains_key(tid),
                 self.login.as_deref(),
+                okena_ui::ago::now_millis(),
             )
         };
         let total = cards.len();
@@ -210,13 +211,7 @@ impl ProjectsOverview {
             body = body.child(self.render_attention(card, cx));
         }
         if !card.agents.is_empty() {
-            let machines = card.spans_machines();
-            let rows: Vec<AnyElement> = card
-                .agents
-                .iter()
-                .map(|a| self.render_agent(&card.project_id, a, machines, cx))
-                .collect();
-            body = body.child(section("Agents", card.agents.len(), rows, cx));
+            body = body.child(self.render_agents(card, cx));
         }
         if let Some(prs) = card.pull_requests.as_ref().filter(|p| !p.is_empty()) {
             let mut rows: Vec<AnyElement> = prs
@@ -406,6 +401,55 @@ impl ProjectsOverview {
             .child(heading("Needs attention", card.attention.len(), cx))
             .children(rows)
             .into_any_element()
+    }
+
+    /// The card's agents: the live and recent ones, then a quiet footer
+    /// counting the older ones that expands them inline and folds them away
+    /// again. The heading counts the listed ones.
+    fn render_agents(&self, card: &ProjectCard, cx: &mut Context<Self>) -> AnyElement {
+        let t = theme(cx);
+        let machines = card.spans_machines();
+        let shown = card.shown_agents();
+        let older = card.older_agents().len();
+        let expanded = older > 0 && self.expanded_agents.contains(&card.project_id);
+        let listed = if expanded { &card.agents[..] } else { shown };
+        let mut rows: Vec<AnyElement> = listed
+            .iter()
+            .map(|a| self.render_agent(&card.project_id, a, machines, cx))
+            .collect();
+        if older > 0 {
+            let plural = if older == 1 { "agent" } else { "agents" };
+            let label = match (expanded, shown.is_empty()) {
+                (true, _) => format!("Hide {older} older {plural}"),
+                (false, false) => format!("{older} older {plural}"),
+                (false, true) => format!("No recent agents · {older} older"),
+            };
+            let card_id = card.project_id.clone();
+            rows.push(
+                div()
+                    .id(SharedString::from(format!(
+                        "project-card-older-agents-{}",
+                        card.project_id
+                    )))
+                    .px(px(6.0))
+                    .py(px(2.0))
+                    .rounded(px(4.0))
+                    .text_size(ui_text_ms(cx))
+                    .text_color(rgb(t.text_muted))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(rgb(t.bg_hover)).text_color(rgb(t.text_secondary)))
+                    .child(label)
+                    .on_click(cx.listener(move |this, _, _window, cx| {
+                        cx.stop_propagation();
+                        if !this.expanded_agents.remove(&card_id) {
+                            this.expanded_agents.insert(card_id.clone());
+                        }
+                        cx.notify();
+                    }))
+                    .into_any_element(),
+            );
+        }
+        section("Agents", shown.len(), rows, cx)
     }
 
     fn render_agent(

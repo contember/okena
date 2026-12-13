@@ -127,6 +127,7 @@ fn client_kind_for(action: &ActionRequest) -> ActionClientKind {
         // A studio reads the change the same way.
         ActionRequest::SpecBuildStart { .. }
         | ActionRequest::SpecChangeStatus { .. }
+        | ActionRequest::SpecChangeLocate { .. }
         | ActionRequest::AgentStudio { .. } => ActionClientKind::LongMutation,
         // Detection reads git, GitHub and Linear before it answers; a link
         // may look its ticket up; candidates list Linear; turning a session
@@ -153,7 +154,9 @@ fn client_kind_for(action: &ActionRequest) -> ActionClientKind {
         | ActionRequest::LibraryStorePush { .. } => ActionClientKind::LongMutation,
         // Same shape as drafting in the Library: creates a project, runs its
         // hooks, and launches an agent. Hooks are arbitrary shell with no bound.
-        ActionRequest::AgentStartSession { .. } => ActionClientKind::LongMutation,
+        ActionRequest::AgentStartSession { .. } | ActionRequest::AgentStartInGroup { .. } => {
+            ActionClientKind::LongMutation
+        }
         // Installing clones and may build from source for minutes; an
         // action may start an agent; an agent's destructive call waits for
         // the user for up to ten minutes.
@@ -203,7 +206,8 @@ fn client_kind_for(action: &ActionRequest) -> ActionClientKind {
         | ActionRequest::TaskSetState { .. }
         | ActionRequest::TaskComment { .. }
         | ActionRequest::TaskGetMany { .. }
-        | ActionRequest::TaskGroupList { .. } => ActionClientKind::Search,
+        | ActionRequest::TaskGroupList { .. }
+        | ActionRequest::TaskGroupDetail { .. } => ActionClientKind::Search,
         _ => ActionClientKind::Fast,
     }
 }

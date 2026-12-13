@@ -116,6 +116,7 @@ pub fn launcher_session(info: &AgentSessionInfo, t: &ThemeColors) -> LauncherSes
         name: info.name.clone().into(),
         activity: activity.label().into(),
         activity_color: activity.color(t),
+        kind: None,
         agent: info
             .agent
             .as_deref()

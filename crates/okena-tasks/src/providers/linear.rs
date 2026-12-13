@@ -12,7 +12,9 @@ use crate::provider::{
     AuthStatus, Credential, TaskContainer, TaskDraft, TaskError, TaskPatch, TaskProvider,
     task_branch_name,
 };
-use okena_core::tasks::{GroupAxis, Task, TaskGroup, TaskId, TaskKind, TaskState};
+use okena_core::tasks::{
+    GroupAxis, GroupMilestone, Task, TaskGroup, TaskGroupDetail, TaskId, TaskKind, TaskState,
+};
 use okena_transport::http::{self, HttpError, HttpRequest};
 use std::time::Duration;
 
@@ -251,6 +253,37 @@ query ProjectIssues($id: ID!, $first: Int!) {
 "#,
     issue_fields!()
 );
+
+/// A project in full: its write-up, lead, dates, milestones and every issue
+/// in it, open or closed. `content` is the project's Markdown document;
+/// `description` its one-line summary, shown when there is no document.
+const QUERY_PROJECT_DETAIL: &str = concat!(
+    r#"
+query ProjectDetail($id: String!, $first: Int!) {
+  project(id: $id) {
+    id
+    name
+    url
+    progress
+    description
+    content
+    startDate
+    targetDate
+    status { name }
+    lead { name displayName }
+    projectMilestones(first: 50) { nodes { id name targetDate } }
+    issues(first: $first, orderBy: updatedAt) {
+      nodes { ...IssueFields }
+      pageInfo { hasNextPage }
+    }
+  }
+}
+"#,
+    issue_fields!()
+);
+
+/// Linear's page size cap: a project's issues are read in one answer.
+const PROJECT_DETAIL_ISSUES: u32 = 250;
 
 /// Issues matching `$filter` (see `labeled_filter`).
 const QUERY_LABELED: &str = concat!(
@@ -692,6 +725,59 @@ fn cycle_group(cycle: Option<&serde_json::Value>) -> Option<TaskGroup> {
         id,
         format!("Cycle {number}"),
     ))
+}
+
+/// A `project` node as [`TaskGroupDetail`]. The group itself is parsed the
+/// way an issue's project is, so the heading and the detail never disagree
+/// about the name, status or progress.
+fn parse_project_detail(node: &serde_json::Value) -> Option<TaskGroupDetail> {
+    let group = parse_groups(&serde_json::json!({ "project": node }))
+        .into_iter()
+        .find(|g| g.axis == GroupAxis::Project)?;
+    let text = |v: Option<&serde_json::Value>| {
+        v.and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .map(str::to_string)
+    };
+    let lead = node.get("lead");
+    let milestones = node
+        .get("projectMilestones")
+        .and_then(|m| m.get("nodes"))
+        .and_then(|n| n.as_array())
+        .map(|nodes| {
+            nodes
+                .iter()
+                .filter_map(|m| {
+                    Some(GroupMilestone {
+                        id: m.get("id")?.as_str()?.to_string(),
+                        name: text(m.get("name"))?,
+                        target_date: text(m.get("targetDate")),
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let issues = node.get("issues");
+    Some(TaskGroupDetail {
+        group,
+        description: text(node.get("content")).or_else(|| text(node.get("description"))),
+        lead: text(lead.and_then(|l| l.get("displayName")))
+            .or_else(|| text(lead.and_then(|l| l.get("name")))),
+        start_date: text(node.get("startDate")),
+        target_date: text(node.get("targetDate")),
+        milestones,
+        tasks: issues
+            .and_then(|i| i.get("nodes"))
+            .and_then(|n| n.as_array())
+            .map(|nodes| nodes.iter().filter_map(parse_issue).collect())
+            .unwrap_or_default(),
+        truncated: issues
+            .and_then(|i| i.get("pageInfo"))
+            .and_then(|p| p.get("hasNextPage"))
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false),
+    })
 }
 
 fn parse_issue(node: &serde_json::Value) -> Option<Task> {
@@ -1215,6 +1301,27 @@ impl TaskProvider for LinearProvider {
         Ok(nodes.iter().filter_map(parse_issue).collect())
     }
 
+    fn group_detail(&self, axis: &GroupAxis, group_id: &str) -> Result<TaskGroupDetail, TaskError> {
+        if axis != &GroupAxis::Project {
+            return Err(TaskError::Unsupported {
+                provider: PROVIDER_ID,
+                what: "reading anything but a project in full",
+            });
+        }
+        let data = self.graphql(
+            "linear.project_detail",
+            QUERY_PROJECT_DETAIL,
+            serde_json::json!({ "id": group_id, "first": PROJECT_DETAIL_ISSUES }),
+        )?;
+        data.get("project")
+            .filter(|p| !p.is_null())
+            .and_then(parse_project_detail)
+            .ok_or_else(|| TaskError::Protocol {
+                provider: PROVIDER_ID,
+                message: format!("could not read project {group_id}"),
+            })
+    }
+
     fn get_tasks(&self, ids: &[TaskId]) -> Result<Vec<Task>, TaskError> {
         // Tasks okena holds carry the UUID already, so this is normally no
         // lookup at all; a key still works, at a round trip each.
@@ -1432,8 +1539,8 @@ mod tests {
 
 #[cfg(test)]
 mod group_tests {
-    use super::{cycle_group, parse_groups};
-    use okena_core::tasks::GroupAxis;
+    use super::{cycle_group, parse_groups, parse_project_detail};
+    use okena_core::tasks::{GroupAxis, TaskState};
     use serde_json::json;
 
     #[test]
@@ -1511,6 +1618,7 @@ mod group_tests {
         for query in [
             super::QUERY_ASSIGNED,
             super::QUERY_PROJECT_ISSUES,
+            super::QUERY_PROJECT_DETAIL,
             super::QUERY_CHILDREN,
             super::QUERY_ISSUE,
             super::MUTATION_CREATE_ISSUE,
@@ -1519,6 +1627,58 @@ mod group_tests {
             assert!(query.contains("...IssueFields"), "{query}");
             assert!(query.contains("fragment IssueFields on Issue"), "{query}");
         }
+    }
+
+    #[test]
+    fn a_project_in_full_carries_its_write_up_lead_milestones_and_issues() {
+        let detail = parse_project_detail(&json!({
+            "id": "p1",
+            "name": "Export",
+            "url": "https://linear.app/acme/project/export",
+            "progress": 0.18,
+            "status": { "name": "Planned" },
+            "description": "One line",
+            "content": "## Why\nBecause.",
+            "startDate": "2026-01-05",
+            "targetDate": "2026-03-31",
+            "lead": { "name": "ada", "displayName": "Ada" },
+            "projectMilestones": { "nodes": [
+                { "id": "m1", "name": "Beta", "targetDate": "2026-02-15" },
+                { "id": "m2", "name": "  " },
+            ] },
+            "issues": {
+                "nodes": [{
+                    "id": "i1", "identifier": "ENG-1", "title": "A",
+                    "state": { "name": "Done", "type": "completed" },
+                }],
+                "pageInfo": { "hasNextPage": true },
+            },
+        }))
+        .expect("parses");
+        assert_eq!(detail.group.name, "Export");
+        assert_eq!(detail.group.status.as_deref(), Some("Planned"));
+        assert_eq!(detail.group.progress, Some(18));
+        assert_eq!(detail.description.as_deref(), Some("## Why\nBecause."));
+        assert_eq!(detail.lead.as_deref(), Some("Ada"));
+        assert_eq!(detail.target_date.as_deref(), Some("2026-03-31"));
+        assert_eq!(detail.milestones.len(), 1, "a blank milestone is dropped");
+        assert_eq!(detail.milestones[0].target_date.as_deref(), Some("2026-02-15"));
+        assert_eq!(detail.tasks.len(), 1);
+        assert_eq!(detail.tasks[0].state, TaskState::Done);
+        assert!(detail.truncated);
+    }
+
+    #[test]
+    fn a_project_without_a_document_shows_its_summary() {
+        let detail = parse_project_detail(&json!({
+            "id": "p1", "name": "Export", "description": "One line", "content": "",
+            "lead": null, "issues": { "nodes": [] },
+        }))
+        .expect("parses");
+        assert_eq!(detail.description.as_deref(), Some("One line"));
+        assert_eq!(detail.lead, None);
+        assert!(detail.milestones.is_empty() && detail.tasks.is_empty());
+        assert!(!detail.truncated);
     }
 
     #[test]
@@ -1587,6 +1747,10 @@ mod mock_tests {
                     "id": UUID, "team": { "id": "team-1", "labels": { "nodes": [] } },
                 } } }),
                 "IssuesById" => json!({ "data": { "issues": { "nodes": [issue_node()] } } }),
+                "ProjectDetail" => json!({ "data": { "project": {
+                    "id": "p1", "name": "Export",
+                    "issues": { "nodes": [issue_node()], "pageInfo": { "hasNextPage": false } },
+                } } }),
                 "CreateIssue" => {
                     json!({ "data": { "issueCreate": { "success": true, "issue": issue_node() } } })
                 }
@@ -1691,6 +1855,31 @@ mod mock_tests {
         for _ in 0..3 {
             p.add_comment(&by_key(), "again").expect("not throttled");
         }
+    }
+
+    #[test]
+    fn a_project_is_read_in_full_in_one_request() {
+        let _net = NET.lock().unwrap_or_else(|e| e.into_inner());
+        let sent = Sent::default();
+        let _mock = linear_api(sent.clone());
+
+        let detail = provider()
+            .group_detail(&GroupAxis::Project, "p1")
+            .expect("reads");
+        assert_eq!(detail.group.name, "Export");
+        assert_eq!(detail.tasks.len(), 1);
+        let log = sent.lock().map(|s| s.clone()).unwrap_or_default();
+        assert_eq!(log.len(), 1, "{log:?}");
+        assert_eq!(log[0].0, "ProjectDetail");
+        assert_eq!(log[0].1["id"], json!("p1"));
+    }
+
+    #[test]
+    fn only_a_project_can_be_read_in_full() {
+        let err = provider()
+            .group_detail(&GroupAxis::Iteration, "c1")
+            .expect_err("refused");
+        assert!(matches!(err, TaskError::Unsupported { .. }), "{err}");
     }
 
     #[test]

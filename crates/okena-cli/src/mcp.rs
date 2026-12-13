@@ -1262,18 +1262,27 @@ fn report_status(args: &Value) -> Result<Value, String> {
     let session = current_session()?;
     let token = super::ensure_token()?;
 
-    super::api_action(
-        &token,
-        &json!({
-            "action": "agent_report_status",
-            "project_id": session.project.id,
-            "status": status,
-            "state": args.get("state"),
-            "question": args.get("question"),
-            "suggestions": args.get("suggestions").cloned().unwrap_or_else(|| json!([])),
-        })
-        .to_string(),
-    )?;
+    let mut body = json!({
+        "action": "agent_report_status",
+        "project_id": session.project.id,
+        "status": status,
+        "state": args.get("state"),
+        "question": args.get("question"),
+        "suggestions": args.get("suggestions").cloned().unwrap_or_else(|| json!([])),
+        // The daemon keeps a pane agent's report for its pane, not the session.
+        "terminal_id": session.terminal_id,
+    });
+    if let Err(e) = super::api_action(&token, &body.to_string()) {
+        // A daemon from before pane agents refuses the field: report as the
+        // session, as it always did.
+        if !e.contains("unknown field `terminal_id`") {
+            return Err(e);
+        }
+        if let Some(map) = body.as_object_mut() {
+            map.remove("terminal_id");
+        }
+        super::api_action(&token, &body.to_string())?;
+    }
     Ok(json!({ "ok": true, "project_id": session.project.id }))
 }
 

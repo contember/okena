@@ -42,9 +42,16 @@ From the top, each part only when it has something to say:
   checked out there and the path. The card's outline is tinted while anything
   needs attention.
 - **Needs attention:** see [below](#needs-attention).
-- **Agents:** every live agent session working in the repository or any of
-  its worktrees, on any machine, wanting you first, then working, then the
-  rest. A row has the session's state (stopped when nothing runs in it), its
+- **Agents:** the agent sessions working in the repository or any of its
+  worktrees, on any machine (`active_agents::pick_for_card`). Every live one
+  is listed, however long it has been quiet — wanting you first, then
+  working, then waiting at its prompt — followed by up to five recent ones:
+  done or stopped, but active within the last 24 hours (the Active view's
+  idle cutoff), most recent first. The rest — quiet for longer, never active,
+  or past the five — sit behind a footer ("3 older agents", or "No recent
+  agents · 3 older" when nothing else is listed) that unfolds them inline,
+  most recent first, and folds them away again. The heading counts the
+  listed ones. A row has the session's state (stopped when nothing runs in it), its
   task key and title when it is linked to one, the worktree it works in, the
   machine it runs on (on a card that spans machines), and the last status it
   reported. A session belongs to a repository as the Agents list groups it

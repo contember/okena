@@ -132,6 +132,9 @@ pub struct LauncherSession {
     /// knows how it decided.
     pub activity: SharedString,
     pub activity_color: u32,
+    /// What it was started to do — "implementation", "refinement" — when a
+    /// launcher lists sessions of more than one kind.
+    pub kind: Option<SharedString>,
     /// The agent in it, when one is recognized: its icon and accent.
     pub agent: Option<LaunchOption>,
     /// What the agent last said it was doing.
@@ -161,6 +164,11 @@ pub struct AgentLauncher {
     id: SharedString,
     title: SharedString,
     subtitle: Option<SharedString>,
+    /// What launching is for — start the work, refine it, break it down — when
+    /// one launcher does more than one thing. Each kind keeps its own agent and
+    /// model choice.
+    kinds: Vec<LaunchMode>,
+    on_kind: Option<CommandHandler>,
     modes: Vec<LaunchMode>,
     /// One line under the modes saying what the chosen one will do.
     mode_hint: Option<SharedString>,
@@ -195,6 +203,8 @@ impl AgentLauncher {
             id: id.into(),
             title: title.into(),
             subtitle: None,
+            kinds: Vec::new(),
+            on_kind: None,
             modes: Vec::new(),
             mode_hint: None,
             on_mode: None,
@@ -212,6 +222,23 @@ impl AgentLauncher {
             on_configure: None,
             on_open: None,
         }
+    }
+
+    /// Offer a choice of what the launcher is for, drawn above its title.
+    /// Empty hides the row. The agent and model picked are remembered per
+    /// kind, for as long as the launcher is shown.
+    pub fn kinds(mut self, kinds: Vec<LaunchMode>) -> Self {
+        self.kinds = kinds;
+        self
+    }
+
+    /// Called with a kind's id when it is picked.
+    pub fn on_kind(
+        mut self,
+        handler: impl Fn(&SharedString, &mut Window, &mut App) + 'static,
+    ) -> Self {
+        self.on_kind = Some(Rc::new(handler));
+        self
     }
 
     /// Offer a choice of what launching will do. Empty hides the row.
@@ -720,6 +747,18 @@ impl AgentLauncher {
         let id = session.id.clone();
 
         let mut meta = h_flex().min_w_0().items_center().gap(px(6.0));
+        if let Some(kind) = session.kind.clone() {
+            meta = meta.child(
+                div()
+                    .flex_shrink_0()
+                    .px(px(5.0))
+                    .rounded(px(3.0))
+                    .bg(with_alpha(t.border_active, 0.14))
+                    .text_size(ui_text_sm(cx))
+                    .text_color(rgb(t.text_secondary))
+                    .child(kind),
+            );
+        }
         if let Some(agent) = session.agent.as_ref() {
             meta = meta.child(
                 h_flex()
@@ -835,18 +874,35 @@ impl AgentLauncher {
 impl AgentLauncher {
     /// The mode row: what launching will do, and a line saying so.
     fn render_modes(&self, cx: &App) -> Option<AnyElement> {
-        if self.modes.is_empty() {
+        self.render_choice_row("mode", &self.modes, self.on_mode.clone(), self.mode_hint.clone(), cx)
+    }
+
+    /// The kind row: what the launcher is for.
+    fn render_kinds(&self, cx: &App) -> Option<AnyElement> {
+        self.render_choice_row("kind", &self.kinds, self.on_kind.clone(), None, cx)
+    }
+
+    /// A row of choices, one selected, and an optional line under it.
+    fn render_choice_row(
+        &self,
+        slug: &str,
+        choices: &[LaunchMode],
+        handler: Option<CommandHandler>,
+        hint: Option<SharedString>,
+        cx: &App,
+    ) -> Option<AnyElement> {
+        if choices.is_empty() {
             return None;
         }
         let t = theme(cx);
         let mut row = h_flex().gap(px(4.0)).flex_wrap();
-        for mode in &self.modes {
-            let handler = self.on_mode.clone();
+        for mode in choices {
+            let handler = handler.clone();
             let id = mode.id.clone();
             let selected = mode.selected;
             row = row.child(
                 div()
-                    .id(SharedString::from(format!("{}-mode-{}", self.id, mode.id)))
+                    .id(SharedString::from(format!("{}-{slug}-{}", self.id, mode.id)))
                     .cursor_pointer()
                     .flex_shrink_0()
                     .px(px(8.0))
@@ -877,7 +933,7 @@ impl AgentLauncher {
                 .w_full()
                 .gap(px(3.0))
                 .child(row)
-                .children(self.mode_hint.clone().map(|hint| {
+                .children(hint.map(|hint| {
                     div()
                         .w_full()
                         .min_w_0()
@@ -887,6 +943,30 @@ impl AgentLauncher {
                 }))
                 .into_any_element(),
         )
+    }
+
+    /// The state the pill reads: one per kind when there are kinds, so each
+    /// keeps its own agent and model. Every kind's is touched each frame, which
+    /// is what keeps it alive while another kind is showing.
+    fn use_state(&self, window: &mut Window, cx: &mut App) -> Entity<LauncherState> {
+        let mut chosen = None;
+        for kind in &self.kinds {
+            let state = window.use_keyed_state(
+                SharedString::from(format!("{}-{}-state", self.id, kind.id)),
+                cx,
+                |_, _| LauncherState::default(),
+            );
+            if kind.selected || chosen.is_none() {
+                chosen = Some(state);
+            }
+        }
+        chosen.unwrap_or_else(|| {
+            window.use_keyed_state(
+                SharedString::from(format!("{}-state", self.id)),
+                cx,
+                |_, _| LauncherState::default(),
+            )
+        })
     }
 }
 
@@ -948,11 +1028,8 @@ impl RenderOnce for AgentLauncher {
     fn render(mut self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let t = theme(cx);
         let body = self.body.take();
-        let state = window.use_keyed_state(
-            SharedString::from(format!("{}-state", self.id)),
-            cx,
-            |_, _| LauncherState::default(),
-        );
+        let state = self.use_state(window, cx);
+        let kinds = self.render_kinds(cx);
         let starts = self.shows_buttons();
         let brief = starts.then(|| self.render_brief(cx)).flatten();
         let agents = starts.then(|| self.render_agents(&state, cx)).flatten();
@@ -1011,6 +1088,7 @@ impl RenderOnce for AgentLauncher {
                     .border_color(rgb(t.border))
                     .bg(rgb(t.bg_secondary))
             })
+            .children(kinds)
             .child(header)
             .children(modes)
             .children(body)

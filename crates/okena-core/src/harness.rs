@@ -358,6 +358,27 @@ pub struct AgentSessionState {
     /// an automatic link that can still be undone. See `crate::spec_detect`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub spec_detect: Option<crate::spec_detect::SpecDetection>,
+    /// What the *pane agents* of this session last reported, by terminal id:
+    /// agents opened in another pane of the session's window, which have no
+    /// session of their own. Kept apart so one does not take over the
+    /// session agent's report. Dropped with the pane.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub panes: std::collections::BTreeMap<String, PaneAgentReport>,
+}
+
+/// What a pane agent last said about itself (`okena_report_status` from a
+/// pane that is not its session's agent pane).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Ser, De)]
+pub struct PaneAgentReport {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state: Option<AgentState>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub question: Option<String>,
+    /// Unix millis the daemon received it; input after this outdates it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reported_at: Option<u64>,
 }
 
 /// A branch an agent session pushed.

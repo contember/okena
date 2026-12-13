@@ -242,6 +242,19 @@ impl AgentSessionPanel {
             Some("OpenAgentStudio"),
         )];
         if !info.closed() {
+            // Another agent on the same work, listed in this one's group.
+            let label = {
+                let ws = self.workspace.read(cx);
+                ws.project(&self.project_id).map(|p| {
+                    crate::workspace::state::agent_groups::start_label(
+                        p.spec_key().is_some(),
+                        p.task_ref.is_some(),
+                    )
+                })
+            };
+            if let Some(label) = label {
+                entries.push(MenuEntry::new("start-in-group", "icons/plus.svg", label, None));
+            }
             if info.resumable {
                 entries.push(MenuEntry::new(
                     "resume",
@@ -497,6 +510,7 @@ impl AgentSessionPanel {
             "start" => self.restart_agent(cx),
             "close" => self.close_session(cx),
             "studio" => self.open_studio(false, cx),
+            "start-in-group" => self.start_in_group(cx),
             // Two steps on purpose: this removes checkouts. The defaults come
             // back every time it opens.
             "delete" => self.pending_delete = Some(DeleteChoice::default()),

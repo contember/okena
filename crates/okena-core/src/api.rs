@@ -2871,6 +2871,12 @@ pub enum ActionRequest {
         question: Option<String>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         suggestions: Vec<crate::harness::AgentSuggestion>,
+        /// The terminal the agent reporting runs in. A *pane agent* — one
+        /// opened in another pane of the session's window — has its report
+        /// kept for its pane (`AgentSessionState::panes`) rather than taking
+        /// over the session's own. Absent from older agents: the session's.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        terminal_id: Option<String>,
     },
     /// Submit the plan for the verification run of the agent in `terminal_id`.
     ///
@@ -3696,6 +3702,40 @@ pub enum ActionRequest {
         agent_command: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         model: Option<String>,
+    },
+    /// One group in full — a Linear project's write-up, lead, dates,
+    /// milestones and every task in it, open or closed — answered as a
+    /// [`crate::tasks::TaskGroupDetail`]. `group_id` is the provider's id, as
+    /// a task's `groups` carries it.
+    TaskGroupDetail {
+        provider: String,
+        axis: crate::tasks::GroupAxis,
+        group_id: String,
+    },
+    /// Find an OpenSpec change by its id without a session on it: in the
+    /// roots sessions' links name, the projects holding an `openspec/` tree
+    /// and the machine's registered stores. Answered as a
+    /// [`crate::spec_work::SpecChangeStatus`] whose `source` is unset when
+    /// the change was not found.
+    SpecChangeLocate {
+        change: String,
+    },
+
+    // ─── Agent groups (docs/reference/agent-status.md#agent-groups) ───
+    /// Start another agent on the same work as the session `project_id`: in
+    /// its directory, on its task (linked, not a work session), carrying its
+    /// OpenSpec link, and nested under its group's top session through
+    /// `started_by`. Briefed to work alongside the group when the session has
+    /// a change or a task; a bare agent otherwise. Replies
+    /// `{project_id, name, root, group}`.
+    AgentStartInGroup {
+        project_id: String,
+        /// Agent to launch. `None` uses `settings.harness.agent_command`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        agent_command: Option<String>,
+        /// What to tell it. Empty composes the default for the group's work.
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        goal: String,
     },
 }
 

@@ -367,6 +367,143 @@ pub fn task_change(
     Some((change, sessions))
 }
 
+/// How a Linear project's OpenSpec change was found.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProjectChangeSource {
+    /// The project's own write-up names it.
+    Description,
+    /// A session's link names the project and the change.
+    Session,
+    /// The project's tickets name it ("Part of OpenSpec change `<id>`").
+    Tickets,
+    /// A session linked to one of the project's tickets is on it.
+    TicketSession,
+}
+
+/// The OpenSpec change a Linear project carries.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProjectChange {
+    pub change: String,
+    pub source: ProjectChangeSource,
+    /// The root a session on the change names, when one does.
+    pub root: Option<String>,
+}
+
+/// Whether a link's `linear_project` (a name or a page URL) is this project.
+fn names_project(link: &SpecLink, name: &str, url: Option<&str>) -> bool {
+    link.linear_project
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|p| !p.is_empty() && (p == name || Some(p) == url))
+}
+
+/// The change a Linear project belongs to, first match wins: the project's
+/// own write-up naming one; a session linked to the project with a change;
+/// the change most of the project's tickets name; a session linked to one of
+/// its tickets with a change.
+pub fn project_change(
+    projects: &[ProjectData],
+    name: &str,
+    url: Option<&str>,
+    description: Option<&str>,
+    issues: &[okena_core::tasks::Task],
+) -> Option<ProjectChange> {
+    let links = || {
+        projects
+            .iter()
+            .filter_map(|p| p.agent.as_ref().and_then(|a| a.spec.as_ref()))
+    };
+    let from_tickets = || {
+        let mut counts: Vec<(String, usize)> = Vec::new();
+        for change in issues
+            .iter()
+            .filter_map(|t| t.description.as_deref().and_then(change_from_brief))
+        {
+            match counts.iter_mut().find(|(c, _)| *c == change) {
+                Some((_, n)) => *n += 1,
+                None => counts.push((change, 1)),
+            }
+        }
+        // The most named; on a tie, the first named.
+        counts
+            .into_iter()
+            .rev()
+            .max_by_key(|(_, n)| *n)
+            .map(|(c, _)| c)
+    };
+    let (change, source) = description
+        .and_then(change_from_brief)
+        .map(|c| (c, ProjectChangeSource::Description))
+        .or_else(|| {
+            links()
+                .find(|l| names_project(l, name, url) && l.change.is_some())
+                .and_then(|l| l.change.clone())
+                .map(|c| (c, ProjectChangeSource::Session))
+        })
+        .or_else(|| from_tickets().map(|c| (c, ProjectChangeSource::Tickets)))
+        .or_else(|| {
+            links()
+                .find(|l| {
+                    l.change.is_some()
+                        && l.ticket.as_deref().is_some_and(|k| {
+                            issues.iter().any(|t| t.display_key.eq_ignore_ascii_case(k))
+                        })
+                })
+                .and_then(|l| l.change.clone())
+                .map(|c| (c, ProjectChangeSource::TicketSession))
+        })?;
+    let root = sessions_on_change(projects, &change)
+        .into_iter()
+        .find_map(|s| s.link.root);
+    Some(ProjectChange {
+        change,
+        source,
+        root,
+    })
+}
+
+/// Every open agent session on a Linear project: started on one of its
+/// tickets (`issue_ids`, provider ids), linked to the project or one of its
+/// tickets, or on its `change`.
+pub fn project_sessions(
+    projects: &[ProjectData],
+    name: &str,
+    url: Option<&str>,
+    issues: &[okena_core::tasks::Task],
+    change: Option<&str>,
+) -> Vec<ChangeSession> {
+    use okena_core::harness::AgentState;
+    projects
+        .iter()
+        .filter(|p| p.is_any_agent_session() && p.closed_at.is_none())
+        .filter_map(|p| {
+            let own = p.agent.as_ref().and_then(|a| a.spec.clone());
+            // A link to the project alone has no name to resolve by, so the
+            // session's own link is read as it is.
+            let link = resolve_link(projects, &p.id).map(|(l, _)| l).or(own);
+            let on_ticket = issues.iter().any(|t| {
+                p.works_on(&t.id.external_id)
+                    || link
+                        .as_ref()
+                        .and_then(|l| l.ticket.as_deref())
+                        .is_some_and(|k| t.display_key.eq_ignore_ascii_case(k))
+            });
+            let on_project = link.as_ref().is_some_and(|l| names_project(l, name, url));
+            let on_change = change.is_some()
+                && link.as_ref().and_then(|l| l.change.as_deref()) == change;
+            (on_ticket || on_project || on_change).then(|| ChangeSession {
+                project_id: p.id.clone(),
+                name: p.name.clone(),
+                waiting: matches!(
+                    p.agent.as_ref().and_then(|a| a.state),
+                    Some(AgentState::NeedsInput | AgentState::Blocked)
+                ),
+                link: link.unwrap_or_default(),
+            })
+        })
+        .collect()
+}
+
 /// Where to look for a session's change: the root it was given, the
 /// session's own directory, and the repositories its worktrees came from.
 pub fn candidate_roots(projects: &[ProjectData], project_id: &str, link: &SpecLink) -> Vec<PathBuf> {
@@ -427,6 +564,64 @@ pub fn change_status(projects: &[ProjectData], project_id: &str) -> ActionResult
         okena_openspec::progress::change_status(link, &roots, &okena_openspec::progress::git_show);
     status.inherited_from = inherited_from;
     to_result(status)
+}
+
+/// Find `change` with no session to start from: in the roots every session's
+/// link and checkouts name, the workspace's projects that hold an `openspec/`
+/// tree, and the machine's registered OpenSpec stores. Blocking, like
+/// [`change_status`].
+pub fn locate_change(projects: &[ProjectData], change: &str) -> ActionResult {
+    if !okena_core::specs::is_kebab_id(change) {
+        return ActionResult::Err(format!("not a change id: {change}"));
+    }
+    let stores = okena_openspec::registry::list(&okena_openspec::OpenSpecDirs::detect(None, None))
+        .unwrap_or_default()
+        .into_iter()
+        .map(|s| s.root);
+    let roots = locate_roots(projects, change, stores);
+    let status = okena_openspec::progress::change_status(
+        SpecLink::to_change(change),
+        &roots,
+        &okena_openspec::progress::git_show,
+    );
+    to_result(status)
+}
+
+/// Where [`locate_change`] looks, most likely first: roots the sessions on the
+/// change name, then every session's root, then projects holding an
+/// `openspec/` tree, then `stores`.
+fn locate_roots(
+    projects: &[ProjectData],
+    change: &str,
+    stores: impl IntoIterator<Item = PathBuf>,
+) -> Vec<PathBuf> {
+    let mut roots: Vec<PathBuf> = Vec::new();
+    let mut push = |path: PathBuf| {
+        if !path.as_os_str().is_empty() && !roots.contains(&path) {
+            roots.push(path);
+        }
+    };
+    for session in sessions_on_change(projects, change) {
+        for root in candidate_roots(projects, &session.project_id, &session.link) {
+            push(root);
+        }
+    }
+    for root in projects
+        .iter()
+        .filter_map(|p| p.agent.as_ref()?.spec.as_ref()?.root.clone())
+    {
+        push(PathBuf::from(root));
+    }
+    for p in projects.iter().filter(|p| p.worktree_info.is_none()) {
+        let path = PathBuf::from(&p.path);
+        if path.join("openspec").is_dir() {
+            push(path);
+        }
+    }
+    for store in stores {
+        push(store);
+    }
+    roots
 }
 
 /// What a session's studio needs from this machine's disk: its change's
@@ -571,6 +766,152 @@ mod tests {
             "other"
         );
         assert!(task_change(&projects, "ENG-9", Some("Billing"), None).is_none());
+    }
+
+    fn issue(id: &str, key: &str, description: Option<&str>) -> okena_core::tasks::Task {
+        serde_json::from_value(serde_json::json!({
+            "id": { "provider": "linear", "external_id": id },
+            "display_key": key,
+            "title": key,
+            "description": description,
+            "state": "todo",
+            "state_name": "Todo",
+            "url": "",
+            "branch_name": "",
+            "updated_at": "",
+        }))
+        .expect("task")
+    }
+
+    #[test]
+    fn a_project_names_its_change_in_its_write_up_first() {
+        let projects = vec![project(serde_json::json!({
+            "id": "s1",
+            "agent": { "spec": { "change": "add-y", "linear_project": "Export" } }
+        }))];
+        let found = project_change(
+            &projects,
+            "Export",
+            None,
+            Some("See openspec/changes/add-x/ for the plan."),
+            &[],
+        )
+        .expect("found");
+        assert_eq!(found.change, "add-x");
+        assert_eq!(found.source, ProjectChangeSource::Description);
+    }
+
+    #[test]
+    fn a_project_is_on_the_change_a_session_linked_to_it_by_name_or_page() {
+        let projects = vec![project(serde_json::json!({
+            "id": "s1",
+            "agent": { "spec": {
+                "change": "add-x", "root": "/r/plans",
+                "linear_project": "https://linear.app/acme/project/export"
+            } }
+        }))];
+        let by_url = project_change(
+            &projects,
+            "Export",
+            Some("https://linear.app/acme/project/export"),
+            None,
+            &[],
+        )
+        .expect("found");
+        assert_eq!(by_url.change, "add-x");
+        assert_eq!(by_url.source, ProjectChangeSource::Session);
+        assert!(project_change(&projects, "Export", None, None, &[]).is_none());
+    }
+
+    #[test]
+    fn a_project_is_on_the_change_most_of_its_tickets_name() {
+        let issues = [
+            issue("u1", "ENG-1", Some("Part of OpenSpec change `add-a`.")),
+            issue("u2", "ENG-2", Some("Part of OpenSpec change `add-b`.")),
+            issue("u3", "ENG-3", Some("Part of OpenSpec change `add-b`.")),
+            issue("u4", "ENG-4", None),
+        ];
+        let found = project_change(&[], "Export", None, None, &issues).expect("found");
+        assert_eq!(found.change, "add-b");
+        assert_eq!(found.source, ProjectChangeSource::Tickets);
+        // On a tie the first named wins.
+        let found = project_change(&[], "Export", None, None, &issues[..2]).expect("found");
+        assert_eq!(found.change, "add-a");
+    }
+
+    #[test]
+    fn a_project_is_on_the_change_of_a_session_on_one_of_its_tickets() {
+        let projects = vec![project(serde_json::json!({
+            "id": "s1",
+            "agent": { "spec": { "change": "add-x", "ticket": "ENG-2" } }
+        }))];
+        let issues = [issue("u2", "ENG-2", None)];
+        let found = project_change(&projects, "Export", None, None, &issues).expect("found");
+        assert_eq!(found.change, "add-x");
+        assert_eq!(found.source, ProjectChangeSource::TicketSession);
+        assert!(project_change(&projects, "Export", None, None, &[]).is_none());
+    }
+
+    #[test]
+    fn a_projects_agents_are_on_its_tickets_its_project_or_its_change() {
+        let projects = vec![
+            project(serde_json::json!({
+                "id": "on-ticket", "name": "ENG-1", "custom_session": "ENG-1",
+                "task_ref": { "id": { "provider": "linear", "external_id": "u1" },
+                              "display_key": "ENG-1", "title": "A", "url": "" },
+            })),
+            project(serde_json::json!({
+                "id": "on-project", "name": "p", "custom_session": "p",
+                "agent": { "spec": { "linear_project": "Export" }, "state": "blocked" }
+            })),
+            project(serde_json::json!({
+                "id": "on-change", "name": "c", "custom_session": "c",
+                "agent": { "spec": { "change": "add-x" } }
+            })),
+            project(serde_json::json!({
+                "id": "elsewhere", "name": "e", "custom_session": "e",
+                "agent": { "spec": { "change": "add-y", "linear_project": "Billing" } }
+            })),
+            project(serde_json::json!({ "id": "plain" })),
+        ];
+        let issues = [issue("u1", "ENG-1", None)];
+        let on = project_sessions(&projects, "Export", None, &issues, Some("add-x"));
+        let ids: Vec<&str> = on.iter().map(|s| s.project_id.as_str()).collect();
+        assert_eq!(ids, ["on-ticket", "on-project", "on-change"]);
+        assert!(on[1].waiting && !on[0].waiting);
+        assert!(project_sessions(&projects, "Export", None, &[], None)
+            .iter()
+            .all(|s| s.project_id == "on-project"));
+    }
+
+    #[test]
+    fn a_change_is_looked_for_where_sessions_point_then_in_projects_then_stores() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let repo = dir.path().join("repo");
+        std::fs::create_dir_all(repo.join("openspec/changes/add-x")).unwrap();
+        std::fs::write(repo.join("openspec/changes/add-x/tasks.md"), "## 1. A\n- [x] 1.1 a\n- [ ] 1.2 b\n")
+            .unwrap();
+        let bare = dir.path().join("bare");
+        std::fs::create_dir_all(&bare).unwrap();
+        let projects = vec![
+            project(serde_json::json!({ "id": "bare", "path": bare.to_string_lossy() })),
+            project(serde_json::json!({ "id": "repo", "path": repo.to_string_lossy() })),
+            project(serde_json::json!({
+                "id": "s1", "path": "/elsewhere",
+                "agent": { "spec": { "change": "add-z", "root": "/plans" } }
+            })),
+        ];
+        let roots = locate_roots(&projects, "add-x", [PathBuf::from("/store")]);
+        assert_eq!(roots, [PathBuf::from("/plans"), repo.clone(), PathBuf::from("/store")]);
+
+        let status = okena_openspec::progress::change_status(
+            SpecLink::to_change("add-x"),
+            &roots,
+            &|_, _| None,
+        );
+        assert!(status.found());
+        assert_eq!(status.progress(), (1, 2));
+        assert!(matches!(locate_change(&projects, "../nope"), ActionResult::Err(_)));
     }
 
     #[test]

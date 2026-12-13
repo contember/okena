@@ -473,6 +473,25 @@ pub(super) fn group_tasks(
     }
 }
 
+/// One group in full: its write-up, dates, milestones and every task in it.
+pub(super) fn group_detail(
+    provider: String,
+    axis: okena_core::tasks::GroupAxis,
+    group_id: String,
+) -> ActionResult {
+    let p = match resolve(&provider) {
+        Ok(p) => p,
+        Err(e) => return ActionResult::Err(e),
+    };
+    match p.group_detail(&axis, &group_id) {
+        Ok(detail) => match serde_json::to_value(&detail) {
+            Ok(v) => ActionResult::Ok(Some(v)),
+            Err(e) => ActionResult::Err(format!("could not serialize the group: {e}")),
+        },
+        Err(e) => ActionResult::Err(describe(e)),
+    }
+}
+
 /// Read a kind off the wire.
 ///
 /// Unknown values fall back to `Task` rather than failing: a newer client — or
@@ -3054,6 +3073,11 @@ pub(super) fn register_asset(
 }
 
 /// Set the status an agent reports for its session.
+///
+/// From `terminal_id`, a pane of the session that is not its agent pane, it
+/// is a pane agent's report: kept for that pane, leaving the session agent's
+/// own alone. See `okena_state::agent_groups::split_panes`.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn report_status(
     ws: &mut Workspace,
     project_id: String,
@@ -3061,16 +3085,49 @@ pub(super) fn report_status(
     reported: Option<okena_core::harness::AgentState>,
     question: Option<String>,
     suggestions: Vec<okena_core::harness::AgentSuggestion>,
+    terminal_id: Option<String>,
     cx: &mut impl WorkspaceCx,
 ) -> ActionResult {
     let Some(p) = ws.data.projects.iter_mut().find(|p| p.id == project_id) else {
         return ActionResult::Err(format!("project not found: {project_id}"));
     };
+    if let Some(terminal_id) = terminal_id.filter(|t| is_pane_agent(p, t)) {
+        let agent = p.agent.get_or_insert_with(Default::default);
+        let status = status.trim();
+        agent.panes.insert(
+            terminal_id.clone(),
+            okena_core::harness::PaneAgentReport {
+                status: (!status.is_empty()).then(|| status.to_string()),
+                state: reported,
+                question: question
+                    .map(|q| q.trim().to_string())
+                    .filter(|q| !q.is_empty()),
+                reported_at: Some(now_millis()),
+            },
+        );
+        ws.notify_data(cx);
+        return ActionResult::Ok(Some(serde_json::json!({
+            "project_id": project_id,
+            "terminal_id": terminal_id,
+        })));
+    }
     let agent = p.agent.get_or_insert_with(Default::default);
     apply_report(agent, &status, reported, question, suggestions);
     agent.reported_at = Some(now_millis());
     ws.notify_data(cx);
     ActionResult::Ok(Some(serde_json::json!({ "project_id": project_id })))
+}
+
+/// Whether `terminal_id` is a pane of session `p` other than the one its own
+/// agent runs in: a session with an agent pane, and this is another pane of
+/// its layout. A session with no agent pane takes every report as its own.
+fn is_pane_agent(p: &crate::workspace::state::ProjectData, terminal_id: &str) -> bool {
+    p.is_any_agent_session()
+        && p.layout.as_ref().is_some_and(|layout| {
+            layout.agent_terminal_path().is_some()
+                && layout.find_terminal_path(terminal_id).is_some()
+                && !layout.is_agent_terminal(terminal_id)
+        })
 }
 
 /// Replace what an agent last said about itself.
@@ -3601,6 +3658,149 @@ pub(super) fn start_custom_session(
         "name": display,
         "root": root,
     })))
+}
+
+/// Start another agent on the same work as the session `project_id`, nested
+/// under its group's top session (`ActionRequest::AgentStartInGroup`).
+///
+/// A free-form session in the same directory, linked to the same task (as a
+/// link, not as work: it gets no worktrees and moves no ticket) and carrying
+/// the same OpenSpec change, so it groups with the others wherever agents are
+/// listed and its own MCP calls know the change. Briefed to work alongside
+/// the group when there is a change or a task to say; bare otherwise.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn start_in_group(
+    ws: &mut Workspace,
+    window_id: WindowId,
+    project_id: String,
+    agent_command: Option<String>,
+    goal: String,
+    backend: &dyn TerminalBackend,
+    terminals: &TerminalsRegistry,
+    settings: &AppSettings,
+    cx: &mut impl WorkspaceCx,
+) -> ActionResult {
+    let Some(source) = ws.project(&project_id).cloned() else {
+        return ActionResult::Err(format!("project not found: {project_id}"));
+    };
+    if source.agent_role().is_none() {
+        return ActionResult::Err(format!("{} is not an agent session", source.name));
+    }
+    let live = |id: &str| {
+        ws.project(id)
+            .filter(|p| p.agent_role().is_some() && !p.is_closed())
+            .and_then(|p| p.started_by.clone())
+    };
+    let umbrella = crate::workspace::state::agent_groups::umbrella_of(&project_id, live);
+    let group_size = 1 + ws
+        .data
+        .projects
+        .iter()
+        .filter(|p| p.id != umbrella && p.agent_role().is_some() && !p.is_closed())
+        .filter(|p| crate::workspace::state::agent_groups::umbrella_of(&p.id, live) == umbrella)
+        .count();
+    let base = ws
+        .project(&umbrella)
+        .map(|p| p.name.clone())
+        .unwrap_or_else(|| source.name.clone());
+    let name = format!("{base} #{}", group_size + 1);
+    let spec = source
+        .agent
+        .as_ref()
+        .and_then(|a| a.spec.clone())
+        .or_else(|| {
+            source
+                .spec_change
+                .clone()
+                .map(okena_core::spec_work::SpecLink::to_change)
+        })
+        .map(|link| okena_core::spec_work::SpecLink {
+            // The change is shared; the part one agent took is its own.
+            root: link.root,
+            change: link.change,
+            title: link.title,
+            linear_project: link.linear_project,
+            ..Default::default()
+        });
+    let goal = if goal.trim().is_empty() {
+        group_goal(
+            spec.as_ref().and_then(|l| l.change.as_deref()),
+            source.task_ref.as_ref(),
+        )
+    } else {
+        goal
+    };
+    let project_ids: Vec<String> = source
+        .context_projects
+        .iter()
+        .filter(|id| ws.project(id).is_some())
+        .cloned()
+        .collect();
+
+    let result = start_custom_session(
+        ws,
+        window_id,
+        goal,
+        None,
+        name,
+        source.path.clone(),
+        project_ids,
+        agent_command,
+        None,
+        None,
+        source.task_ref.clone(),
+        None,
+        Vec::new(),
+        backend,
+        terminals,
+        settings,
+        cx,
+    );
+    let ActionResult::Ok(Some(mut reply)) = result else {
+        return result;
+    };
+    let Some(new_id) = reply
+        .get("project_id")
+        .and_then(|v| v.as_str())
+        .map(str::to_string)
+    else {
+        return ActionResult::Ok(Some(reply));
+    };
+    if let Some(p) = ws.data.projects.iter_mut().find(|p| p.id == new_id) {
+        p.started_by = Some(umbrella.clone());
+        p.space_id = source.space_id.clone();
+        p.repo_ids = source.repo_ids.clone();
+        if spec.is_some() {
+            p.agent.get_or_insert_with(Default::default).spec = spec;
+        }
+    }
+    ws.notify_data(cx);
+    if let Some(map) = reply.as_object_mut() {
+        map.insert("group".into(), serde_json::Value::String(umbrella));
+    }
+    ActionResult::Ok(Some(reply))
+}
+
+/// What another agent on a group's work is told when nobody typed anything:
+/// which change or task, and that others are on it. Empty — a bare agent,
+/// waiting for you — when the group has neither.
+pub(super) fn group_goal(
+    change: Option<&str>,
+    task: Option<&okena_core::tasks::TaskRef>,
+) -> String {
+    let work = match (change, task) {
+        (Some(change), _) => format!("the OpenSpec change `{change}`"),
+        (None, Some(task)) if !task.title.trim().is_empty() => {
+            format!("{} ({})", task.display_key, task.title.trim())
+        }
+        (None, Some(task)) => task.display_key.clone(),
+        (None, None) => return String::new(),
+    };
+    format!(
+        "Work on {work} alongside the other agents already on it. Find out what \
+         they are doing first (okena_list_sessions), take a part nobody has \
+         started, and report your progress to okena as you go."
+    )
 }
 
 /// Where a custom session runs.
