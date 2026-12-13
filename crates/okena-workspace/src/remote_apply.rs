@@ -244,6 +244,14 @@ pub fn apply_remote_snapshot(
                 if let Some(existing) = data.projects.iter_mut().find(|p| p.id == prefixed_id) {
                     existing.name = api_project.name.clone();
                     existing.path = api_project.path.clone();
+                    // Keep space membership current on subsequent snapshots:
+                    // the local daemon's projects follow moves between spaces,
+                    // and another machine's projects follow every space switch.
+                    existing.space_id = if conn_id == okena_transport::LOCAL_DAEMON_CONNECTION_ID {
+                        api_project.space_id.clone()
+                    } else {
+                        active_space.to_string()
+                    };
                     // Merge server layout with locally-preserved visual state
                     // (split sizes, minimized, detached, active_tab).
                     existing.layout = match (&existing.layout, &layout) {
@@ -923,6 +931,93 @@ mod tests {
         assert_eq!(outcome.local_active_space.as_deref(), Some("client-b"));
         let remote = data.projects.iter().find(|p| p.id == "remote:c1:a").unwrap();
         assert_eq!(remote.space_id, "client-b");
+    }
+
+    #[test]
+    fn already_synced_remote_projects_follow_subsequent_space_switches() {
+        let mut data = empty_data();
+        let mut rs = RemoteSyncState::new();
+        let mut local_a = state_with(vec![], vec![], vec![]);
+        local_a.active_space = "client-a".into();
+        let theirs = RemoteSnapshot {
+            config: config("c1"),
+            state: Some(state_with(
+                vec![api_project("a", Some(terminal("ta")))],
+                vec!["a".into()],
+                vec![],
+            )),
+        };
+
+        apply_remote_snapshot(
+            &mut data,
+            &mut rs,
+            &[
+                theirs.clone(),
+                RemoteSnapshot {
+                    config: config(okena_transport::LOCAL_DAEMON_CONNECTION_ID),
+                    state: Some(local_a),
+                },
+            ],
+            WindowId::Main,
+            "client-a",
+        );
+        assert_eq!(
+            data.projects.iter().find(|p| p.id == "remote:c1:a").unwrap().space_id,
+            "client-a"
+        );
+
+        let mut local_b = state_with(vec![], vec![], vec![]);
+        local_b.active_space = "client-b".into();
+        let outcome = apply_remote_snapshot(
+            &mut data,
+            &mut rs,
+            &[
+                theirs,
+                RemoteSnapshot {
+                    config: config(okena_transport::LOCAL_DAEMON_CONNECTION_ID),
+                    state: Some(local_b),
+                },
+            ],
+            WindowId::Main,
+            "client-a",
+        );
+
+        assert_eq!(outcome.local_active_space.as_deref(), Some("client-b"));
+        assert_eq!(
+            data.projects.iter().find(|p| p.id == "remote:c1:a").unwrap().space_id,
+            "client-b"
+        );
+    }
+
+    #[test]
+    fn local_daemon_project_space_change_updates_existing_row() {
+        let mut data = empty_data();
+        let mut rs = RemoteSyncState::new();
+        let mut proj = api_project("a", Some(terminal("ta")));
+        proj.space_id = "default".into();
+        let local_snap = |p: ApiProject| RemoteSnapshot {
+            config: config(okena_transport::LOCAL_DAEMON_CONNECTION_ID),
+            state: Some(state_with(vec![p], vec!["a".into()], vec![])),
+        };
+
+        apply_remote_snapshot(
+            &mut data,
+            &mut rs,
+            &[local_snap(proj.clone())],
+            WindowId::Main,
+            "default",
+        );
+        assert_eq!(data.projects[0].space_id, "default");
+
+        proj.space_id = "client-a".into();
+        apply_remote_snapshot(
+            &mut data,
+            &mut rs,
+            &[local_snap(proj)],
+            WindowId::Main,
+            "default",
+        );
+        assert_eq!(data.projects[0].space_id, "client-a");
     }
 
     #[test]
