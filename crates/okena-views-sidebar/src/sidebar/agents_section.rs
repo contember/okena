@@ -19,7 +19,7 @@ use okena_ui::tokens::ui_text_ms;
 
 use super::{Sidebar, SidebarList, SidebarProjectInfo};
 
-use crate::agent_card::{AgentColor, CardState, agent_color, card_state, subtree_summary};
+use crate::agent_card::{CardState, card_state, subtree_summary};
 use crate::drag::{AgentDrag, AgentDragView};
 use crate::item_widgets::sidebar_rename_input;
 use okena_core::api::ActionRequest;
@@ -69,10 +69,6 @@ fn order_of_owner(project_order: &[String], id: &str) -> Vec<String> {
 pub(super) struct SessionRow {
     pub(super) info: SidebarProjectInfo,
     pub(super) role: AgentRole,
-    /// Provider ids of the session's task and its task's parent, for placing
-    /// it in the hierarchy.
-    pub(super) task_id: Option<String>,
-    pub(super) parent_task_id: Option<String>,
     /// How deep the ticket hierarchy puts it. Filled in after sorting.
     pub(super) depth: usize,
     /// Whether it is in the pinned tier: a pinned top-level agent, or a
@@ -183,14 +179,15 @@ impl Sidebar {
         (info, subtitle)
     }
 
-    /// Colour for a card state: the attention states stand out, the rest
-    /// recede so the ones that need you are the ones you see.
+    /// Colour for a card state: running, waiting and attention states each have
+    /// their own signal colour, while finished/stopped sessions recede.
     pub(super) fn card_color(state: CardState, t: &okena_ui::theme::ThemeColors) -> u32 {
         match state {
             CardState::NeedsInput | CardState::ReadyForReview | CardState::Unknown => t.warning,
             CardState::Blocked => t.error,
             CardState::Working => t.success,
-            CardState::Waiting | CardState::Done | CardState::Stopped => t.text_muted,
+            CardState::Waiting => t.term_blue,
+            CardState::Done | CardState::Stopped => t.text_muted,
         }
     }
 
@@ -230,8 +227,6 @@ impl Sidebar {
         SessionRow {
             info,
             role,
-            task_id: p.task_ref.as_ref().map(|t| t.id.external_id.clone()),
-            parent_task_id: p.task_ref.as_ref().and_then(|t| t.parent_id.clone()),
             depth: 0,
             pinned: false,
             focused: focused_id == Some(p.id.as_str()),
@@ -273,18 +268,6 @@ impl Sidebar {
             when,
             focused: focused_id == Some(p.id.as_str()),
         }
-    }
-
-    /// The colour a session's card is drawn in, standing on its own.
-    ///
-    /// Keyed by the ticket family the tasks view colours by, so an agent
-    /// matches the task it works on: the parent ticket when there is one,
-    /// then its own ticket, and only a session without a ticket by its id.
-    fn session_color_key(row: &SessionRow) -> &str {
-        row.parent_task_id
-            .as_deref()
-            .or(row.task_id.as_deref())
-            .unwrap_or(&row.info.id)
     }
 
     /// Which machine runs the agent: a laptop for this one, a server and the
@@ -572,7 +555,6 @@ impl Sidebar {
     fn render_agent_line(
         &self,
         row: &SessionRow,
-        color: AgentColor,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let t = theme(cx);
@@ -595,8 +577,6 @@ impl Sidebar {
             .clone()
             .filter(|s| !s.trim().is_empty())
             .map(|s| format!("{title}\n{s}").into());
-        let AgentColor { hue, lightness } = color;
-        let accent = hsla(hue, 0.55, lightness, 0.9);
         let hover_fill = okena_ui::theme::with_alpha(t.bg_hover, 1.0);
         let picking = self.picks_overview(cx);
 
@@ -630,7 +610,7 @@ impl Sidebar {
                 div()
                     .flex_shrink_0()
                     .text_size(ui_text_ms(cx))
-                    .text_color(accent)
+                    .text_color(rgb(t.text_muted))
                     .child(key)
             }))
             .child(if renaming {
@@ -698,7 +678,6 @@ impl Sidebar {
         &self,
         row: &SessionRow,
         nested: bool,
-        color: AgentColor,
         group_repo: Option<&str>,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -743,14 +722,14 @@ impl Sidebar {
         let memory = okena_workspace::process_memory::project_memory(&row.info.id, cx)
             .map(okena_workspace::process_memory::format_memory);
         let machine = self.render_agent_machine(&id, cx);
-        // Flat and neutral, so a list of ten is calm. The agent's own colour
-        // is only the thin bar on its left edge, enough to tell neighbours
-        // apart without every card shouting. The selected card stands out by
-        // a primary border over a faint primary wash, and stays exactly that
-        // under the pointer: hovering what is already selected should not
-        // look like a second, different state.
-        let AgentColor { hue, lightness } = color;
-        let accent = hsla(hue, 0.55, lightness, 0.9);
+        // Flat and neutral, so a list of ten is calm. The thin bar on the left
+        // edge carries the agent's status colour (working, waiting, needs input,
+        // blocked, stopped) so state is readable at a glance without arbitrary
+        // per-card rainbow hues. The selected card stands out by a primary
+        // border over a faint primary wash, and stays exactly that under the
+        // pointer: hovering what is already selected should not look like a
+        // second, different state.
+        let status_bar = okena_ui::theme::with_alpha(state_color, 0.9);
         // A pinned card is one you chose to keep in view, so it stands a step
         // above the rest: a primary-tinted edge and wash, short of the
         // selected card's.
@@ -804,8 +783,10 @@ impl Sidebar {
                     .bottom(px(7.0))
                     .w(px(3.0))
                     .rounded(px(2.0))
-                    .bg(accent),
+                    .bg(status_bar),
             )
+            // Line 1: title gets the full row so sessions stay readable even in
+            // a narrow sidebar.
             .child(
                 h_flex()
                     .w_full()
@@ -813,14 +794,6 @@ impl Sidebar {
                     .items_center()
                     .gap(px(6.0))
                     .when(picking, |d| d.child(self.render_overview_check(row, cx)))
-                    .child(
-                        div()
-                            .flex_shrink_0()
-                            .size(px(7.0))
-                            .rounded_full()
-                            .bg(rgb(state_color)),
-                    )
-                    .child(self.render_agent_badge(row, kind_color, cx))
                     .child(if renaming {
                         // Renamed in place, like a project row: a session's
                         // name is the user's, and the list is where it is read.
@@ -852,7 +825,30 @@ impl Sidebar {
                                 .size(px(11.0))
                                 .text_color(rgb(t.button_primary_bg)),
                         )
-                    })
+                    }),
+            )
+            // Line 2: ticket/role badge, state label, and quiet memory/token
+            // stats tucked beneath the title.
+            .child(
+                h_flex()
+                    .w_full()
+                    .min_w_0()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(self.render_agent_badge(row, kind_color, cx))
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .px(px(5.0))
+                            .rounded(px(3.0))
+                            .when(attention, |d| {
+                                d.bg(okena_ui::theme::with_alpha(state_color, 0.2))
+                            })
+                            .text_size(ui_text_ms(cx))
+                            .text_color(rgb(state_color))
+                            .child(row.card.label()),
+                    )
+                    .child(div().flex_1())
                     .children(memory.map(|memory| {
                         div()
                             .flex_shrink_0()
@@ -868,19 +864,7 @@ impl Sidebar {
                             .text_size(ui_text_ms(cx))
                             .text_color(rgb(t.text_muted))
                             .child(tokens)
-                    }))
-                    .child(
-                        div()
-                            .flex_shrink_0()
-                            .px(px(5.0))
-                            .rounded(px(3.0))
-                            .when(attention, |d| {
-                                d.bg(okena_ui::theme::with_alpha(state_color, 0.2))
-                            })
-                            .text_size(ui_text_ms(cx))
-                            .text_color(rgb(state_color))
-                            .child(row.card.label()),
-                    ),
+                    })),
             )
             .children(body.map(|text| {
                 // Two lines: enough to say what it is doing, short enough that
@@ -983,14 +967,10 @@ impl Sidebar {
     fn render_agent_group(
         &self,
         rows: &[SessionRow],
-        family: Option<AgentColor>,
         group_repo: Option<&str>,
         cx: &mut Context<Self>,
     ) -> (AnyElement, usize) {
         let root = &rows[0];
-        // A sub-agent takes its family's colour, not one of its own.
-        let color = agent_color(Self::session_color_key(root), family);
-        let family = family.unwrap_or(color);
         let mut used = 1;
         let mut children: Vec<AnyElement> = Vec::new();
         let mut child_states: Vec<CardState> = Vec::new();
@@ -998,16 +978,15 @@ impl Sidebar {
             if rows[used].depth == root.depth + 1 {
                 child_states.push(rows[used].card);
             }
-            let (child, consumed) =
-                self.render_agent_group(&rows[used..], Some(family), group_repo, cx);
+            let (child, consumed) = self.render_agent_group(&rows[used..], group_repo, cx);
             children.push(child);
             used += consumed;
         }
         let nested = root.depth > 0;
         let card = if nested {
-            self.render_agent_line(root, color, cx)
+            self.render_agent_line(root, cx)
         } else {
-            self.render_agent_card(root, false, color, group_repo, cx)
+            self.render_agent_card(root, false, group_repo, cx)
         };
         if children.is_empty() {
             return (card, used);
@@ -1359,7 +1338,7 @@ impl Sidebar {
             // An orchestrator tied to no repo has no section: it goes on top
             // with the placeholders.
             if root.orchestrator && repo.is_none() {
-                let (group, used) = self.render_agent_group(&sessions[i..], None, None, cx);
+                let (group, used) = self.render_agent_group(&sessions[i..], None, cx);
                 i += used.max(1);
                 let machine = machine_of.get(&root.info.id).cloned().unwrap_or_default();
                 orchestrators.push((machine, group));
@@ -1367,7 +1346,6 @@ impl Sidebar {
             }
             let (group, used) = self.render_agent_group(
                 &sessions[i..],
-                None,
                 repo.as_ref().map(|(id, _)| id.as_str()),
                 cx,
             );
