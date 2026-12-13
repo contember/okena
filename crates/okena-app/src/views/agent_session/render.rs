@@ -232,46 +232,44 @@ impl AgentSessionPanel {
             .into_any_element()
     }
 
-    /// Everything that acts on the session, as `(id, icon, label, danger)`
-    /// in the order the ⋯ menu lists them. Empty when there is nothing to do.
-    fn menu_entries(&self, info: &AgentSessionInfo, cx: &App) -> Vec<(String, &'static str, String, bool)> {
-        let mut entries = Vec::new();
-        entries.push((
-            "studio".to_string(),
+    /// Everything that acts on the session, in the order the ⋯ menu lists
+    /// them. Empty when there is nothing to do.
+    pub(super) fn menu_entries(&self, info: &AgentSessionInfo, cx: &App) -> Vec<MenuEntry> {
+        let mut entries = vec![MenuEntry::new(
+            "studio",
             "icons/network.svg",
-            "Open studio".to_string(),
-            false,
-        ));
+            "Open studio",
+            Some("OpenAgentStudio"),
+        )];
         if !info.closed() {
             if info.resumable {
-                entries.push((
-                    "resume".to_string(),
+                entries.push(MenuEntry::new(
+                    "resume",
                     "icons/refresh.svg",
                     if info.running {
                         "Restart, resuming the conversation"
                     } else {
                         "Resume the conversation"
-                    }
-                    .to_string(),
-                    false,
+                    },
+                    Some("RestartAgentSession"),
                 ));
             }
             entries.push(if info.running {
-                ("stop".to_string(), "icons/stop.svg", "Stop the agent".to_string(), false)
+                MenuEntry::new("stop", "icons/stop.svg", "Stop the agent", Some("StopAgentSession"))
             } else {
-                (
-                    "start".to_string(),
+                MenuEntry::new(
+                    "start",
                     "icons/play.svg",
-                    "Start again from its brief".to_string(),
-                    false,
+                    "Start again from its brief",
+                    Some("StartAgentSessionFresh"),
                 )
             });
             // No confirm: nothing is lost, and the closed view resumes it.
-            entries.push((
-                "close".to_string(),
+            entries.push(MenuEntry::new(
+                "close",
                 "icons/close.svg",
-                "Close, keeping its worktrees".to_string(),
-                false,
+                "Close, keeping its worktrees",
+                Some("CloseAgentSession"),
             ));
             // Only for a session on this machine: the daemon here carries it,
             // and it needs one that okena can resume.
@@ -281,40 +279,59 @@ impl AgentSessionPanel {
                         Some(to) if *to == name => format!("Moving to {name}…"),
                         _ => format!("Move to {name}"),
                     };
-                    entries.push((format!("move:{id}:{name}"), "icons/server.svg", label, false));
+                    entries.push(MenuEntry::new(format!("move:{id}:{name}"), "icons/server.svg", label, None));
                 }
             }
         }
         if self.density.allows_delete() {
-            entries.push((
-                "delete".to_string(),
+            let mut delete = MenuEntry::new(
+                "delete",
                 "icons/trash.svg",
-                "Delete session…".to_string(),
-                true,
-            ));
+                "Delete session…",
+                Some("DeleteAgentSession"),
+            );
+            delete.danger = true;
+            entries.push(delete);
         }
         entries
     }
 
-    /// One click to the studio: this session and everything around it.
-    fn render_studio_button(&self, cx: &mut Context<Self>) -> AnyElement {
+    /// The pinned actions that apply now, as buttons beside the ⋯ menu, in the
+    /// order they were pinned.
+    fn render_pinned(&self, info: &AgentSessionInfo, cx: &mut Context<Self>) -> AnyElement {
         let t = theme(cx);
-        okena_ui::icon_button::icon_button_sized(
-            SharedString::from(format!("agent-panel-studio-{}", self.project_id)),
-            "icons/network.svg",
-            24.0,
-            14.0,
-            &t,
-        )
-        .tooltip(|window, cx| {
-            gpui_component::tooltip::Tooltip::new("Open studio: this agent and everything around it")
-                .build(window, cx)
-        })
-        .on_click(cx.listener(|this, _, _window, cx| {
-            cx.stop_propagation();
-            this.open_studio(false, cx);
-        }))
-        .into_any_element()
+        let pins = pinned_actions(cx);
+        let entries = self.menu_entries(info, cx);
+        let mut row = h_flex().flex_shrink_0().gap(px(2.0));
+        for pin in pins {
+            let Some(entry) = entries.iter().find(|e| e.id == pin && e.pinnable()) else {
+                continue;
+            };
+            let tip = match entry.shortcut_text() {
+                Some(keys) => format!("{} · {keys}", entry.label),
+                None => entry.label.clone(),
+            };
+            let id = entry.id.clone();
+            row = row.child(
+                okena_ui::icon_button::icon_button_sized(
+                    SharedString::from(format!("agent-panel-pin-{}-{}", entry.id, self.project_id)),
+                    entry.icon,
+                    24.0,
+                    14.0,
+                    &t,
+                )
+                .when(entry.danger, |b| b.text_color(rgb(t.error)))
+                .tooltip(move |window, cx| {
+                    gpui_component::tooltip::Tooltip::new(tip.clone()).build(window, cx)
+                })
+                .on_click(cx.listener(move |this, _, _window, cx| {
+                    cx.stop_propagation();
+                    this.run_menu_entry(&id, cx);
+                    cx.notify();
+                })),
+            );
+        }
+        row.into_any_element()
     }
 
     /// The ⋯ button that opens the session's menu, with the menu when open.
@@ -360,28 +377,94 @@ impl AgentSessionPanel {
             SharedString::from(format!("agent-panel-menu-list-{}", self.project_id)),
             &t,
         )
-        .min_w(px(230.0))
+        .min_w(px(300.0))
         .on_mouse_down_out(cx.listener(|this, _, _, cx| {
             this.menu_open = false;
             cx.notify();
         }));
-        for (i, (id, icon, label, danger)) in entries.into_iter().enumerate() {
+        let pins = pinned_actions(cx);
+        let full = pins.len() >= okena_workspace::settings::MAX_AGENT_PANEL_PINS;
+        for (i, entry) in entries.into_iter().enumerate() {
             // Destructive last, set apart.
-            if danger && i > 0 {
+            if entry.danger && i > 0 {
                 panel = panel.child(okena_ui::menu::menu_separator(&t));
             }
-            let item = if danger {
+            let row_id = SharedString::from(format!("agent-menu-{}", entry.id));
+            let mut item = if entry.danger {
                 okena_ui::menu::menu_item_with_color(
-                    SharedString::from(format!("agent-menu-{id}")),
-                    icon,
-                    label,
+                    row_id.clone(),
+                    entry.icon,
+                    entry.label.clone(),
                     t.error,
                     t.error,
                     &t,
                 )
             } else {
-                okena_ui::menu::menu_item(SharedString::from(format!("agent-menu-{id}")), icon, label, &t)
+                okena_ui::menu::menu_item(row_id.clone(), entry.icon, entry.label.clone(), &t)
             };
+            item = item.group(row_id.clone()).child(div().flex_1());
+            // What does it from the keyboard, so the menu teaches the keys.
+            if let Some(keys) = entry.shortcut_text() {
+                item = item.child(
+                    div()
+                        .flex_shrink_0()
+                        .text_size(ui_text_ms(cx))
+                        .text_color(rgb(t.text_muted))
+                        .child(keys),
+                );
+            }
+            if entry.pinnable() {
+                let pinned = pins.contains(&entry.id);
+                let blocked = !pinned && full;
+                let tip = if pinned {
+                    "Unpin from beside the ⋯ menu".to_string()
+                } else if blocked {
+                    format!(
+                        "Up to {} actions can be pinned: unpin one first",
+                        okena_workspace::settings::MAX_AGENT_PANEL_PINS
+                    )
+                } else {
+                    "Pin beside the ⋯ menu".to_string()
+                };
+                let pin_id = entry.id.clone();
+                item = item.child(
+                    div()
+                        .id(SharedString::from(format!("agent-menu-pin-{}", entry.id)))
+                        .flex_shrink_0()
+                        .p(px(3.0))
+                        .rounded(px(4.0))
+                        .cursor_pointer()
+                        .hover(|s| s.bg(rgb(t.bg_secondary)))
+                        // Pinned stays visible; the rest show on the row's hover.
+                        .when(!pinned, |d| {
+                            d.opacity(0.0)
+                                .group_hover(row_id.clone(), |s| s.opacity(if blocked { 0.35 } else { 1.0 }))
+                        })
+                        .child(
+                            svg()
+                                .path("icons/pin.svg")
+                                .size(px(13.0))
+                                .text_color(rgb(if pinned { t.text_primary } else { t.text_muted })),
+                        )
+                        .tooltip(move |window, cx| {
+                            gpui_component::tooltip::Tooltip::new(tip.clone()).build(window, cx)
+                        })
+                        .on_click(cx.listener(move |_this, _, _window, cx| {
+                            // Pinning is not running it: keep the menu open.
+                            cx.stop_propagation();
+                            let changed = crate::settings::settings_entity(cx)
+                                .update(cx, |s, cx| s.toggle_agent_panel_pin(&pin_id, cx));
+                            if !changed {
+                                crate::views::panels::toast::ToastManager::info(
+                                    "Unpin an action first: up to three fit beside the ⋯ menu",
+                                    cx,
+                                );
+                            }
+                            cx.notify();
+                        })),
+                );
+            }
+            let id = entry.id;
             panel = panel.child(item.on_click(cx.listener(move |this, _, _window, cx| {
                 cx.stop_propagation();
                 this.menu_open = false;
@@ -748,7 +831,7 @@ impl AgentSessionPanel {
                                 .child(activity.label()),
                         ),
                 )
-                .child(self.render_studio_button(cx))
+                .child(self.render_pinned(info, cx))
                 .when(!self.menu_entries(info, cx).is_empty(), |row| {
                     row.child(self.render_menu_button(info, cx))
                 })
@@ -781,7 +864,7 @@ impl AgentSessionPanel {
                             h_flex()
                                 .flex_shrink_0()
                                 .gap(px(2.0))
-                                .child(self.render_studio_button(cx))
+                                .child(self.render_pinned(info, cx))
                                 .when(!self.menu_entries(info, cx).is_empty(), |row| {
                                     row.child(self.render_menu_button(info, cx))
                                 }),
@@ -1054,6 +1137,7 @@ impl AgentSessionPanel {
                             .text_color(rgb(color))
                             .child(activity.label()),
                     )
+                    .child(self.render_pinned(info, cx))
                     .when(!self.menu_entries(info, cx).is_empty(), |row| {
                         row.child(self.render_menu_button(info, cx))
                     }),
@@ -1649,5 +1733,57 @@ impl Render for AgentSessionPanel {
             root = root.child(self.render_hero(&info, cx));
         }
         root.child(body)
+    }
+}
+
+/// One action of the session's ⋯ menu.
+pub(super) struct MenuEntry {
+    pub id: String,
+    pub icon: &'static str,
+    pub label: String,
+    /// Destructive: set apart and red.
+    pub danger: bool,
+    /// The keyboard action that does the same, by its keybindings name.
+    pub shortcut: Option<&'static str>,
+}
+
+impl MenuEntry {
+    fn new(
+        id: impl Into<String>,
+        icon: &'static str,
+        label: impl Into<String>,
+        shortcut: Option<&'static str>,
+    ) -> Self {
+        Self {
+            id: id.into(),
+            icon,
+            label: label.into(),
+            danger: false,
+            shortcut,
+        }
+    }
+
+    /// The user's binding for it on this platform, as shown (e.g. "⌥⌘O").
+    fn shortcut_text(&self) -> Option<String> {
+        self.shortcut.and_then(crate::keybindings::shortcut_for_action)
+    }
+
+    /// Whether it can sit beside the ⋯ menu: the fixed actions can, a move to
+    /// one machine (whose id changes with the connection) cannot.
+    pub fn pinnable(&self) -> bool {
+        PINNABLE.contains(&self.id.as_str())
+    }
+}
+
+/// The menu entries that can be pinned beside the ⋯ menu.
+pub(super) const PINNABLE: &[&str] = &["studio", "resume", "start", "stop", "close", "delete"];
+
+/// The actions pinned beside the ⋯ menu; the studio alone when settings are not
+/// loaded (a view test).
+fn pinned_actions(cx: &App) -> Vec<String> {
+    if cx.has_global::<crate::settings::GlobalSettings>() {
+        crate::settings::settings_entity(cx).read(cx).settings.agent_panel_pins.clone()
+    } else {
+        vec!["studio".to_string()]
     }
 }

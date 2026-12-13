@@ -963,6 +963,21 @@ impl SettingsState {
     }
 
     /// Publish and notify — the daemon is the sole settings writer.
+    /// Pin `id` beside the agent panel's ⋯ menu, or unpin it. Returns `false`
+    /// (and changes nothing) when pinning it would go past the limit.
+    pub fn toggle_agent_panel_pin(&mut self, id: &str, cx: &mut Context<Self>) -> bool {
+        let pins = &mut self.settings.agent_panel_pins;
+        if let Some(at) = pins.iter().position(|p| p == id) {
+            pins.remove(at);
+        } else if pins.len() >= okena_workspace::settings::MAX_AGENT_PANEL_PINS {
+            return false;
+        } else {
+            pins.push(id.to_string());
+        }
+        self.save_and_notify(cx);
+        true
+    }
+
     pub fn save_and_notify(&mut self, cx: &mut Context<Self>) {
         cx.emit(SettingsEvent::Changed(self.settings.clone()));
         cx.notify();

@@ -11,7 +11,7 @@ use super::{
     NewProject, NewWindow, NextSpace, OpenSettingsFile, Paste, PreviousSpace, Quit, ResetZoom,
     RestartDaemon, ReviewChanges, SaveDocument, ScrollDown, ScrollUp, Search, SearchNext,
     SearchPrev, SendEscape, NextAgent, NextView, NextWaitingAgent, ToggleActiveAgents, PreviousAgent, PreviousView,
-    ShowAgentsOverview, ShowHome, ShowLibrary, ShowProjectsOverview, CloseAgentSession, DeleteAgentSession, RestartAgentSession,
+    ShowAgentsOverview, ShowHome, ShowLibrary, ShowProjectsOverview, CloseAgentSession, DeleteAgentSession, OpenAgentStudio, RestartAgentSession,
     StartAgentSessionFresh, StopAgentSession, ShowAiProxyActivity, ShowBranchSwitcher, ToggleInfoPanel, ToggleInfoPanelExpanded, ShowCommandPalette, ShowAgentLauncher,
     ShowContentSearch, ShowDiffViewer, ShowFileSearch, ShowHarness, ShowHookLog, ShowKeybindings,
     ShowLogConsole, ShowPairingDialog, ShowProfileManager, ShowProjectSwitcher, ShowQuickSwitcher,
@@ -1004,6 +1004,15 @@ pub fn get_action_descriptions() -> HashMap<&'static str, ActionDescription> {
             description: "Ask to delete the focused session; Enter confirms, Escape cancels",
             category: "Agents",
             factory: || Box::new(DeleteAgentSession),
+        },
+    );
+    map.insert(
+        "OpenAgentStudio",
+        ActionDescription {
+            name: "Open Agent Studio",
+            description: "Open the studio for the focused session: the agent and everything around it",
+            category: "Agents",
+            factory: || Box::new(OpenAgentStudio),
         },
     );
 

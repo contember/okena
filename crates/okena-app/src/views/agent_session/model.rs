@@ -115,6 +115,8 @@ pub enum SessionCommand {
     Stop,
     Close,
     Delete,
+    /// Open the studio around the session.
+    OpenStudio,
 }
 
 /// What a [`SessionCommand`] comes to for a session as it is now.
@@ -130,6 +132,7 @@ pub enum CommandStep {
     Close,
     /// Show the delete card; nothing is removed until it is confirmed.
     AskDelete,
+    OpenStudio,
     /// The command does not apply, and why.
     Refuse(&'static str),
 }
@@ -615,6 +618,7 @@ impl AgentSessionInfo {
             }
             SessionCommand::Close => CommandStep::Close,
             SessionCommand::Delete => CommandStep::AskDelete,
+            SessionCommand::OpenStudio => CommandStep::OpenStudio,
         }
     }
 

@@ -1034,6 +1034,12 @@ pub struct AppSettings {
     /// Post a "see what's new" toast on the first start after an update.
     #[serde(default = "default_true")]
     pub show_whats_new_after_update: bool,
+    /// Agent panel actions pinned beside its ⋯ menu as buttons, by menu entry
+    /// id (`studio`, `resume`, `start`, `stop`, `close`, `delete`); at most
+    /// [`MAX_AGENT_PANEL_PINS`]. An action that does not apply to a session
+    /// right now is left out of its row.
+    #[serde(default = "default_agent_panel_pins")]
+    pub agent_panel_pins: Vec<String>,
     /// Tint project backgrounds with the folder color
     #[serde(default)]
     pub color_tinted_background: bool,
@@ -1525,6 +1531,7 @@ impl Default for AppSettings {
             show_focused_border: default_show_focused_border(),
             whats_new_seen_version: None,
             show_whats_new_after_update: true,
+            agent_panel_pins: default_agent_panel_pins(),
             color_tinted_background: false,
             font_size: default_font_size(),
             font_family: default_font_family(),
@@ -1602,6 +1609,14 @@ fn default_active_space() -> String {
 fn default_settings_version() -> u32 {
     // Return 0 for settings files without version field (pre-versioning)
     0
+}
+
+/// How many agent panel actions can be pinned beside its ⋯ menu.
+pub const MAX_AGENT_PANEL_PINS: usize = 3;
+
+/// The studio button the panel always had.
+fn default_agent_panel_pins() -> Vec<String> {
+    vec!["studio".to_string()]
 }
 
 fn default_show_focused_border() -> bool {
@@ -2950,6 +2965,16 @@ mod tests {
         }
     }
 
+    #[test]
+    fn agent_panel_pins_default_to_the_studio_and_round_trip() {
+        let fresh: AppSettings = serde_json::from_str("{}").unwrap();
+        assert_eq!(fresh.agent_panel_pins, vec!["studio".to_string()]);
+        let none: AppSettings = serde_json::from_str(r#"{"agent_panel_pins": []}"#).unwrap();
+        assert!(none.agent_panel_pins.is_empty(), "an unpinned studio stays unpinned");
+        let json = serde_json::to_value(&fresh).unwrap();
+        assert_eq!(json["agent_panel_pins"], serde_json::json!(["studio"]));
+    }
+
     /// v0.45.0 keys this fork's migrations rewrite: the version itself, and
     /// the extension toggles folded into the Usage and Status extensions (v4).
     const FORK_MIGRATED_KEYS: &[&str] = &["version", "enabled_extensions", "extension_settings"];
@@ -2957,6 +2982,7 @@ mod tests {
     /// Settings keys this fork writes that v0.45.0 did not.
     const FORK_ADDED_SETTINGS_KEYS: &[&str] = &[
         "spaces",
+        "agent_panel_pins",
         "active_space",
         "harness",
         "harness_files",

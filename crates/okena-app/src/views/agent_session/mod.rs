@@ -237,6 +237,11 @@ impl AgentSessionPanel {
         // this panel's own fetch, or the Tasks view.
         let known_tasks = crate::views::known_tasks::entity(cx);
         cx.observe(&known_tasks, |_, _, cx| cx.notify()).detach();
+        // The actions pinned beside the ⋯ menu are a setting, shared by every panel.
+        if cx.has_global::<crate::settings::GlobalSettings>() {
+            let settings = crate::settings::settings_entity(cx);
+            cx.observe(&settings, |_, _, cx| cx.notify()).detach();
+        }
         // The session's memory, as its daemon measures it.
         if let Some(memory) = okena_workspace::process_memory::process_memory_entity(cx) {
             cx.observe(&memory, |_, _, cx| cx.notify()).detach();
@@ -564,6 +569,7 @@ impl AgentSessionPanel {
                 window.focus(&self.delete_focus, cx);
                 cx.notify();
             }
+            CommandStep::OpenStudio => self.open_studio(false, cx),
             CommandStep::Refuse(why) => ToastManager::warning(why, cx),
         }
     }

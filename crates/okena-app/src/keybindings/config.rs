@@ -502,6 +502,7 @@ impl KeybindingConfig {
             ("CloseAgentSession", "cmd-alt-w", "ctrl-alt-w"),
             // Not ctrl-alt-backspace: Linux desktops keep that for themselves.
             ("DeleteAgentSession", "cmd-alt-backspace", "ctrl-alt-shift-w"),
+            ("OpenAgentStudio", "cmd-alt-o", "ctrl-alt-o"),
         ] {
             bindings.insert(
                 action.to_string(),

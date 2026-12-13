@@ -161,6 +161,7 @@ If the file contains invalid JSON, Okena recovers as many fields as possible and
 | `show_focused_border` | bool | `false` | Show a border around the focused terminal |
 | `hide_projects_without_terminals` | bool | `false` | Leave unpinned projects with no terminal out of a focused project's group of columns, e.g. once their last terminal closes. The sidebar still lists them, selecting one shows it with Start Terminal, and the per-window hidden set is unchanged. The Projects overview's cards are not affected. Desktop only |
 | `show_whats_new_after_update` | bool | `true` | On the first start after an update, post a one-time toast whose button opens What's New (also in the View menu on macOS, the title-bar menu, the About dialog and the command palette: *What's New*) |
+| `agent_panel_pins` | string[] | `["studio"]` | Agent session panel actions shown as buttons beside its ⋯ menu, by id: `studio`, `resume`, `start`, `stop`, `close`, `delete`; at most three. Set from the menu: each row's pin toggles it. A pinned action that does not apply to a session right now (Stop on a stopped agent) is left out of its row. Desktop only |
 | `whats_new_seen_version` | string | *(absent)* | The last version the app recorded as seen. Written by the app on the first start, when it posts the toast after an update, and whenever What's New opens; omitted until then |
 
 #### Terminal
@@ -703,6 +704,7 @@ Set `enabled` to `false` to disable a specific binding without removing it:
 | `StopAgentSession` | `Cmd+Alt+S` / `Ctrl+Alt+S` | Stop the focused session's agent. Its pane and worktrees stay. |
 | `CloseAgentSession` | `Cmd+Alt+W` / `Ctrl+Alt+W` | Close the focused session, keeping its worktrees and branches |
 | `DeleteAgentSession` | `Cmd+Alt+Backspace` / `Ctrl+Alt+Shift+W` | Open the focused session's delete card. Enter confirms, Escape cancels. |
+| `OpenAgentStudio` | `Cmd+Alt+O` / `Ctrl+Alt+O` | Open the [studio](agent-studio.md) for the focused session |
 | `ShowSettings` | `Cmd+,` / `Ctrl+,` | Open settings panel |
 | `OpenSettingsFile` | `Cmd+Alt+,` / `Ctrl+Alt+,` | Open settings JSON file |
 | `ShowKeybindings` | `Cmd+K Cmd+S` / `Ctrl+K Ctrl+S` | Show keybindings overlay |

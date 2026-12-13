@@ -780,20 +780,16 @@ pub fn assemble(input: &StudioInput) -> StudioGraph {
                 buttons.push(("Answer".to_string(), StudioAction::Answer));
             }
             buttons.extend(suggestions);
-            buttons.push((
-                if answerable {
-                    "Terminal"
-                } else {
-                    "Approve in terminal"
-                }
-                .to_string(),
-                focus.clone(),
-            ));
+            let mut rows: Vec<NodeRow> = text.map(|t| NodeRow::new(t).tall()).into_iter().collect();
+            if !answerable {
+                // The card opens the terminal; say that is where to approve.
+                rows.push(NodeRow::new("Click to approve it in the terminal").tone(Tone::Muted));
+            }
             asks.push(Ask {
                 from: AGENT.into(),
                 urgency,
                 title,
-                rows: text.map(|t| NodeRow::new(t).tall()).into_iter().collect(),
+                rows,
                 buttons,
                 action: Some(focus.clone()),
             });
@@ -1464,6 +1460,14 @@ pub fn assemble(input: &StudioInput) -> StudioGraph {
             EdgeKind::Attention,
             ask.urgency.tone(),
         ));
+    }
+
+    // The card itself acts on a click, so a button that does the same thing
+    // ("Open terminal", "Open PR") is only noise.
+    for node in &mut nodes {
+        if let Some(action) = node.action.clone() {
+            node.buttons.retain(|(_, b)| *b != action);
+        }
     }
 
     StudioGraph { nodes, edges }
@@ -2421,13 +2425,27 @@ mod tests {
                 .iter()
                 .any(|(_, a)| *a == StudioAction::Answer)
         );
-        assert!(
-            asks[0]
-                .buttons
-                .iter()
-                .any(|(_, a)| *a == StudioAction::FocusSession("s1".into()))
-        );
+        // The card opens the terminal; a button doing the same is not drawn.
+        assert_eq!(asks[0].action, Some(StudioAction::FocusSession("s1".into())));
+        assert!(asks[0].buttons.is_empty());
+        assert!(asks[0].rows.iter().any(|r| r.text.contains("approve it in the terminal")));
         assert!(has_edge(&g, AGENT, &asks[0].id));
+    }
+
+    #[test]
+    fn no_card_has_a_button_that_does_what_clicking_the_card_does() {
+        for activity in [AgentActivity::NeedsInput, AgentActivity::Working] {
+            let g = assemble(&input(activity));
+            for node in &g.nodes {
+                if let Some(action) = &node.action {
+                    assert!(
+                        node.buttons.iter().all(|(_, b)| b != action),
+                        "{} repeats its own click as a button",
+                        node.id
+                    );
+                }
+            }
+        }
     }
 
     #[test]
