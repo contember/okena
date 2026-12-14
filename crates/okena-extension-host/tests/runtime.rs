@@ -71,7 +71,7 @@ fn a_component_built_with_the_sdk_loads_describes_and_refreshes() {
 
     let (actions, queries) = p.instance.describe().expect("describe");
     let ids: Vec<_> = actions.iter().map(|a| a.id.as_str()).collect();
-    assert_eq!(ids, ["launch", "wipe", "undeclared"]);
+    assert_eq!(ids, ["launch", "wipe", "undeclared", "upload_shot"]);
     assert!(actions[1].destructive && actions[1].agent_callable);
     assert_eq!(queries[0].id, "echo");
 
@@ -202,4 +202,84 @@ fn an_agent_action_returns_its_launch() {
         .run_action("launch", &[], &[], Invoker::User)
         .expect_err("needs a row");
     assert!(matches!(err, CallError::Failed(m) if m.contains("needs a row")));
+}
+
+#[test]
+fn uploaded_image_inputs_stage_locally_and_open_url_is_sanitized() {
+    // No `paths` permissions approved at all: the extension may still read the
+    // file the user explicitly uploaded into its own `Input::image` field.
+    let Some(mut p) = probe_with(
+        ExtPermissions {
+            commands: vec!["echo".into()],
+            paths: vec![],
+            start_agents: false,
+        },
+        json!({}),
+    ) else {
+        return;
+    };
+    let png = okena_core::extension::encode_file_input("image/png", "ui.png", b"\x89PNG\r\n\x1a\n")
+        .expect("encode");
+    let outcome = p
+        .instance
+        .run_action(
+            "upload_shot",
+            &[],
+            &[
+                ("shot".into(), png.clone()),
+                ("url".into(), "https://example.com/proposal.html".into()),
+            ],
+            Invoker::User,
+        )
+        .expect("upload_shot");
+    assert_eq!(outcome.message.as_deref(), Some("read 8 bytes"));
+    assert_eq!(
+        outcome.open_url.as_deref(),
+        Some("https://example.com/proposal.html")
+    );
+
+    // Non-http(s) URLs from the guest are stripped at the boundary.
+    let unsafe_url = p
+        .instance
+        .run_action(
+            "upload_shot",
+            &[],
+            &[
+                ("shot".into(), png),
+                ("url".into(), "file:///etc/passwd".into()),
+            ],
+            Invoker::User,
+        )
+        .expect("upload_shot with file url");
+    assert_eq!(unsafe_url.open_url, None);
+    assert!(p.refusals.lock().expect("lock").is_empty());
+}
+
+#[test]
+fn prebuilt_v0_1_wasm_components_continue_to_load_and_run() {
+    let prebuilt = support::example_library_dir().join("extensions/cli-table/extension.wasm");
+    if !prebuilt.is_file() {
+        return;
+    }
+    let runtime = Runtime::new().expect("runtime");
+    let component = runtime
+        .compile(&std::fs::read(&prebuilt).expect("read prebuilt v0.1 wasm"))
+        .expect("compile prebuilt v0.1 wasm");
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut instance = Instance::new(
+        &runtime,
+        component,
+        Environment {
+            extension_id: "cli-table".into(),
+            guard: Guard::new(ExtPermissions::default(), SearchPath::from_env()),
+            config: json!({}),
+            kv_path: dir.path().join("kv.json"),
+            projects: Arc::new(Vec::new),
+            refusals: Arc::new(|_| {}),
+        },
+    )
+    .expect("instantiate prebuilt v0.1 wasm");
+    let (actions, queries) = instance.describe().expect("describe prebuilt v0.1 wasm");
+    assert!(actions.iter().any(|a| a.id == "delete"));
+    assert!(queries.iter().any(|q| q.id == "get_job"));
 }

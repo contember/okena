@@ -290,6 +290,8 @@ pub enum InputKind {
     Number,
     Toggle,
     Select,
+    File,
+    Image,
     #[serde(other)]
     Unknown,
 }
@@ -389,6 +391,8 @@ pub struct ExtActionOutcome {
     pub agent_mode: Option<AgentMode>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_project_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub open_url: Option<String>,
     #[serde(default)]
     pub refresh: bool,
 }
@@ -682,6 +686,175 @@ pub struct ExtInstallPreview {
     pub installed: bool,
 }
 
+/// The largest file an extension action's `file` or `image` input will carry
+/// from a client to the daemon (16 MB).
+pub const MAX_FILE_INPUT_BYTES: usize = 16 * 1024 * 1024;
+
+/// A file or image uploaded through an extension action's form.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EncodedFileInput {
+    pub mime: String,
+    pub filename: String,
+    pub bytes: Vec<u8>,
+}
+
+/// Sanitizes an `open_url` returned by an extension: only `http://` and
+/// `https://` URLs without control characters are allowed.
+pub fn sanitize_open_url(url: &str) -> Option<String> {
+    let trimmed = url.trim();
+    if trimmed.is_empty() || trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return None;
+    }
+    let rest = trimmed
+        .strip_prefix("https://")
+        .or_else(|| trimmed.strip_prefix("http://"))
+        .or_else(|| {
+            let lower = trimmed.to_ascii_lowercase();
+            if lower.starts_with("https://") {
+                Some(&trimmed[8..])
+            } else if lower.starts_with("http://") {
+                Some(&trimmed[7..])
+            } else {
+                None
+            }
+        })?;
+    if rest.is_empty() {
+        return None;
+    }
+    Some(trimmed.to_string())
+}
+
+pub fn is_image_filename_or_mime(filename: &str, mime: &str) -> bool {
+    if mime.trim().to_ascii_lowercase().starts_with("image/") {
+        return true;
+    }
+    let ext = filename
+        .rsplit_once('.')
+        .map(|(_, ext)| ext.to_ascii_lowercase())
+        .unwrap_or_default();
+    matches!(
+        ext.as_str(),
+        "png" | "jpg" | "jpeg" | "webp" | "gif" | "svg" | "bmp" | "tiff" | "tif" | "ico"
+    )
+}
+
+pub fn sanitize_upload_filename(filename: &str, mime: &str) -> String {
+    let base = filename
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or("")
+        .trim();
+    let cleaned: String = base
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .take(96)
+        .collect();
+    let cleaned = cleaned.trim_matches(|c| c == '.' || c == '_');
+    if !cleaned.is_empty() && cleaned.contains('.') {
+        return cleaned.to_string();
+    }
+    let default_ext = match mime.trim().to_ascii_lowercase().as_str() {
+        "image/png" => "png",
+        "image/jpeg" | "image/jpg" => "jpg",
+        "image/webp" => "webp",
+        "image/gif" => "gif",
+        "image/svg+xml" => "svg",
+        "image/bmp" => "bmp",
+        "image/tiff" => "tiff",
+        "image/x-icon" | "image/vnd.microsoft.icon" => "ico",
+        _ => "bin",
+    };
+    let stem = if cleaned.is_empty() { "upload" } else { cleaned };
+    format!("{stem}.{default_ext}")
+}
+
+/// Encodes file bytes as a `data:` URI for `ExtensionRunAction` inputs so a
+/// dropped, pasted or picked file reaches both local and remote daemons.
+pub fn encode_file_input(mime: &str, filename: &str, bytes: &[u8]) -> Result<String, String> {
+    use base64::Engine as _;
+    if bytes.is_empty() {
+        return Err("the selected file is empty".into());
+    }
+    if bytes.len() > MAX_FILE_INPUT_BYTES {
+        return Err(format!(
+            "file is larger than {} MB",
+            MAX_FILE_INPUT_BYTES / (1024 * 1024)
+        ));
+    }
+    let clean_mime: String = mime
+        .trim()
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '/' | '+' | '-' | '.'))
+        .collect();
+    let clean_mime = if clean_mime.is_empty() {
+        "application/octet-stream"
+    } else {
+        clean_mime.as_str()
+    };
+    let safe_name = sanitize_upload_filename(filename, clean_mime);
+    let encoded = base64::engine::general_purpose::STANDARD.encode(bytes);
+    Ok(format!("data:{clean_mime};name={safe_name};base64,{encoded}"))
+}
+
+/// Decodes a `data:` URI produced by [`encode_file_input`]. Returns `Ok(None)`
+/// when `raw` is not a `data:` URI (for example, an empty optional field or a
+/// plain path passed from the CLI).
+pub fn decode_file_input(raw: &str) -> Result<Option<EncodedFileInput>, String> {
+    use base64::Engine as _;
+    let trimmed = raw.trim();
+    let Some(rest) = trimmed.strip_prefix("data:") else {
+        return Ok(None);
+    };
+    let Some((header, b64)) = rest.split_once(";base64,") else {
+        return Err("file input data URI is missing `;base64,`".into());
+    };
+    // Guard allocation before decoding.
+    let max_b64_len = (MAX_FILE_INPUT_BYTES / 3 + 2) * 4;
+    if b64.len() > max_b64_len {
+        return Err(format!(
+            "uploaded file exceeds {} MB limit",
+            MAX_FILE_INPUT_BYTES / (1024 * 1024)
+        ));
+    }
+    let mut parts = header.split(';');
+    let mime = parts.next().unwrap_or("").trim();
+    let mime = if mime.is_empty() {
+        "application/octet-stream".to_string()
+    } else {
+        mime.to_string()
+    };
+    let mut name = String::new();
+    for part in parts {
+        if let Some(n) = part.trim().strip_prefix("name=") {
+            name = n.to_string();
+        }
+    }
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(b64.trim())
+        .map_err(|e| format!("invalid base64 in file input: {e}"))?;
+    if bytes.is_empty() {
+        return Err("uploaded file is empty".into());
+    }
+    if bytes.len() > MAX_FILE_INPUT_BYTES {
+        return Err(format!(
+            "uploaded file exceeds {} MB limit",
+            MAX_FILE_INPUT_BYTES / (1024 * 1024)
+        ));
+    }
+    let filename = sanitize_upload_filename(&name, &mime);
+    Ok(Some(EncodedFileInput {
+        mime,
+        filename,
+        bytes,
+    }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -713,5 +886,34 @@ mod tests {
         assert!(added.paths.is_empty());
         assert!(added.start_agents);
         assert!(approved.added_since(&approved).is_empty());
+    }
+
+    #[test]
+    fn file_inputs_round_trip_and_sanitize_names() {
+        let uri = encode_file_input("image/png", "../My Screenshot (1).png", b"\x89PNG\r\n")
+            .expect("encodes");
+        let decoded = decode_file_input(&uri).expect("decodes").expect("data uri");
+        assert_eq!(decoded.mime, "image/png");
+        assert_eq!(decoded.filename, "My_Screenshot__1_.png");
+        assert_eq!(decoded.bytes, b"\x89PNG\r\n");
+
+        assert_eq!(decode_file_input("/tmp/plain.png").expect("plain path"), None);
+        assert!(encode_file_input("image/png", "empty.png", b"").is_err());
+    }
+
+    #[test]
+    fn only_http_and_https_open_urls_are_accepted() {
+        assert_eq!(
+            sanitize_open_url(" https://example.com/review/1.html "),
+            Some("https://example.com/review/1.html".into())
+        );
+        assert_eq!(
+            sanitize_open_url("http://127.0.0.1:5180/#/button"),
+            Some("http://127.0.0.1:5180/#/button".into())
+        );
+        assert_eq!(sanitize_open_url("file:///etc/passwd"), None);
+        assert_eq!(sanitize_open_url("javascript:alert(1)"), None);
+        assert_eq!(sanitize_open_url("https://"), None);
+        assert_eq!(sanitize_open_url("https://bad url.com"), None);
     }
 }

@@ -1,4 +1,4 @@
-package okena:extension@0.1.0;
+package okena:extension@0.2.0;
 
 /// Types shared by the host functions and the extension's exports.
 interface types {
@@ -237,7 +237,7 @@ interface guest {
     use types.{tone};
     use ui-v1.{view, status};
 
-    enum input-kind { text, multiline, number, toggle, select }
+    enum input-kind { text, multiline, number, toggle, select, file, image }
 
     record input {
         key: string,
@@ -325,6 +325,8 @@ interface guest {
         tone: option<tone>,
         /// Set by agent actions.
         agent: option<agent-launch>,
+        /// An http:// or https:// URL for the calling client to open.
+        open-url: option<string>,
         /// Refresh the view after the action.
         refresh: bool,
     }

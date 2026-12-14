@@ -23,10 +23,15 @@ use wasmtime_wasi::{WasiCtx, WasiCtxView, WasiView};
 
 use crate::bindings::Extension as Bindings;
 use crate::bindings::okena::extension::{host, types, ui_v1};
+use crate::bindings_v0_1::Extension as BindingsV1;
+use crate::bindings_v0_1::okena::extension::{
+    host as host_v0_1, types as types_v0_1, ui_v1 as ui_v1_v0_1,
+};
 use crate::convert;
 use crate::exec;
 use crate::kv::KvStore;
 use crate::permissions::{Denied, Guard};
+use crate::uploads;
 
 /// How long an extension's own code may compute in one call. Time spent in
 /// host calls — commands, files — does not count.
@@ -59,7 +64,9 @@ impl Runtime {
         wasmtime_wasi::p2::add_to_linker_sync(&mut linker)
             .map_err(|e| format!("linking WASI: {e}"))?;
         Bindings::add_to_linker::<Ctx, HasSelf<Ctx>>(&mut linker, |ctx| ctx)
-            .map_err(|e| format!("linking the okena interface: {e}"))?;
+            .map_err(|e| format!("linking the okena 0.2 interface: {e}"))?;
+        BindingsV1::add_to_linker::<Ctx, HasSelf<Ctx>>(&mut linker, |ctx| ctx)
+            .map_err(|e| format!("linking the okena 0.1 interface: {e}"))?;
 
         let ticker = engine.weak();
         std::thread::Builder::new()
@@ -134,18 +141,25 @@ impl std::fmt::Display for CallError {
     }
 }
 
+enum LiveBindings {
+    V2(Bindings),
+    V1(BindingsV1),
+}
+
 /// One extension's running component.
 pub struct Instance {
     runtime: Runtime,
     component: Component,
     shared: Shared,
-    live: Option<(Store<Ctx>, Bindings)>,
+    actions: Vec<api::ExtActionDef>,
+    live: Option<(Store<Ctx>, LiveBindings)>,
 }
 
 /// What survives re-instantiation after a trap.
 struct Shared {
     extension_id: String,
     guard: Guard,
+    uploads_dir: Option<PathBuf>,
     config: serde_json::Value,
     kv: Arc<Mutex<KvStore>>,
     projects: ProjectsFn,
@@ -154,17 +168,24 @@ struct Shared {
 
 impl Instance {
     pub fn new(runtime: &Runtime, component: Component, env: Environment) -> Result<Self, String> {
+        let uploads_dir = env.kv_path.parent().map(|d| d.join("uploads"));
+        let guard = match &uploads_dir {
+            Some(dir) => env.guard.with_uploads_dir(dir.clone()),
+            None => env.guard,
+        };
         let mut instance = Self {
             runtime: runtime.clone(),
             component,
             shared: Shared {
                 extension_id: env.extension_id,
-                guard: env.guard,
+                guard,
+                uploads_dir,
                 config: env.config,
                 kv: Arc::new(Mutex::new(KvStore::open(env.kv_path))),
                 projects: env.projects,
                 refusals: env.refusals,
             },
+            actions: Vec::new(),
             live: None,
         };
         instance.instantiate()?;
@@ -180,6 +201,10 @@ impl Instance {
     }
 
     pub fn set_guard(&mut self, guard: Guard) {
+        let guard = match &self.shared.uploads_dir {
+            Some(dir) => guard.with_uploads_dir(dir.clone()),
+            None => guard,
+        };
         if let Some((store, _)) = &mut self.live {
             store.data_mut().guard = guard.clone();
         }
@@ -228,8 +253,17 @@ impl Instance {
         });
         store.set_epoch_deadline(1);
         begin_call(&mut store);
-        let bindings = Bindings::instantiate(&mut store, &self.component, &self.runtime.linker)
-            .map_err(|e| trap_message(&e, &store))?;
+        let bindings = match Bindings::instantiate(&mut store, &self.component, &self.runtime.linker)
+        {
+            Ok(b) => LiveBindings::V2(b),
+            Err(v2_err) => {
+                begin_call(&mut store);
+                match BindingsV1::instantiate(&mut store, &self.component, &self.runtime.linker) {
+                    Ok(b) => LiveBindings::V1(b),
+                    Err(_) => return Err(trap_message(&v2_err, &store)),
+                }
+            }
+        };
         self.live = Some((store, bindings));
         Ok(())
     }
@@ -237,7 +271,7 @@ impl Instance {
     /// Runs `f` against a live instance, starting one if the last call trapped.
     fn call<R>(
         &mut self,
-        f: impl FnOnce(&mut Store<Ctx>, &Bindings) -> wasmtime::Result<Result<R, String>>,
+        f: impl FnOnce(&mut Store<Ctx>, &LiveBindings) -> wasmtime::Result<Result<R, String>>,
     ) -> Result<R, CallError> {
         if self.live.is_none() {
             self.instantiate().map_err(CallError::Trapped)?;
@@ -260,13 +294,31 @@ impl Instance {
     }
 
     pub fn describe(&mut self) -> Result<(Vec<api::ExtActionDef>, Vec<api::ExtQueryDef>), CallError> {
-        self.call(|store, b| b.okena_extension_guest().call_describe(store).map(Ok))
-            .map(convert::info)
+        let (actions, queries) = self.call(|store, b| match b {
+            LiveBindings::V2(b) => b
+                .okena_extension_guest()
+                .call_describe(store)
+                .map(|i| Ok(convert::info(i))),
+            LiveBindings::V1(b) => b
+                .okena_extension_guest()
+                .call_describe(store)
+                .map(|i| Ok(convert::v0_1::info(i))),
+        })?;
+        self.actions.clone_from(&actions);
+        Ok((actions, queries))
     }
 
     pub fn refresh(&mut self) -> Result<(api::ExtView, Option<api::ExtStatus>), CallError> {
-        self.call(|store, b| b.okena_extension_guest().call_refresh(store))
-            .map(|out| (convert::view(out.view), out.status.map(convert::status)))
+        self.call(|store, b| match b {
+            LiveBindings::V2(b) => b
+                .okena_extension_guest()
+                .call_refresh(store)
+                .map(|r| r.map(|out| (convert::view(out.view), out.status.map(convert::status)))),
+            LiveBindings::V1(b) => b
+                .okena_extension_guest()
+                .call_refresh(store)
+                .map(|r| r.map(convert::v0_1::refresh)),
+        })
     }
 
     pub fn run_action(
@@ -276,19 +328,49 @@ impl Instance {
         inputs: &[(String, String)],
         invoker: api::Invoker,
     ) -> Result<api::ExtActionOutcome, CallError> {
-        let request = crate::bindings::exports::okena::extension::guest::ActionRequest {
-            action: action.to_string(),
-            items: items.to_vec(),
-            inputs: inputs.to_vec(),
-            invoker: convert::invoker(invoker),
-        };
-        self.call(|store, b| b.okena_extension_guest().call_run_action(store, &request))
-            .map(convert::outcome)
+        if self.actions.is_empty() && inputs.iter().any(|(_, v)| v.trim_start().starts_with("data:")) {
+            let _ = self.describe()?;
+        }
+        let staged = uploads::stage_action_inputs(
+            self.shared.uploads_dir.as_deref(),
+            &self.actions,
+            action,
+            inputs,
+        )
+        .map_err(CallError::Failed)?;
+        self.call(|store, b| match b {
+            LiveBindings::V2(b) => {
+                let request = crate::bindings::exports::okena::extension::guest::ActionRequest {
+                    action: action.to_string(),
+                    items: items.to_vec(),
+                    inputs: staged,
+                    invoker: convert::invoker(invoker),
+                };
+                b.okena_extension_guest()
+                    .call_run_action(store, &request)
+                    .map(|r| r.map(convert::outcome))
+            }
+            LiveBindings::V1(b) => {
+                let request =
+                    crate::bindings_v0_1::exports::okena::extension::guest::ActionRequest {
+                        action: action.to_string(),
+                        items: items.to_vec(),
+                        inputs: staged,
+                        invoker: convert::v0_1::invoker(invoker),
+                    };
+                b.okena_extension_guest()
+                    .call_run_action(store, &request)
+                    .map(|r| r.map(convert::v0_1::outcome))
+            }
+        })
     }
 
     /// Answers a query; `args` and the answer are JSON text.
     pub fn query(&mut self, id: &str, args: &str) -> Result<String, CallError> {
-        self.call(|store, b| b.okena_extension_guest().call_query(store, id, args))
+        self.call(|store, b| match b {
+            LiveBindings::V2(b) => b.okena_extension_guest().call_query(store, id, args),
+            LiveBindings::V1(b) => b.okena_extension_guest().call_query(store, id, args),
+        })
     }
 }
 
@@ -493,6 +575,91 @@ impl host::Host for Ctx {
                 })
                 .collect()
         })
+    }
+}
+
+impl types_v0_1::Host for Ctx {}
+impl ui_v1_v0_1::Host for Ctx {}
+
+impl host_v0_1::Host for Ctx {
+    fn run_command(
+        &mut self,
+        command: types_v0_1::Command,
+    ) -> Result<types_v0_1::CommandOutput, String> {
+        let out = host::Host::run_command(
+            self,
+            types::Command {
+                program: command.program,
+                args: command.args,
+                cwd: command.cwd,
+                env: command.env,
+                stdin: command.stdin,
+                timeout_ms: command.timeout_ms,
+            },
+        )?;
+        Ok(types_v0_1::CommandOutput {
+            exit_code: out.exit_code,
+            stdout: out.stdout,
+            stderr: out.stderr,
+        })
+    }
+
+    fn read_file(&mut self, path: String) -> Result<Vec<u8>, String> {
+        host::Host::read_file(self, path)
+    }
+
+    fn read_dir(&mut self, path: String) -> Result<Vec<types_v0_1::DirEntry>, String> {
+        let entries = host::Host::read_dir(self, path)?;
+        Ok(entries
+            .into_iter()
+            .map(|e| types_v0_1::DirEntry {
+                name: e.name,
+                is_dir: e.is_dir,
+                size: e.size,
+            })
+            .collect())
+    }
+
+    fn kv_get(&mut self, key: String) -> Option<String> {
+        host::Host::kv_get(self, key)
+    }
+
+    fn kv_set(&mut self, key: String, value: String) -> Result<(), String> {
+        host::Host::kv_set(self, key, value)
+    }
+
+    fn kv_delete(&mut self, key: String) {
+        host::Host::kv_delete(self, key)
+    }
+
+    fn kv_keys(&mut self) -> Vec<String> {
+        host::Host::kv_keys(self)
+    }
+
+    fn log(&mut self, level: types_v0_1::LogLevel, message: String) {
+        let mapped = match level {
+            types_v0_1::LogLevel::Trace => types::LogLevel::Trace,
+            types_v0_1::LogLevel::Debug => types::LogLevel::Debug,
+            types_v0_1::LogLevel::Info => types::LogLevel::Info,
+            types_v0_1::LogLevel::Warn => types::LogLevel::Warn,
+            types_v0_1::LogLevel::Error => types::LogLevel::Error,
+        };
+        host::Host::log(self, mapped, message)
+    }
+
+    fn config(&mut self) -> String {
+        host::Host::config(self)
+    }
+
+    fn projects(&mut self) -> Vec<types_v0_1::Project> {
+        host::Host::projects(self)
+            .into_iter()
+            .map(|p| types_v0_1::Project {
+                id: p.id,
+                name: p.name,
+                path: p.path,
+            })
+            .collect()
     }
 }
 

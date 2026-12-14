@@ -7302,6 +7302,7 @@ version = "0.13.0"
 dependencies = [
  "alacritty_terminal",
  "anyhow",
+ "base64",
  "dirs 5.0.1",
  "getrandom 0.2.17",
  "libc",

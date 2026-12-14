@@ -29,6 +29,8 @@ impl Denied {
 pub struct Guard {
     approved: ExtPermissions,
     search_path: SearchPath,
+    /// Files the user explicitly uploaded into this extension's action forms.
+    uploads_dir: Option<PathBuf>,
 }
 
 impl Guard {
@@ -36,7 +38,15 @@ impl Guard {
         Self {
             approved,
             search_path,
+            uploads_dir: None,
         }
+    }
+
+    /// Grants read access to this extension's own staged form-upload directory
+    /// (`<profile>/extensions/data/<id>/uploads`).
+    pub fn with_uploads_dir(mut self, dir: PathBuf) -> Self {
+        self.uploads_dir = Some(dir);
+        self
     }
 
     pub fn search_path(&self) -> &SearchPath {
@@ -63,12 +73,17 @@ impl Guard {
         if !requested.is_absolute() {
             return Err(Denied::Failed(format!("`{path}` is not an absolute path")));
         }
-        let roots = self
+        let mut roots = self
             .approved
             .paths
             .iter()
             .filter_map(|pattern| expand_pattern(pattern, config))
             .collect::<Vec<_>>();
+        if let Some(uploads) = &self.uploads_dir
+            && uploads.is_absolute()
+        {
+            roots.push(uploads.clone());
+        }
         let canonical_roots = roots
             .iter()
             .filter_map(|root| root.canonicalize().ok())

@@ -20,10 +20,18 @@ pub mod manifest;
 pub mod permissions;
 pub mod runtime;
 pub mod store;
+pub mod uploads;
 
 mod bindings {
     wasmtime::component::bindgen!({
         path: "../okena-extension-api/wit",
+        world: "extension",
+    });
+}
+
+mod bindings_v0_1 {
+    wasmtime::component::bindgen!({
+        path: "wit/v0_1",
         world: "extension",
     });
 }

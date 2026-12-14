@@ -140,6 +140,7 @@ pub fn form_field(
                 }))
                 .into_any_element()
         }
+        Field::File(selection) => render_file_input(index, input, selection.as_ref(), t, cx),
         Field::Select(chosen) => h_flex()
             .flex_wrap()
             .gap(px(4.0))
@@ -178,6 +179,131 @@ pub fn form_field(
         )
         .child(control)
         .into_any_element()
+}
+
+fn format_bytes(bytes: usize) -> String {
+    if bytes < 1024 {
+        format!("{bytes} B")
+    } else if bytes < 1024 * 1024 {
+        format!("{:.1} KB", bytes as f64 / 1024.0)
+    } else {
+        format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
+    }
+}
+
+fn render_file_input(
+    index: usize,
+    input: &ExtInput,
+    selection: Option<&crate::pane::FileSelection>,
+    t: &ThemeColors,
+    cx: &mut Context<ExtensionPane>,
+) -> AnyElement {
+    let is_image = input.kind == InputKind::Image;
+    let hint = input.placeholder.clone().unwrap_or_else(|| {
+        if is_image {
+            "Drop a screenshot here, paste from clipboard, or choose an image".to_string()
+        } else {
+            "Drop a file here, paste from clipboard, or choose a file".to_string()
+        }
+    });
+
+    let mut zone = v_flex()
+        .id(SharedString::from(format!("ext-form-file-zone-{index}")))
+        .gap(px(8.0))
+        .p(px(10.0))
+        .rounded(px(6.0))
+        .border_1()
+        .border_color(rgb(t.border))
+        .bg(rgb(t.bg_primary))
+        .on_drop(cx.listener(move |this, paths: &ExternalPaths, _window, cx| {
+            if let Some(first) = paths.paths().first() {
+                this.set_file_from_path(index, first.clone(), cx);
+            }
+        }));
+
+    if let Some(sel) = selection {
+        if let Some(preview) = &sel.preview {
+            zone = zone.child(
+                div()
+                    .w_full()
+                    .h(px(140.0))
+                    .rounded(px(4.0))
+                    .overflow_hidden()
+                    .bg(rgb(t.bg_secondary))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(
+                        img(preview.clone())
+                            .size_full()
+                            .object_fit(ObjectFit::Contain),
+                    ),
+            );
+        }
+        zone = zone.child(
+            h_flex()
+                .gap(px(8.0))
+                .items_center()
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_size(ui_text_ms(cx))
+                        .text_color(rgb(t.text_primary))
+                        .child(format!("{} ({})", sel.filename, format_bytes(sel.size_bytes))),
+                )
+                .child(
+                    small_button(
+                        SharedString::from(format!("ext-form-file-clear-{index}")),
+                        "Clear".into(),
+                        t,
+                        cx,
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| this.clear_file(index, cx))),
+                ),
+        );
+    } else {
+        zone = zone.child(
+            div()
+                .text_size(ui_text_ms(cx))
+                .text_color(rgb(t.text_muted))
+                .child(hint),
+        );
+    }
+
+    zone = zone.child(
+        h_flex()
+            .gap(px(6.0))
+            .child(
+                small_button(
+                    SharedString::from(format!("ext-form-file-paste-{index}")),
+                    "Paste clipboard".into(),
+                    t,
+                    cx,
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.paste_file_from_clipboard(index, cx);
+                })),
+            )
+            .child(
+                small_button(
+                    SharedString::from(format!("ext-form-file-pick-{index}")),
+                    if is_image {
+                        "Choose image…".into()
+                    } else {
+                        "Choose file…".into()
+                    },
+                    t,
+                    cx,
+                )
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.pick_file(index, window, cx);
+                })),
+            ),
+    );
+
+    zone.into_any_element()
 }
 
 /// Draws node `index` and what it contains. `visited` guards against a view

@@ -66,6 +66,10 @@ impl Dirs {
         self.data(id).join("kv.json")
     }
 
+    pub fn uploads(&self, id: &str) -> PathBuf {
+        self.data(id).join("uploads")
+    }
+
     /// The checkout for `url`, one per URL.
     pub fn repo_cache(&self, url: &str) -> PathBuf {
         let name = okena_git::clone_dir_name(url).unwrap_or_else(|| "repo".into());

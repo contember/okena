@@ -145,6 +145,21 @@ impl Input {
         Self::new(key, label, InputKind::Toggle)
     }
 
+    /// A file input: clients accept drag-and-drop, clipboard paste, or file
+    /// picker selection, and stage the file into the extension's private
+    /// uploads directory on the daemon so `run_action` receives a readable
+    /// local file path.
+    pub fn file(key: &str, label: &str) -> Self {
+        Self::new(key, label, InputKind::File)
+    }
+
+    /// An image input (PNG, JPEG, WebP, GIF, SVG, BMP, TIFF, ICO): clients show
+    /// a drop zone with clipboard image paste, file picker, and thumbnail
+    /// preview, and pass the staged daemon-local file path to `run_action`.
+    pub fn image(key: &str, label: &str) -> Self {
+        Self::new(key, label, InputKind::Image)
+    }
+
     pub fn select<S: Into<String>>(
         key: &str,
         label: &str,
@@ -345,6 +360,7 @@ pub struct ActionOutcome {
     pub message: Option<String>,
     pub tone: Option<Tone>,
     pub agent: Option<AgentLaunch>,
+    pub open_url: Option<String>,
     pub refresh: bool,
 }
 
@@ -358,6 +374,14 @@ impl ActionOutcome {
         }
     }
 
+    /// Opens an `http://` or `https://` URL in the calling user's browser.
+    pub fn open_url(url: impl Into<String>) -> Self {
+        Self {
+            open_url: Some(url.into()),
+            ..Self::default()
+        }
+    }
+
     /// Hands okena an agent session to launch, the way the action's
     /// [`Action::launches_agent`] mode says.
     pub fn launch(agent: AgentLaunch) -> Self {
@@ -365,6 +389,12 @@ impl ActionOutcome {
             agent: Some(agent),
             ..Self::default()
         }
+    }
+
+    /// Also opens an `http://` or `https://` URL in the calling user's browser.
+    pub fn with_open_url(mut self, url: impl Into<String>) -> Self {
+        self.open_url = Some(url.into());
+        self
     }
 
     /// Refreshes the view afterwards.
@@ -426,6 +456,7 @@ pub mod __private {
             message: outcome.message,
             tone: outcome.tone,
             agent: outcome.agent.map(AgentLaunch::into_wit),
+            open_url: outcome.open_url,
             refresh: outcome.refresh,
         })
     }

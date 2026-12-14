@@ -2,7 +2,7 @@
 
 use okena_extension_api::{
     self as okena, Action, ActionOutcome, ActionRequest, AgentLaunch, AgentMode, Command,
-    Extension, Info, Query, Refresh, host, serde_json::{Value, json}, ui,
+    Extension, Info, Input, Query, Refresh, host, serde_json::{Value, json}, ui,
 };
 
 struct Probe {
@@ -23,6 +23,11 @@ impl Extension for Probe {
             .action(Action::new("launch", "Investigate").launches_agent(AgentMode::Start))
             .action(Action::new("wipe", "Wipe").destructive().agent_callable())
             .action(Action::new("undeclared", "Run an undeclared command"))
+            .action(
+                Action::new("upload_shot", "Upload screenshot")
+                    .input(Input::image("shot", "Screenshot").required())
+                    .input(Input::text("url", "Open URL")),
+            )
             .query(Query::new("echo", "Runs echo"))
     }
 
@@ -54,6 +59,15 @@ impl Extension for Probe {
             "wipe" => Ok(ActionOutcome::success(format!("wiped {}", request.items.len()))),
             // `ls` is not in the manifest: okena refuses it.
             "undeclared" => Command::new("ls").arg("/").run().map(ActionOutcome::success),
+            "upload_shot" => {
+                let path = request.input("shot").ok_or("missing shot")?;
+                let bytes = host::read_file(path)?;
+                let mut out = ActionOutcome::success(format!("read {} bytes", bytes.len()));
+                if let Some(url) = request.input("url").filter(|u| !u.is_empty()) {
+                    out = out.with_open_url(url);
+                }
+                Ok(out)
+            }
             other => Err(format!("unknown action {other}")),
         }
     }

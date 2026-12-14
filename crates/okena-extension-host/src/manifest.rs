@@ -14,7 +14,7 @@ pub const PREBUILT_WASM: &str = "extension.wasm";
 
 /// The WIT interface versions this okena runs. A manifest names the one it
 /// was built against in `api`.
-pub const SUPPORTED_APIS: &[&str] = &["0.1"];
+pub const SUPPORTED_APIS: &[&str] = &["0.1", "0.2"];
 
 /// The shortest refresh interval okena honours.
 pub const MIN_REFRESH_SECS: u64 = 5;

@@ -22,6 +22,7 @@ dirs = "5.0"
 anyhow = "1.0"
 tempfile = "3"
 getrandom = "0.2"
+base64 = "0.22"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

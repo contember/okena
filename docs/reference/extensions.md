@@ -14,7 +14,7 @@ Why this shape: [ADR-0012](../decisions/0012-wasm-extensions.md).
 
 | Piece | Where |
 |---|---|
-| WIT interface (`okena:extension@0.1.0`) | `crates/okena-extension-api/wit/extension.wit` |
+| WIT interface (`okena:extension@0.2.0`; `0.1.0` kept for compatibility) | `crates/okena-extension-api/wit/extension.wit` |
 | Rust SDK | `crates/okena-extension-api` |
 | Host: manifest, permissions, dependency check, wasmtime, install | `crates/okena-extension-host` |
 | Daemon wiring (`Extension*` actions, snapshot, update checks) | `crates/okena-daemon-core/src/extensions.rs` |
@@ -54,7 +54,7 @@ id = "cli-table"            # 1-64 of a-z 0-9 -, unique on the machine
 name = "CLI table"
 version = "0.1.0"           # semver
 description = "…"
-api = "0.1"                 # the WIT interface version it was built against
+api = "0.2"                 # the WIT interface version it was built against ("0.1" or "0.2")
 refresh_interval_secs = 30  # 0: only on demand; below 5 is raised to 5
 
 [view]                      # present when it has a view of its own
@@ -196,6 +196,17 @@ Action::new("delete", "Delete")
     .input(Input::text("reason", "Reason").required())   // a small form first
     .agent_callable()                       // agents it started may run it
 ```
+
+Form inputs (`Input::text`, `multiline`, `number`, `toggle`, `select`, `file`,
+`image`) are collected before the action runs. `file` and `image` draw a drop
+zone with **Paste clipboard** and **Choose file…** (plus a thumbnail preview for
+images); the client sends the bytes with the action and the daemon writes them
+into `<profile>/extensions/data/<id>/uploads/` (readable via `host::read_file`
+without widening `permissions.paths`) and passes that local path to
+`run_action`.
+
+An outcome with `ActionOutcome::open_url("https://…")` (or `.with_open_url(…)`)
+opens that `http://` or `https://` URL in the calling client's browser.
 
 A table lists actions by id as `row_actions` (one row) and `bulk_actions` (the
 selected rows); `ui::actions` puts view-level buttons anywhere. When clicked,

@@ -15,6 +15,7 @@ use gpui_component::{h_flex, v_flex};
 use okena_core::api::ActionRequest;
 use okena_core::extension::{
     ApiExtension, ExtActionDef, ExtActionOutcome, ExtInput, ExtNode, ExtRunState, InputKind,
+    MAX_FILE_INPUT_BYTES, encode_file_input, is_image_filename_or_mime, sanitize_open_url,
 };
 use okena_ui::button::{button, button_primary};
 use okena_ui::modal::{modal_backdrop, modal_content};
@@ -40,10 +41,19 @@ pub(crate) struct PendingAction {
     pub confirming: bool,
 }
 
+#[derive(Clone)]
+pub(crate) struct FileSelection {
+    pub filename: String,
+    pub size_bytes: usize,
+    pub encoded: String,
+    pub preview: Option<Arc<Image>>,
+}
+
 pub(crate) enum Field {
     Text(Entity<SimpleInputState>),
     Toggle(bool),
     Select(usize),
+    File(Option<FileSelection>),
 }
 
 pub(crate) struct Running {
@@ -244,6 +254,7 @@ impl ExtensionPane {
                             .and_then(|d| input.options.iter().position(|o| o == d))
                             .unwrap_or(0),
                     ),
+                    InputKind::File | InputKind::Image => Field::File(None),
                     _ => {
                         let default = input.default.clone().unwrap_or_default();
                         let placeholder = input.placeholder.clone().unwrap_or_default();
@@ -272,6 +283,145 @@ impl ExtensionPane {
         }
     }
 
+    pub(crate) fn clear_file(&mut self, index: usize, cx: &mut Context<Self>) {
+        if let Some(pending) = self.pending.as_mut()
+            && let Some((_, Field::File(value))) = pending.fields.get_mut(index)
+        {
+            *value = None;
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn set_file_bytes(
+        &mut self,
+        index: usize,
+        filename: String,
+        mime: String,
+        bytes: Vec<u8>,
+        format: Option<ImageFormat>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(pending) = self.pending.as_mut() else { return };
+        let Some((input, Field::File(slot))) = pending.fields.get_mut(index) else {
+            return;
+        };
+        if input.kind == InputKind::Image && !is_image_filename_or_mime(&filename, &mime) {
+            ToastManager::warning(format!("{} expects an image file", input.label), cx);
+            return;
+        }
+        let encoded = match encode_file_input(&mime, &filename, &bytes) {
+            Ok(encoded) => encoded,
+            Err(e) => {
+                ToastManager::warning(format!("{}: {e}", input.label), cx);
+                return;
+            }
+        };
+        let resolved_format = format.or_else(|| image_format_from_name(&filename, &mime));
+        let size_bytes = bytes.len();
+        let preview = resolved_format.map(|fmt| Arc::new(Image::from_bytes(fmt, bytes)));
+        *slot = Some(FileSelection {
+            filename,
+            size_bytes,
+            encoded,
+            preview,
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn set_file_from_path(
+        &mut self,
+        index: usize,
+        path: std::path::PathBuf,
+        cx: &mut Context<Self>,
+    ) {
+        let filename = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "upload.bin".to_string());
+        let mime = mime_from_path(&path).to_string();
+        let format = image_format_from_name(&filename, &mime);
+        cx.spawn(async move |this, cx| {
+            let loaded = smol::unblock(move || -> Result<Vec<u8>, String> {
+                let meta = std::fs::metadata(&path)
+                    .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+                if !meta.is_file() {
+                    return Err(format!("{} is not a file", path.display()));
+                }
+                if meta.len() > MAX_FILE_INPUT_BYTES as u64 {
+                    return Err(format!(
+                        "file is larger than {} MB",
+                        MAX_FILE_INPUT_BYTES / (1024 * 1024)
+                    ));
+                }
+                std::fs::read(&path).map_err(|e| format!("cannot read {}: {e}", path.display()))
+            })
+            .await;
+            let _ = this.update(cx, |this, cx| match loaded {
+                Ok(bytes) => this.set_file_bytes(index, filename, mime, bytes, format, cx),
+                Err(e) => ToastManager::warning(e, cx),
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn paste_file_from_clipboard(&mut self, index: usize, cx: &mut Context<Self>) {
+        let Some(clipboard) = cx.read_from_clipboard() else {
+            ToastManager::warning("Clipboard is empty", cx);
+            return;
+        };
+        if let Some(image) = clipboard.entries().iter().find_map(|entry| match entry {
+            ClipboardEntry::Image(img) => Some(img.clone()),
+            _ => None,
+        }) {
+            let ext = ext_for_image_format(image.format);
+            let filename = format!("clipboard.{ext}");
+            let mime = image.format.mime_type().to_string();
+            self.set_file_bytes(
+                index,
+                filename,
+                mime,
+                image.bytes,
+                Some(image.format),
+                cx,
+            );
+            return;
+        }
+        if let Some(text) = clipboard.text() {
+            let trimmed = text.trim().trim_matches(|c| c == '"' || c == '\'');
+            let candidate = trimmed.strip_prefix("file://").unwrap_or(trimmed);
+            let path = std::path::PathBuf::from(candidate);
+            if path.is_absolute() && path.is_file() {
+                self.set_file_from_path(index, path, cx);
+                return;
+            }
+        }
+        ToastManager::warning("Clipboard has no image or file path", cx);
+    }
+
+    pub(crate) fn pick_file(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let prompt = self
+            .pending
+            .as_ref()
+            .and_then(|p| p.fields.get(index))
+            .map(|(input, _)| format!("Choose {}", input.label));
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: prompt.map(Into::into),
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            if let Ok(Ok(Some(paths))) = rx.await
+                && let Some(first) = paths.into_iter().next()
+            {
+                let _ = this.update(cx, |this, cx| {
+                    this.set_file_from_path(index, first, cx);
+                });
+            }
+        })
+        .detach();
+    }
+
     pub(crate) fn cancel_pending(&mut self, cx: &mut Context<Self>) {
         self.pending = None;
         cx.notify();
@@ -287,6 +437,10 @@ impl ExtensionPane {
                 Field::Text(state) => state.read(cx).value().trim().to_string(),
                 Field::Toggle(on) => on.to_string(),
                 Field::Select(i) => input.options.get(*i).cloned().unwrap_or_default(),
+                Field::File(sel) => sel
+                    .as_ref()
+                    .map(|s| s.encoded.clone())
+                    .unwrap_or_default(),
             };
             if input.required && value.is_empty() {
                 ToastManager::warning(format!("{} is required", input.label), cx);
@@ -339,6 +493,13 @@ impl ExtensionPane {
                         .message
                         .clone()
                         .unwrap_or_else(|| format!("{} finished", action.label));
+                    if let Some(url) = outcome
+                        .open_url
+                        .as_deref()
+                        .and_then(sanitize_open_url)
+                    {
+                        okena_core::process::open_url(&url);
+                    }
                     if outcome.agent.is_some() {
                         cx.emit(ExtensionPaneEvent::AgentLaunch {
                             extension: ext.clone(),
@@ -776,4 +937,69 @@ impl Render for ExtensionPane {
 /// Reads the list outside a render, for callers without a pane.
 pub fn extension_by_key(key: &str, cx: &App) -> Option<Arc<ClientExtension>> {
     extensions_entity(cx).and_then(|e: Entity<ExtensionsState>| e.read(cx).get(key))
+}
+
+fn ext_for_image_format(format: ImageFormat) -> &'static str {
+    match format {
+        ImageFormat::Png => "png",
+        ImageFormat::Jpeg => "jpg",
+        ImageFormat::Webp => "webp",
+        ImageFormat::Gif => "gif",
+        ImageFormat::Svg => "svg",
+        ImageFormat::Bmp => "bmp",
+        ImageFormat::Tiff => "tiff",
+        ImageFormat::Ico => "ico",
+        ImageFormat::Pnm => "pnm",
+    }
+}
+
+fn mime_from_path(path: &std::path::Path) -> &'static str {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    match ext.as_str() {
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "webp" => "image/webp",
+        "gif" => "image/gif",
+        "svg" => "image/svg+xml",
+        "bmp" => "image/bmp",
+        "tiff" | "tif" => "image/tiff",
+        "ico" => "image/x-icon",
+        "pdf" => "application/pdf",
+        "json" => "application/json",
+        "txt" | "md" => "text/plain",
+        _ => "application/octet-stream",
+    }
+}
+
+fn image_format_from_name(filename: &str, mime: &str) -> Option<ImageFormat> {
+    match mime.trim().to_ascii_lowercase().as_str() {
+        "image/png" => return Some(ImageFormat::Png),
+        "image/jpeg" | "image/jpg" => return Some(ImageFormat::Jpeg),
+        "image/webp" => return Some(ImageFormat::Webp),
+        "image/gif" => return Some(ImageFormat::Gif),
+        "image/svg+xml" => return Some(ImageFormat::Svg),
+        "image/bmp" => return Some(ImageFormat::Bmp),
+        "image/tiff" => return Some(ImageFormat::Tiff),
+        "image/x-icon" | "image/vnd.microsoft.icon" => return Some(ImageFormat::Ico),
+        _ => {}
+    }
+    let ext = filename
+        .rsplit_once('.')
+        .map(|(_, ext)| ext.to_ascii_lowercase())
+        .unwrap_or_default();
+    match ext.as_str() {
+        "png" => Some(ImageFormat::Png),
+        "jpg" | "jpeg" => Some(ImageFormat::Jpeg),
+        "webp" => Some(ImageFormat::Webp),
+        "gif" => Some(ImageFormat::Gif),
+        "svg" => Some(ImageFormat::Svg),
+        "bmp" => Some(ImageFormat::Bmp),
+        "tiff" | "tif" => Some(ImageFormat::Tiff),
+        "ico" => Some(ImageFormat::Ico),
+        _ => None,
+    }
 }
