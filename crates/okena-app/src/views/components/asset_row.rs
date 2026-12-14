@@ -19,6 +19,10 @@
 //! CI popover of a failing PR offers to ask it to fix the checks. The host
 //! passes that capability in ([`AgentAsks`]); the row never looks for a
 //! session itself, so the task detail's rows stay plain.
+//!
+//! The same host can make the `review required` chip a reviewer picker
+//! ([`ReviewAsks`]): a click on a person asks them to review and loops the
+//! PR to merged, on the session's daemon.
 
 use std::collections::BTreeMap;
 use std::rc::Rc;
@@ -27,6 +31,7 @@ use gpui::prelude::*;
 use gpui::*;
 use gpui_component::popover::Popover;
 use gpui_component::{Selectable, h_flex, v_flex};
+use okena_core::agent_loop::ReviewCandidates;
 use okena_core::api::{
     CiCheckSummary, CiStatus, MergeState, PrInfo, PrReadiness, PrState, ReviewDecision,
 };
@@ -110,6 +115,115 @@ impl AgentAsks {
     }
 }
 
+/// The `review required` chip's label: what the decision says.
+pub const REVIEW_REQUIRED: &str = "review required";
+
+/// Where a row's reviewer picker stands.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ReviewPicker {
+    /// Asked for, not answered yet.
+    Loading,
+    /// The read failed, said in words; opening the chip again retries.
+    Failed(String),
+    Ready(ReviewCandidates),
+}
+
+/// Gets a row's PR reviewed: `Some(login)` asks that person, `None` the
+/// default ("Next in rotation").
+pub type RequestReview = Rc<dyn Fn(Option<String>, &mut App)>;
+
+/// What a host with a session behind the row offers on its `review
+/// required` chip: a picker of reviewers, read when it opens.
+#[derive(Clone)]
+pub struct ReviewHost {
+    pub picker: ReviewPicker,
+    /// Runs each time the picker opens, to read the candidates.
+    pub on_open: OnChecksOpen,
+    pub request: RequestReview,
+    /// The reviewer the session's loop follows on this PR, shown on the chip.
+    pub requested: Option<String>,
+    /// A request on its way.
+    pub busy: bool,
+}
+
+/// Whether a row's `review required` chip can get the PR reviewed.
+#[derive(Clone, Default)]
+pub enum ReviewAsks {
+    /// No session behind the row: the chip is plain.
+    #[default]
+    None,
+    Offered(Box<ReviewHost>),
+}
+
+/// The review chip's label: who was asked, once someone was.
+pub fn review_chip_label(requested: Option<&str>) -> String {
+    match requested.filter(|l| !l.is_empty()) {
+        Some(login) => format!("review requested · {login}"),
+        None => REVIEW_REQUIRED.to_string(),
+    }
+}
+
+/// What the review chip's tooltip says will happen.
+pub fn review_tooltip(requested: Option<&str>) -> String {
+    match requested.filter(|l| !l.is_empty()) {
+        Some(login) => format!(
+            "@{login} is asked to review; the loop carries the PR to merge. Click to ask someone else"
+        ),
+        None => "Get this PR reviewed: pick a reviewer, okena asks them and loops the PR until it is merged".to_string(),
+    }
+}
+
+/// One line of the reviewer picker: who a click asks (`None`: the default)
+/// and what the line says.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PickerRow {
+    pub reviewer: Option<String>,
+    pub label: String,
+}
+
+/// The picker's lines, best first: "Next in rotation" when there is a
+/// default, then every candidate with their name and why they are offered.
+pub fn picker_rows(c: &ReviewCandidates) -> Vec<PickerRow> {
+    let mut rows = Vec::new();
+    if let Some(login) = &c.default_reviewer {
+        rows.push(PickerRow {
+            reviewer: None,
+            label: format!("Next in rotation · @{login}"),
+        });
+    }
+    for candidate in &c.candidates {
+        let mut label = format!("@{}", candidate.login);
+        if let Some(name) = &candidate.name {
+            label.push_str(&format!(" ({name})"));
+        }
+        label.push_str(&format!(" · {}", candidate.source.label()));
+        if candidate.requested {
+            label.push_str(" · requested");
+        }
+        rows.push(PickerRow {
+            reviewer: Some(candidate.login.clone()),
+            label,
+        });
+    }
+    rows
+}
+
+/// What the picker says above its people, if anything: why nothing can be
+/// asked, or that a draft is marked ready first.
+pub fn picker_note(c: &ReviewCandidates) -> Option<String> {
+    if let Some(why) = &c.unavailable {
+        return Some(why.clone());
+    }
+    if c.candidates.is_empty() && c.default_reviewer.is_none() {
+        return Some(
+            "Nobody to offer: GitHub suggests no one and automations.loops.merge.reviewers is empty."
+                .to_string(),
+        );
+    }
+    c.draft
+        .then(|| "It is a draft: it is marked ready for review first.".to_string())
+}
+
 /// How a host draws a row: what goes under its chips, and whether its chips
 /// can ask an agent for something.
 #[derive(Default)]
@@ -118,6 +232,8 @@ pub struct AssetRowOptions {
     /// session panel's loop and merge controls on its PR.
     pub footer: Option<AnyElement>,
     pub agent: AgentAsks,
+    /// The `review required` chip as a reviewer picker.
+    pub review: ReviewAsks,
 }
 
 /// Render one produced asset on `bg`, as the component its kind calls for.
@@ -157,7 +273,11 @@ pub fn render_asset_row_opts(
     options: AssetRowOptions,
     cx: &App,
 ) -> AnyElement {
-    let AssetRowOptions { footer, agent } = options;
+    let AssetRowOptions {
+        footer,
+        agent,
+        review,
+    } = options;
     let t = theme(cx);
     let pr_state = pr_state(asset);
     let key = row_key(asset);
@@ -197,7 +317,7 @@ pub fn render_asset_row_opts(
         }
     }
     if let Some(pr) = asset.pr.as_ref() {
-        chips.extend(readiness_chips_with(pr, &agent, &key, cx));
+        chips.extend(readiness_chips_with(pr, &agent, &review, &key, cx));
     }
     if let Some(summary) = asset.ci.clone() {
         chips.push(ci_checks_chip_with(
@@ -332,7 +452,7 @@ pub fn is_open_pr(asset: &SessionAsset) -> bool {
 /// review decision, unresolved threads. Shared by every PR row, so a PR reads
 /// the same wherever it is listed.
 pub fn readiness_chips(pr: &PrInfo, cx: &App) -> Vec<AnyElement> {
-    readiness_chips_with(pr, &AgentAsks::None, "", cx)
+    readiness_chips_with(pr, &AgentAsks::None, &ReviewAsks::None, "", cx)
 }
 
 /// [`readiness_chips`], where each obstacle the agent can deal with is a chip
@@ -340,6 +460,7 @@ pub fn readiness_chips(pr: &PrInfo, cx: &App) -> Vec<AnyElement> {
 pub fn readiness_chips_with(
     pr: &PrInfo,
     agent: &AgentAsks,
+    review: &ReviewAsks,
     key: &str,
     cx: &App,
 ) -> Vec<AnyElement> {
@@ -354,6 +475,16 @@ pub fn readiness_chips_with(
                 Tone::Good => t.success,
                 Tone::Muted => t.text_muted,
             };
+            if label == REVIEW_REQUIRED
+                && let ReviewAsks::Offered(host) = review
+            {
+                return review_chip(
+                    SharedString::from(format!("asset-review-{key}")),
+                    pr.number,
+                    color,
+                    (**host).clone(),
+                );
+            }
             match ask.filter(|_| agent.offered()) {
                 Some(ask) => ask_chip(
                     SharedString::from(format!("asset-ask-{key}-{i}")),
@@ -412,6 +543,123 @@ fn ask_chip(
             .into_any_element()
         }
         AgentAsks::None => base.into_any_element(),
+    }
+}
+
+/// The `review required` chip as a button that opens the reviewer picker.
+/// A click on a person asks them and loops the PR to merged.
+fn review_chip(id: SharedString, number: u32, color: u32, host: ReviewHost) -> AnyElement {
+    let label = review_chip_label(host.requested.as_deref());
+    let tip = review_tooltip(host.requested.as_deref());
+    let on_open = host.on_open.clone();
+    let trigger = div()
+        .id(SharedString::from(format!("{id}-trigger")))
+        .debug_selector(|| "asset-review-chip".to_string())
+        .child(ChipTrigger {
+            label,
+            color,
+            selected: false,
+        })
+        .tooltip(move |window, cx| {
+            gpui_component::tooltip::Tooltip::new(tip.clone()).build(window, cx)
+        });
+    Popover::new(id)
+        .trigger(ReviewTrigger(trigger))
+        .content(move |_, _window, cx| {
+            let t = theme(cx);
+            let text = |text: String, cx: &App| {
+                div()
+                    .px(px(12.0))
+                    .py(px(4.0))
+                    .text_size(ui_text_ms(cx))
+                    .text_color(rgb(t.text_muted))
+                    .child(text)
+            };
+            let mut frame = v_flex().w(px(340.0)).max_h(px(420.0)).py(px(6.0)).child(
+                div()
+                    .px(px(12.0))
+                    .py(px(4.0))
+                    .text_size(ui_text_ms(cx))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(t.text_primary))
+                    .child(format!("Get PR #{number} reviewed")),
+            );
+            match &host.picker {
+                ReviewPicker::Loading => {
+                    frame = frame.child(text("Looking for reviewers…".into(), cx))
+                }
+                ReviewPicker::Failed(why) => frame = frame.child(text(why.clone(), cx)),
+                ReviewPicker::Ready(candidates) => {
+                    frame = frame.child(text(
+                        "okena asks them, then loops the PR until it is merged.".into(),
+                        cx,
+                    ));
+                    if let Some(note) = picker_note(candidates) {
+                        frame = frame.child(text(note, cx));
+                    }
+                    if candidates.unavailable.is_none() {
+                        for (i, row) in picker_rows(candidates).into_iter().enumerate() {
+                            let request = host.request.clone();
+                            let busy = host.busy;
+                            let icon = if row.reviewer.is_none() {
+                                "icons/refresh.svg"
+                            } else {
+                                "icons/eye.svg"
+                            };
+                            let selector = format!("asset-review-row-{i}");
+                            let item = if busy {
+                                okena_ui::menu::menu_item_disabled(
+                                    SharedString::from(format!("asset-review-row-{i}")),
+                                    icon,
+                                    row.label.clone(),
+                                    &t,
+                                )
+                            } else {
+                                okena_ui::menu::menu_item(
+                                    SharedString::from(format!("asset-review-row-{i}")),
+                                    icon,
+                                    row.label.clone(),
+                                    &t,
+                                )
+                                .on_click(cx.listener(
+                                    move |state, _, window, cx| {
+                                        state.dismiss(window, cx);
+                                        request(row.reviewer.clone(), cx);
+                                    },
+                                ))
+                            };
+                            frame = frame.child(item.debug_selector(move || selector.clone()));
+                        }
+                    }
+                }
+            }
+            frame
+        })
+        .on_open_change(move |open, window, cx| {
+            if *open {
+                on_open(window, cx);
+            }
+        })
+        .into_any_element()
+}
+
+/// The review chip with its tooltip, as a popover trigger.
+#[derive(IntoElement)]
+struct ReviewTrigger(Stateful<Div>);
+
+impl Selectable for ReviewTrigger {
+    fn selected(self, _selected: bool) -> Self {
+        self
+    }
+
+    fn is_selected(&self) -> bool {
+        false
+    }
+}
+
+impl RenderOnce for ReviewTrigger {
+    fn render(self, _window: &mut Window, _cx: &mut App) -> impl IntoElement {
+        self.0
     }
 }
 
@@ -974,7 +1222,7 @@ fn readiness_items(readiness: &PrReadiness) -> Vec<(String, Tone, Option<PrAsk>)
         )),
         Some(ReviewDecision::Approved) => out.push(("approved".to_string(), Tone::Good, None)),
         Some(ReviewDecision::ReviewRequired) => {
-            out.push(("review required".to_string(), Tone::Muted, None))
+            out.push((REVIEW_REQUIRED.to_string(), Tone::Muted, None))
         }
         Some(ReviewDecision::Other) | None => {}
     }
@@ -1036,9 +1284,11 @@ mod tests {
     // Not `use super::*`: the gpui glob would shadow `#[test]` with
     // `gpui::test`, which expands into itself forever.
     use super::{
-        Action, PrAsk, Tone, actions, ahead_behind, ask_for, ci_ask, manual_brief, pr_indicators,
-        pr_link, readiness_indicators, readiness_items, subtitle,
+        Action, PickerRow, PrAsk, Tone, actions, ahead_behind, ask_for, ci_ask, manual_brief,
+        picker_note, picker_rows, pr_indicators, pr_link, readiness_indicators, readiness_items,
+        review_chip_label, review_tooltip, subtitle,
     };
+    use okena_core::agent_loop::{ReviewCandidate, ReviewCandidates, ReviewerSource};
     use okena_core::api::{CiCheck, CiCheckSummary, CiStatus};
     use okena_core::api::{MergeState, PrInfo, PrReadiness, PrState, ReviewDecision};
     use okena_core::harness::AgentAssetKind;
@@ -1513,6 +1763,75 @@ mod tests {
     }
 
     #[test]
+    fn the_review_chip_names_who_was_asked() {
+        assert_eq!(review_chip_label(None), "review required");
+        assert_eq!(review_chip_label(Some("")), "review required");
+        assert_eq!(review_chip_label(Some("alice")), "review requested · alice");
+        assert!(review_tooltip(None).contains("loops the PR until it is merged"));
+        assert!(review_tooltip(Some("alice")).starts_with("@alice is asked"));
+    }
+
+    fn candidates() -> ReviewCandidates {
+        ReviewCandidates {
+            pr_url: "https://github.com/acme/widgets/pull/42".into(),
+            number: 42,
+            default_reviewer: Some("alice".into()),
+            candidates: vec![
+                ReviewCandidate {
+                    login: "carol".into(),
+                    name: Some("Carol C".into()),
+                    source: ReviewerSource::Suggested,
+                    requested: false,
+                },
+                ReviewCandidate {
+                    login: "alice".into(),
+                    name: None,
+                    source: ReviewerSource::Rotation,
+                    requested: true,
+                },
+            ],
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn the_picker_leads_with_next_in_rotation_then_each_person() {
+        let rows = picker_rows(&candidates());
+        assert_eq!(
+            rows,
+            [
+                PickerRow {
+                    reviewer: None,
+                    label: "Next in rotation · @alice".into(),
+                },
+                PickerRow {
+                    reviewer: Some("carol".into()),
+                    label: "@carol (Carol C) · suggested by GitHub".into(),
+                },
+                PickerRow {
+                    reviewer: Some("alice".into()),
+                    label: "@alice · in the rotation · requested".into(),
+                },
+            ]
+        );
+        let mut none = candidates();
+        none.default_reviewer = None;
+        assert_eq!(picker_rows(&none).len(), 2);
+    }
+
+    #[test]
+    fn the_picker_says_why_it_cannot_ask_or_that_a_draft_goes_ready() {
+        let mut c = candidates();
+        assert_eq!(picker_note(&c), None);
+        c.draft = true;
+        assert!(picker_note(&c).unwrap().contains("draft"));
+        c.unavailable = Some("Loops are turned off".into());
+        assert_eq!(picker_note(&c).as_deref(), Some("Loops are turned off"));
+        let empty = ReviewCandidates::default();
+        assert!(picker_note(&empty).unwrap().starts_with("Nobody to offer"));
+    }
+
+    #[test]
     fn an_override_without_the_loop_tag_is_sent_as_written() {
         assert_eq!(manual_brief("[okena loop] fix it"), "[okena] fix it");
         assert_eq!(manual_brief("Please fix it"), "Please fix it");
@@ -1521,10 +1840,14 @@ mod tests {
 
 #[cfg(test)]
 mod gpui_tests {
-    use super::{AgentAsk, AgentAsks, AssetRowOptions, PrAsk, render_asset_row_opts};
+    use super::{
+        AgentAsk, AgentAsks, AssetRowOptions, PrAsk, ReviewAsks, ReviewHost, ReviewPicker,
+        render_asset_row_opts,
+    };
     use crate::theme::{AppTheme, GlobalTheme, ThemeMode};
     use gpui::{AppContext as _, Context, IntoElement, Modifiers, Render, TestAppContext, Window};
-    use okena_core::api::{MergeState, PrInfo, PrReadiness, PrState};
+    use okena_core::agent_loop::{ReviewCandidate, ReviewCandidates, ReviewerSource};
+    use okena_core::api::{MergeState, PrInfo, PrReadiness, PrState, ReviewDecision};
     use okena_core::harness::AgentAssetKind;
     use okena_core::session_assets::{DetectedState, SessionAsset};
     use std::cell::RefCell;
@@ -1556,6 +1879,7 @@ mod gpui_tests {
                 AssetRowOptions {
                     footer: None,
                     agent,
+                    ..Default::default()
                 },
                 cx,
             )
@@ -1636,6 +1960,83 @@ mod gpui_tests {
         assert_eq!(sent[0].vars["pr"], "PR #4661");
         assert_eq!(sent[1].ask, PrAsk::Conflict);
         assert_eq!(sent[1].vars["base"], "main");
+    }
+
+    struct ReviewRow {
+        asked: Rc<RefCell<Vec<Option<String>>>>,
+        opened: Rc<RefCell<usize>>,
+    }
+
+    impl Render for ReviewRow {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let asked = self.asked.clone();
+            let opened = self.opened.clone();
+            let mut row = pr_row();
+            if let Some(pr) = row.pr.as_mut() {
+                pr.readiness = Some(PrReadiness {
+                    merge_state: MergeState::Clean,
+                    review_decision: Some(ReviewDecision::ReviewRequired),
+                    unresolved_threads: 0,
+                    threads_truncated: false,
+                });
+            }
+            let review = ReviewAsks::Offered(Box::new(ReviewHost {
+                picker: ReviewPicker::Ready(ReviewCandidates {
+                    number: 4661,
+                    default_reviewer: Some("alice".into()),
+                    candidates: vec![ReviewCandidate {
+                        login: "bob".into(),
+                        name: None,
+                        source: ReviewerSource::Suggested,
+                        requested: false,
+                    }],
+                    ..Default::default()
+                }),
+                on_open: Rc::new(move |_, _| *opened.borrow_mut() += 1),
+                request: Rc::new(move |who, _| asked.borrow_mut().push(who)),
+                requested: None,
+                busy: false,
+            }));
+            render_asset_row_opts(
+                &row,
+                0x202020,
+                AssetRowOptions {
+                    review,
+                    ..Default::default()
+                },
+                cx,
+            )
+        }
+    }
+
+    #[gpui::test]
+    fn the_review_chip_opens_a_picker_and_asks_the_one_clicked(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            gpui_component::init(cx);
+            let theme = cx.new(|_| AppTheme::new(ThemeMode::Dark, true));
+            cx.set_global(GlobalTheme(theme));
+            cx.set_global(okena_ui::theme::GlobalThemeProvider(crate::theme::theme));
+        });
+        let asked = Rc::new(RefCell::new(Vec::new()));
+        let opened = Rc::new(RefCell::new(0));
+        let (a, o) = (asked.clone(), opened.clone());
+        let (_, vcx) = cx.add_window_view(move |_, _| ReviewRow {
+            asked: a,
+            opened: o,
+        });
+        vcx.run_until_parked();
+        let chip = vcx
+            .debug_bounds("asset-review-chip")
+            .expect("the review chip");
+        vcx.simulate_click(chip.center(), Modifiers::default());
+        vcx.run_until_parked();
+        assert_eq!(*opened.borrow(), 1, "opening reads the candidates");
+        let bob = vcx
+            .debug_bounds("asset-review-row-1")
+            .expect("bob's line, after Next in rotation");
+        vcx.simulate_click(bob.center(), Modifiers::default());
+        vcx.run_until_parked();
+        assert_eq!(*asked.borrow(), [Some("bob".to_string())]);
     }
 
     #[gpui::test]

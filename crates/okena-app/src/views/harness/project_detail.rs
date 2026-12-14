@@ -45,6 +45,8 @@ pub(crate) struct ProjectsState {
     locate_unsupported: bool,
     /// The selected project's write-up, parsed as Markdown.
     description: MarkdownCache,
+    /// The RUN section: the project's runs and the form that starts one.
+    pub(super) run: super::project_run::RunPane,
 }
 
 /// A change and what the daemon read of it, as a heading or the pane shows it.
@@ -85,6 +87,7 @@ impl HarnessPane {
         self.tasks.selected_project = Some(group.clone());
         self.load_project_detail(group.id.clone(), cx);
         self.request_project_change(&group, cx);
+        self.load_runs(cx);
         cx.notify();
     }
 
@@ -257,6 +260,37 @@ impl HarnessPane {
             .detail
             .as_ref()
             .filter(|d| d.group.id == group.id)
+    }
+
+    /// Where the project's work lives, most telling first: the root of its
+    /// change, the roots its agents' links name, then the agents' own
+    /// checkouts. A run's form picks its repository from these.
+    pub(super) fn run_repo_hints(&self, group: &TaskGroup, cx: &App) -> Vec<String> {
+        let mut hints = Vec::new();
+        let found = self.change_of(group, cx);
+        if let Some(found) = &found {
+            hints.extend(found.root.clone());
+            if let Some(status) = self.tasks.projects.changes.get(&found.change) {
+                hints.extend(status.link.as_ref().and_then(|l| l.root.clone()));
+            }
+        }
+        let tasks = self.project_tasks(group);
+        let workspace = self.workspace.read(cx);
+        let sessions = project_sessions(
+            workspace.projects(),
+            &group.name,
+            group.url.as_deref(),
+            &tasks,
+            found.as_ref().map(|f| f.change.as_str()),
+        );
+        hints.extend(sessions.iter().filter_map(|s| s.link.root.clone()));
+        hints.extend(
+            sessions
+                .iter()
+                .filter_map(|s| workspace.project(&s.project_id).map(|p| p.path.clone())),
+        );
+        hints.retain(|h| !h.is_empty());
+        hints
     }
 
     /// The change `group` carries, from the workspace's links and its tasks.
@@ -493,11 +527,19 @@ impl HarnessPane {
             body = body.child(muted("Loading…".into()));
         }
 
+        let change = spec.as_ref().map(|s| s.found.change.clone());
         body = body.child(self.detail_label("SPEC", cx));
         body = body.child(match spec {
             Some(spec) => self.render_project_spec(&group, spec, cx),
             None => muted("No OpenSpec change linked to this project.".into()).into_any_element(),
         });
+
+        body = body.child(self.detail_label("RUN", cx));
+        body = body.child(self.render_project_run(
+            &group,
+            change,
+            cx,
+        ));
 
         body = body.child(self.detail_label_with_count("AGENTS", Some(sessions.len()), cx));
         if sessions.is_empty() {
@@ -700,6 +742,11 @@ impl HarnessPane {
 
 fn plural(n: usize) -> &'static str {
     if n == 1 { "" } else { "s" }
+}
+
+/// A thin progress bar, `done` of `total`, for the pane's other sections.
+pub(super) fn bar_element(done: usize, total: usize, color: u32, cx: &App) -> AnyElement {
+    bar(done, total, color, cx)
 }
 
 /// A thin progress bar, `done` of `total`.

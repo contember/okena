@@ -15,6 +15,7 @@ use okena_automations::AutomationsConfig;
 use okena_automations::loops::{
     self, AgentFacts, BranchRef, LoopAction, LoopState, NudgeKind, Observed, PrFacts, PrRef,
 };
+use okena_automations::review_request::{self, ReviewFacts};
 use okena_core::agent_activity::AgentActivity;
 use okena_core::agent_loop::{LoopGoal, LoopPhase};
 use okena_core::harness::{AgentAssetKind, AgentState};
@@ -273,6 +274,29 @@ async fn read_pr(pr: &PrRef) -> Result<Option<PrFacts>, String> {
     .map_err(|e| format!("the read panicked: {e}"))?
 }
 
+/// The picker's read of a PR ([`review_request::REVIEW_QUERY`]).
+async fn read_review_facts(url: &str) -> Result<Option<ReviewFacts>, String> {
+    let (owner, name, number) =
+        loops::parse_pr_url(url).ok_or_else(|| format!("not a PR link: {url}"))?;
+    tokio::task::spawn_blocking(move || {
+        let query = format!("query={}", review_request::REVIEW_QUERY);
+        let owner = format!("owner={owner}");
+        let name = format!("name={name}");
+        let number = format!("number={number}");
+        let out = gh::run(
+            &[
+                "api", "graphql", "-f", &query, "-f", &owner, "-f", &name, "-F", &number,
+            ],
+            None,
+        )?;
+        let answer: serde_json::Value =
+            serde_json::from_str(&out).map_err(|e| format!("could not read gh's answer: {e}"))?;
+        Ok(review_request::parse_review_facts(&answer))
+    })
+    .await
+    .map_err(|e| format!("the read panicked: {e}"))?
+}
+
 /// Carry out what the decision said.
 async fn perform(
     engine: &mut Engine,
@@ -443,21 +467,7 @@ impl Engine {
         goal: Option<&str>,
         hint: Option<BranchRef>,
     ) -> Result<serde_json::Value, String> {
-        let (session, name) = {
-            let ws = self.workspace.lock();
-            let p = ws
-                .project(session)
-                .or_else(|| {
-                    ws.projects()
-                        .iter()
-                        .find(|p| p.name.eq_ignore_ascii_case(session))
-                })
-                .ok_or_else(|| format!("no project `{session}`"))?;
-            if !p.is_any_agent_session() {
-                return Err(format!("`{}` is not an agent session", p.name));
-            }
-            (p.id.clone(), p.name.clone())
-        };
+        let (session, name) = self.loop_session(session)?;
         let now = now_secs();
         let Some(goal) = goal else {
             let Some(mut state) = take_running(self, &session) else {
@@ -477,7 +487,53 @@ impl Engine {
             other => LoopGoal::parse(other)
                 .ok_or_else(|| format!("unknown goal `{other}`: reviewed or merged"))?,
         };
-        let state = match take_running(self, &session) {
+        let state = self
+            .start_or_change(config, &session, goal, hint, now)
+            .await;
+        log::info!("[automations] loop on {name}: goal {}", goal.label());
+        put_back(self, state);
+        // Act at once: "Loop until merged" arms auto-merge now, not in a minute.
+        if self.config().enabled {
+            tick_one(self, config, &session).await;
+        }
+        let state = self.state.loops.iter().rfind(|l| l.session == session);
+        Ok(serde_json::json!({
+            "session": session,
+            "looped": true,
+            "goal": goal,
+            "phase": state.map(|s| s.phase),
+            "pr": state.and_then(|s| s.pr.as_ref()).map(|p| p.url.clone()),
+        }))
+    }
+
+    /// The agent session `session` names (id or name): its id and name.
+    fn loop_session(&self, session: &str) -> Result<(String, String), String> {
+        let ws = self.workspace.lock();
+        let p = ws
+            .project(session)
+            .or_else(|| {
+                ws.projects()
+                    .iter()
+                    .find(|p| p.name.eq_ignore_ascii_case(session))
+            })
+            .ok_or_else(|| format!("no project `{session}`"))?;
+        if !p.is_any_agent_session() {
+            return Err(format!("`{}` is not an agent session", p.name));
+        }
+        Ok((p.id.clone(), p.name.clone()))
+    }
+
+    /// `session`'s running loop with its goal changed to `goal`, or a new
+    /// one, taken out of the state for the caller to [`put_back`].
+    async fn start_or_change(
+        &mut self,
+        config: &AutomationsConfig,
+        session: &str,
+        goal: LoopGoal,
+        hint: Option<BranchRef>,
+        now: i64,
+    ) -> LoopState {
+        match take_running(self, session) {
             Some(mut state) => {
                 let actions = loops::set_goal(&mut state, goal);
                 perform(self, config, &mut state, actions, None).await;
@@ -492,25 +548,137 @@ impl Engine {
                     .iter()
                     .rposition(|l| l.session == session)
                     .map(|at| self.state.loops.remove(at));
-                let mut state = LoopState::new(&session, goal, now);
+                let mut state = LoopState::new(session, goal, now);
                 state.hint = hint.or_else(|| previous.as_ref().and_then(|p| p.hint.clone()));
                 state.pr = previous.and_then(|p| p.pr);
                 state
             }
-        };
-        log::info!("[automations] loop on {name}: goal {}", goal.label());
-        put_back(self, state);
-        // Act at once: "Merge it" arms auto-merge now, not in a minute.
-        if self.config().enabled {
-            tick_one(self, config, &session).await;
         }
+    }
+
+    /// Who could review the PR at `pr_url`, best first, for the picker on
+    /// session `session`'s card. One `gh api graphql` read.
+    pub async fn review_candidates(
+        &self,
+        config: &AutomationsConfig,
+        session: &str,
+        pr_url: &str,
+    ) -> Result<serde_json::Value, String> {
+        self.loop_session(session)?;
+        let facts = read_review_facts(pr_url)
+            .await?
+            .ok_or_else(|| format!("no pull request at {pr_url}"))?;
+        let picker = review_request::picker(
+            &facts,
+            &config.loops,
+            config.enabled,
+            self.state.reviewer_rotation,
+        );
+        serde_json::to_value(picker).map_err(|e| e.to_string())
+    }
+
+    /// Get the PR at `pr_url` reviewed and carried to merge: mark a draft
+    /// ready, ask `reviewer` (or the default, [`review_request::choose`]),
+    /// raise `session`'s loop to `merged` following that reviewer, and tell
+    /// its agent with the `loop-review-requested` partial.
+    pub async fn request_review(
+        &mut self,
+        config: &AutomationsConfig,
+        session: &str,
+        pr_url: &str,
+        reviewer: Option<&str>,
+    ) -> Result<serde_json::Value, String> {
+        if let Some(why) = review_request::unavailable(config.enabled, &config.loops) {
+            return Err(why);
+        }
+        let (session, name) = self.loop_session(session)?;
+        let facts = read_review_facts(pr_url)
+            .await?
+            .ok_or_else(|| format!("no pull request at {pr_url}"))?;
+        let choice = review_request::choose(
+            &facts,
+            &config.loops.merge.reviewers,
+            self.state.reviewer_rotation,
+            reviewer,
+        )?;
+        let url = if facts.url.is_empty() {
+            pr_url.to_string()
+        } else {
+            facts.url.clone()
+        };
+        let login = choice.login.clone();
+
+        // A draft asks nobody: the click says it is ready for review.
+        if choice.mark_ready {
+            run_gh(&["pr", "ready", &url]).await.map_err(|e| {
+                format!("could not mark PR #{} ready for review: {e}", facts.number)
+            })?;
+        }
+        if choice.request {
+            run_gh(&["pr", "edit", &url, "--add-reviewer", &login])
+                .await
+                .map_err(|e| format!("could not ask @{login} to review: {e}"))?;
+            if choice.advance_rotation {
+                self.state.reviewer_rotation = self.state.reviewer_rotation.wrapping_add(1);
+            }
+        }
+
+        let now = now_secs();
+        let mut state = self
+            .start_or_change(config, &session, LoopGoal::Merged, None, now)
+            .await;
+        if state.pr.as_ref().is_none_or(|p| p.url != url) {
+            let repo_path = self
+                .workspace
+                .lock()
+                .project(&session)
+                .map(|p| p.path.clone())
+                .unwrap_or_default();
+            state.pr = Some(PrRef {
+                repo_path,
+                number: facts.number,
+                url: url.clone(),
+            });
+        }
+        let actions = loops::adopt_reviewer(&mut state, &login, now);
+        perform(self, config, &mut state, actions, None).await;
+        log::info!(
+            "[automations] loop on {name}: review of PR #{} requested from @{login}, goal merged",
+            facts.number
+        );
+        put_back(self, state);
+
+        // Tell the agent before the loop's first look, so a nudge about the
+        // same PR comes after it.
+        let vars = Vars::from([
+            ("reviewer", login.clone()),
+            ("pr", format!("PR #{}", facts.number)),
+            ("url", url.clone()),
+        ]);
+        let text = self.render_text("{>loop-review-requested}", &vars);
+        let told = self
+            .action(serde_json::json!({
+                "action": "agent_send_instruction",
+                "project_id": session,
+                "text": text,
+            }))
+            .await;
+        if let Err(e) = &told {
+            // A stopped agent: the loop still runs, and nudges it once it is
+            // back at its prompt.
+            log::info!("[automations] loop on {name}: agent not told of the review: {e}");
+        }
+
+        // Act at once: auto-merge armed now, not in a minute.
+        tick_one(self, config, &session).await;
         let state = self.state.loops.iter().rfind(|l| l.session == session);
         Ok(serde_json::json!({
             "session": session,
-            "looped": true,
-            "goal": goal,
-            "phase": state.map(|s| s.phase),
-            "pr": state.and_then(|s| s.pr.as_ref()).map(|p| p.url.clone()),
+            "reviewer": login,
+            "requested": choice.request,
+            "ready": choice.mark_ready,
+            "told_agent": told.is_ok(),
+            "loop": state.map(|s| s.summary(&config.loops)),
         }))
     }
 

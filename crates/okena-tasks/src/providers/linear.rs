@@ -13,7 +13,7 @@ use crate::provider::{
     task_branch_name,
 };
 use okena_core::tasks::{
-    GroupAxis, GroupMilestone, Task, TaskGroup, TaskGroupDetail, TaskId, TaskKind, TaskState,
+    GroupAxis, GroupMilestone, Task, TaskBlocker, TaskGroup, TaskGroupDetail, TaskId, TaskKind, TaskState,
 };
 use okena_transport::http::{self, HttpError, HttpRequest};
 use std::time::Duration;
@@ -134,6 +134,7 @@ mutation CreateIssue(
   $description: String
   $parentId: String
   $labelIds: [String!]
+  $projectId: String
 ) {
   issueCreate(
     input: {
@@ -142,6 +143,7 @@ mutation CreateIssue(
       description: $description
       parentId: $parentId
       labelIds: $labelIds
+      projectId: $projectId
     }
   ) {
     success
@@ -284,6 +286,67 @@ query ProjectDetail($id: String!, $first: Int!) {
 
 /// Linear's page size cap: a project's issues are read in one answer.
 const PROJECT_DETAIL_ISSUES: u32 = 250;
+
+/// Who blocks each issue of a project: every issue's inverse relations,
+/// open or closed. A `blocks` relation pointing at an issue is a blocker of
+/// it; Linear keeps "blocked by" only as the inverse of "blocks".
+const QUERY_PROJECT_BLOCKERS: &str = r#"
+query ProjectBlockers($id: ID!, $first: Int!) {
+  issues(first: $first, filter: { project: { id: { eq: $id } } }) {
+    nodes {
+      id
+      inverseRelations(first: 20) {
+        nodes { type issue { id identifier state { type } } }
+      }
+    }
+  }
+}
+"#;
+
+/// The blockers in a `ProjectBlockers` answer.
+fn parse_blockers(data: &serde_json::Value) -> Vec<TaskBlocker> {
+    let mut out = Vec::new();
+    let nodes = data
+        .get("issues")
+        .and_then(|i| i.get("nodes"))
+        .and_then(|n| n.as_array());
+    for node in nodes.into_iter().flatten() {
+        let Some(task) = node.get("id").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        let relations = node
+            .get("inverseRelations")
+            .and_then(|r| r.get("nodes"))
+            .and_then(|n| n.as_array());
+        for relation in relations.into_iter().flatten() {
+            if relation.get("type").and_then(|t| t.as_str()) != Some("blocks") {
+                continue;
+            }
+            let Some(issue) = relation.get("issue") else {
+                continue;
+            };
+            let Some(blocker) = issue.get("id").and_then(|v| v.as_str()) else {
+                continue;
+            };
+            let state = issue
+                .get("state")
+                .and_then(|s| s.get("type"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            out.push(TaskBlocker {
+                task: task.to_string(),
+                blocker: blocker.to_string(),
+                blocker_key: issue
+                    .get("identifier")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or(blocker)
+                    .to_string(),
+                blocker_state: map_state(state),
+            });
+        }
+    }
+    out
+}
 
 /// Issues matching `$filter` (see `labeled_filter`).
 const QUERY_LABELED: &str = concat!(
@@ -1002,6 +1065,7 @@ impl TaskProvider for LinearProvider {
                 "description": draft.description,
                 "parentId": parent_id,
                 "labelIds": label_ids,
+                "projectId": draft.group_id,
             }),
         )?;
 
@@ -1320,6 +1384,27 @@ impl TaskProvider for LinearProvider {
                 provider: PROVIDER_ID,
                 message: format!("could not read project {group_id}"),
             })
+    }
+
+    fn group_blockers(&self, axis: &GroupAxis, group_id: &str) -> Result<Vec<TaskBlocker>, TaskError> {
+        if axis != &GroupAxis::Project {
+            return Err(TaskError::Unsupported {
+                provider: PROVIDER_ID,
+                what: "reading blockers of anything but a project",
+            });
+        }
+        let data = self.graphql(
+            "linear.project_blockers",
+            QUERY_PROJECT_BLOCKERS,
+            serde_json::json!({ "id": group_id, "first": PROJECT_DETAIL_ISSUES }),
+        )?;
+        if data.get("issues").and_then(|i| i.get("nodes")).is_none() {
+            return Err(TaskError::Protocol {
+                provider: PROVIDER_ID,
+                message: format!("could not read the blockers of project {group_id}"),
+            });
+        }
+        Ok(parse_blockers(&data))
     }
 
     fn get_tasks(&self, ids: &[TaskId]) -> Result<Vec<Task>, TaskError> {
@@ -1751,6 +1836,17 @@ mod mock_tests {
                     "id": "p1", "name": "Export",
                     "issues": { "nodes": [issue_node()], "pageInfo": { "hasNextPage": false } },
                 } } }),
+                "ProjectBlockers" => json!({ "data": { "issues": { "nodes": [
+                    { "id": "i-2", "inverseRelations": { "nodes": [
+                        { "type": "blocks", "issue": { "id": "i-1", "identifier": "ENG-1",
+                          "state": { "type": "started" } } },
+                        { "type": "related", "issue": { "id": "i-3", "identifier": "ENG-3",
+                          "state": { "type": "unstarted" } } },
+                        { "type": "blocks", "issue": { "id": "x-9", "identifier": "OPS-9",
+                          "state": { "type": "completed" } } },
+                    ] } },
+                    { "id": "i-1", "inverseRelations": { "nodes": [] } },
+                ] } } }),
                 "CreateIssue" => {
                     json!({ "data": { "issueCreate": { "success": true, "issue": issue_node() } } })
                 }
@@ -1838,11 +1934,13 @@ mod mock_tests {
             .create_task(&TaskDraft {
                 title: "Split payments".into(),
                 parent_external_id: Some("QBL-9".into()),
+                group_id: Some("p1".into()),
                 ..Default::default()
             })
             .expect("creates");
         let vars = variables(&sent, "CreateIssue");
         assert_eq!(vars["parentId"], UUID);
+        assert_eq!(vars["projectId"], "p1");
         assert_eq!(vars["teamId"], "team-1");
     }
 
@@ -1871,6 +1969,39 @@ mod mock_tests {
         let log = sent.lock().map(|s| s.clone()).unwrap_or_default();
         assert_eq!(log.len(), 1, "{log:?}");
         assert_eq!(log[0].0, "ProjectDetail");
+        assert_eq!(log[0].1["id"], json!("p1"));
+    }
+
+    #[test]
+    fn a_projects_blockers_are_read_in_one_request() {
+        let _net = NET.lock().unwrap_or_else(|e| e.into_inner());
+        let sent = Sent::default();
+        let _mock = linear_api(sent.clone());
+
+        let blockers = provider()
+            .group_blockers(&GroupAxis::Project, "p1")
+            .expect("reads");
+        // Only `blocks`; a blocker outside the project keeps its key and state.
+        assert_eq!(
+            blockers,
+            vec![
+                TaskBlocker {
+                    task: "i-2".into(),
+                    blocker: "i-1".into(),
+                    blocker_key: "ENG-1".into(),
+                    blocker_state: TaskState::InProgress,
+                },
+                TaskBlocker {
+                    task: "i-2".into(),
+                    blocker: "x-9".into(),
+                    blocker_key: "OPS-9".into(),
+                    blocker_state: TaskState::Done,
+                },
+            ]
+        );
+        let log = sent.lock().map(|s| s.clone()).unwrap_or_default();
+        assert_eq!(log.len(), 1, "{log:?}");
+        assert_eq!(log[0].0, "ProjectBlockers");
         assert_eq!(log[0].1["id"], json!("p1"));
     }
 

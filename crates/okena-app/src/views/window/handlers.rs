@@ -221,10 +221,82 @@ impl WindowView {
         let studio = cx.new(|cx| {
             crate::views::agent_studio::AgentStudio::new(centre, ctx, show_empty, cx)
         });
+        self.host_studio(studio, cx);
+    }
+
+    /// Open the project studio on `centre`, read from the machine the
+    /// project's run is on.
+    pub(super) fn open_project_studio(
+        &mut self,
+        connection_id: Option<String>,
+        centre: okena_core::project_studio::StudioCentre,
+        cx: &mut Context<Self>,
+    ) {
+        let client = match connection_id.as_deref() {
+            Some(connection)
+                if connection != okena_transport::client::LOCAL_DAEMON_CONNECTION_ID =>
+            {
+                okena_workspace::extensions_state::extensions_entity(cx)
+                    .and_then(|e| e.read(cx).client(connection))
+                    .ok_or_else(|| format!("{connection} is not connected"))
+            }
+            _ => self.local_daemon_action_client(cx),
+        };
+        let client = match client {
+            Ok(client) => client,
+            Err(e) => {
+                crate::views::panels::toast::ToastManager::error(
+                    format!("Could not open the studio: {e}"),
+                    cx,
+                );
+                return;
+            }
+        };
+        let ctx = crate::views::agent_session::InfoPanelContext {
+            client,
+            request_broker: self.request_broker.clone(),
+            workspace: self.workspace.clone(),
+            focus_manager: self.focus_manager.clone(),
+            window_id: self.window_id,
+            terminals: self.terminals.clone(),
+            remote_manager: self.remote_manager.clone(),
+        };
+        let show_empty = self.studio_show_empty;
+        let studio = cx.new(|cx| {
+            crate::views::agent_studio::AgentStudio::for_project(centre, ctx, show_empty, cx)
+        });
+        self.host_studio(studio, cx);
+    }
+
+    /// Show `studio` over the main area, and drop it when it closes.
+    fn host_studio(
+        &mut self,
+        studio: Entity<crate::views::agent_studio::AgentStudio>,
+        cx: &mut Context<Self>,
+    ) {
         cx.subscribe(
             &studio,
             |this, studio, event: &crate::views::agent_studio::AgentStudioEvent, cx| match event {
                 crate::views::agent_studio::AgentStudioEvent::Close => {
+                    if this.agent_studio.as_ref() == Some(&studio) {
+                        // Leave on the session the studio was showing. A
+                        // project studio has none: stay where it was opened.
+                        let centre = studio.read(cx).project_id().to_string();
+                        this.agent_studio = None;
+                        if !centre.is_empty() {
+                            this.studio_seen_focus = Some(centre.clone());
+                            crate::views::components::project_nav::focus_project(
+                                &this.workspace,
+                                &this.focus_manager,
+                                this.window_id,
+                                &centre,
+                                cx,
+                            );
+                        }
+                        cx.notify();
+                    }
+                }
+                crate::views::agent_studio::AgentStudioEvent::Left => {
                     if this.agent_studio.as_ref() == Some(&studio) {
                         this.agent_studio = None;
                         cx.notify();
@@ -236,6 +308,7 @@ impl WindowView {
             },
         )
         .detach();
+        self.studio_seen_focus = self.focus_manager.read(cx).focused_project_id().cloned();
         self.agent_studio = Some(studio);
         self.focus_agent_studio = true;
         cx.notify();
@@ -1960,6 +2033,10 @@ impl WindowView {
                     project_id,
                     for_change,
                 } => self.open_agent_studio(project_id, for_change, cx),
+                OverlayRequest::ProjectStudio {
+                    connection_id,
+                    centre,
+                } => self.open_project_studio(connection_id, centre, cx),
                 OverlayRequest::NewAgentDialog(prefill) => {
                     let client = match prefill.connection_id.as_deref() {
                         Some(connection) if connection != okena_transport::client::LOCAL_DAEMON_CONNECTION_ID => {

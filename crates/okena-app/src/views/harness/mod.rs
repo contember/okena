@@ -22,6 +22,7 @@ mod library_view;
 mod markdown;
 mod new_task_form;
 mod project_detail;
+mod project_run;
 mod roots_page;
 mod sections;
 mod spec_task;

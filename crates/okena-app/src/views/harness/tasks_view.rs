@@ -3145,6 +3145,15 @@ impl HarnessPane {
                     // Pushed to the right edge: these act on the task as a
                     // whole, not on the chips beside them.
                     .child(div().flex_1().min_w_0())
+                    .children(task.group(&GroupAxis::Project).cloned().map(|group| {
+                        self.link_button(
+                            format!("task-studio-{}", task.id.external_id),
+                            "icons/network.svg",
+                            "Open its project's studio",
+                            move |this, _, _window, cx| this.open_project_studio(&group, cx),
+                            cx,
+                        )
+                    }))
                     .child({
                         let url = task.url.clone();
                         self.link_button(

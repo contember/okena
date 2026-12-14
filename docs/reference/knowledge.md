@@ -430,6 +430,7 @@ an override of your own stays where you put it and simply stops applying.
 | `loop-conflict`, `loop-behind` | A loop telling its agent the branch conflicts with, or must catch up with, its base | `pr`, `number`, `url`, `base` |
 | `loop-not-done` | A loop answering an agent that reported done before the goal holds | `pr`, `number`, `url`, `goal`, `missing` |
 | `loop-stalled` | A loop nudging an agent idle with its goal unmet | `pr`, `number`, `url`, `goal`, `missing`, `minutes` |
+| `project-verify` | QA at the end of a [project run](automations.md#project-runs): the Verify ticket's agent tests the base branch with a test environment and the `okena_test_*` tools, files a fix ticket under the Verify ticket for each failure, and records a verdict. Sent within `task-start` as its note. `tickets` lists what the run built; `previous` is the last round's failures, else empty | `project`, `url`, `project_id`, `change`, `key`, `title`, `tickets`, `round`, `previous` |
 | `machine-setup` | The agent that finishes setting up a machine okena [joined over SSH](remote.md) | `machine`, `destination`, `probe`, `repos` |
 | `orchestrator` | This machine's [orchestrator](automations.md#orchestrator), the one session that sees and steers the others. `mode` is `observe`, `nudge` or `act` and `mode_rule` says what it allows; `projects` here is every project on the machine that is not a worktree, one `- name: path` line each, not a block | `machine`, `mode`, `mode_rule`, `projects`, `summary`, `context` |
 
@@ -480,6 +481,12 @@ the partial it picks.
 | `context-more` | The launch context past the brief's 4 KB budget, by title (`{list}`), with the lookup tools |
 | `automation-append` | What a job's open session is told when its trigger fires again, unless the job sets `append_prompt` |
 | `loop-remind-reviewer` | The comment a [merge loop](automations.md#loops) leaves on a PR whose reviewer has not reviewed it after `remind_minutes`: `{reviewer}`, `{pr}`, `{url}` |
+| `loop-review-requested` | What a looped agent is told when a person gets its PR reviewed from the `review required` chip ([loops](automations.md#loops)): `{reviewer}`, `{pr}`, `{url}` |
+| `project-run-note` | What every worker a [project run](automations.md#project-runs) starts is told beside its ticket's brief: `{project}`, `{change}` (the `project-run-change` clause or empty), `{goal}`, `{notes}` |
+| `project-run-change` | The project's OpenSpec change, as a clause after its name: `{change}` |
+| `project-run-notes` | Heading over the notes a person added to the run (`{list}`) |
+| `project-verify-previous` | The steps the last QA round failed at, for the next round (`{list}`) |
+| `project-verify-again` | What the QA agent is told when its round's fixes are done: `{fixes}`, `{round}`, `{key}` |
 | `orchestrator-wake` | What a session gets when the wake it set with `okena_wake_me` comes due ([orchestrator](automations.md#orchestrator)): `{reason}`, `{minutes}` since it was set |
 
 Some variables are still assembled by okena, because they are lists or

@@ -40,6 +40,7 @@ pub const fn file(flow: Flow) -> &'static str {
         Flow::SpecDetect => include_str!("templates/briefs/spec-detect.md"),
         Flow::SessionToSpec => include_str!("templates/briefs/session-to-spec.md"),
         Flow::SessionToTask => include_str!("templates/briefs/session-to-task.md"),
+        Flow::ProjectVerify => include_str!("templates/briefs/project-verify.md"),
     }
 }
 
@@ -159,8 +160,32 @@ pub const PARTIALS: &[(&str, &str)] = &[
         include_str!("templates/partials/loop-remind-reviewer.md"),
     ),
     (
+        "loop-review-requested",
+        include_str!("templates/partials/loop-review-requested.md"),
+    ),
+    (
         "orchestrator-wake",
         include_str!("templates/partials/orchestrator-wake.md"),
+    ),
+    (
+        "project-run-change",
+        include_str!("templates/partials/project-run-change.md"),
+    ),
+    (
+        "project-verify-previous",
+        include_str!("templates/partials/project-verify-previous.md"),
+    ),
+    (
+        "project-run-note",
+        include_str!("templates/partials/project-run-note.md"),
+    ),
+    (
+        "project-run-notes",
+        include_str!("templates/partials/project-run-notes.md"),
+    ),
+    (
+        "project-verify-again",
+        include_str!("templates/partials/project-verify-again.md"),
     ),
     (
         "spec-sources",

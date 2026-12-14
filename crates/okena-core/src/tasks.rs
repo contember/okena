@@ -385,6 +385,22 @@ impl Task {
     }
 }
 
+/// One "blocked by" relation inside a group: `task` cannot start until
+/// `blocker` is finished. The blocker may sit outside the group, so its key
+/// and state come along rather than being looked up among the group's tasks.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskBlocker {
+    /// The blocked task's provider id.
+    pub task: String,
+    /// The blocking task's provider id.
+    pub blocker: String,
+    /// The blocking task's display key (`ENG-12`).
+    #[serde(default)]
+    pub blocker_key: String,
+    /// The blocking task's state when read.
+    pub blocker_state: TaskState,
+}
+
 /// One group in full — a Linear project, say: what the Tasks view shows when
 /// the group's own heading is selected rather than one of its tasks.
 ///

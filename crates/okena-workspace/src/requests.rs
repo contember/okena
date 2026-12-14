@@ -206,6 +206,13 @@ pub enum OverlayRequest {
         project_id: String,
         for_change: bool,
     },
+    /// The project studio: a Linear project and its project run on the
+    /// studio's canvas, read from the machine `connection_id` names (`None`:
+    /// this machine's daemon).
+    ProjectStudio {
+        connection_id: Option<String>,
+        centre: okena_core::project_studio::StudioCentre,
+    },
     /// Offer to remove a worktree, through the close-worktree dialog.
     CloseWorktree {
         project_id: String,

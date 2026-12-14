@@ -259,10 +259,14 @@ pub enum NodeKind {
     Tests,
     TestEnv,
     Resource,
+    /// A project run, in the middle of a project's studio.
+    Run,
+    /// An agent a project run started on one of its tickets.
+    Worker,
 }
 
 impl NodeKind {
-    pub const ALL: [NodeKind; 15] = [
+    pub const ALL: [NodeKind; 17] = [
         NodeKind::Agent,
         NodeKind::Attention,
         NodeKind::SubAgent,
@@ -278,6 +282,8 @@ impl NodeKind {
         NodeKind::Tests,
         NodeKind::TestEnv,
         NodeKind::Resource,
+        NodeKind::Run,
+        NodeKind::Worker,
     ];
 
     pub const fn label(self) -> &'static str {
@@ -297,6 +303,8 @@ impl NodeKind {
             NodeKind::Tests => "Tests",
             NodeKind::TestEnv => "Test environments",
             NodeKind::Resource => "Resources",
+            NodeKind::Run => "Project run",
+            NodeKind::Worker => "Workers",
         }
     }
 
@@ -318,12 +326,19 @@ impl NodeKind {
             NodeKind::Tests => "TESTS",
             NodeKind::TestEnv => "TEST ENVIRONMENT",
             NodeKind::Resource => "RESOURCES",
+            NodeKind::Run => "PROJECT RUN",
+            NodeKind::Worker => "WORKER",
         }
     }
 
     /// Whether a filter can hide it. The agent and what needs you always show.
     pub const fn hideable(self) -> bool {
-        !matches!(self, NodeKind::Agent | NodeKind::Attention)
+        !matches!(self, NodeKind::Agent | NodeKind::Attention | NodeKind::Run)
+    }
+
+    /// The card in the middle, drawn larger: the agent, or a project's run.
+    pub const fn is_hero(self) -> bool {
+        matches!(self, NodeKind::Agent | NodeKind::Run)
     }
 
     /// The lane it sits in: negative left of the agent (why it exists),
@@ -332,7 +347,12 @@ impl NodeKind {
         match self {
             NodeKind::Spec | NodeKind::Wireframe => -2,
             NodeKind::Project | NodeKind::Worktree | NodeKind::Task => -1,
-            NodeKind::Agent | NodeKind::Attention | NodeKind::SubAgent | NodeKind::Peer => 0,
+            NodeKind::Agent
+            | NodeKind::Attention
+            | NodeKind::SubAgent
+            | NodeKind::Peer
+            | NodeKind::Run
+            | NodeKind::Worker => 0,
             NodeKind::PullRequest | NodeKind::TestEnv | NodeKind::Resource => 1,
             NodeKind::Checks | NodeKind::Loop | NodeKind::Tests => 2,
         }
@@ -394,6 +414,12 @@ pub enum StudioAction {
     Send(String),
     /// Open or shut a card's folded list, by card id.
     Toggle(String),
+    /// Steer the project run the studio is on.
+    Run(crate::project_run::RunControl),
+    /// Let the person type a note every later worker of the run is told.
+    RunNote,
+    /// Let the person type a message to the agent on this ticket (by key).
+    RunMessage(String),
 }
 
 /// One line on a card.
@@ -475,7 +501,7 @@ pub struct StudioNode {
 }
 
 impl StudioNode {
-    fn new(id: impl Into<String>, kind: NodeKind, title: impl Into<String>) -> Self {
+    pub(crate) fn new(id: impl Into<String>, kind: NodeKind, title: impl Into<String>) -> Self {
         Self {
             id: id.into(),
             kind,
@@ -495,7 +521,7 @@ impl StudioNode {
         }
     }
 
-    fn placeholder(kind: NodeKind, note: &str) -> Self {
+    pub(crate) fn placeholder(kind: NodeKind, note: &str) -> Self {
         let mut node = Self::new(format!("empty:{kind:?}"), kind, kind.label());
         node.rows.push(NodeRow::new(note).tall());
         node.empty = true;
@@ -595,7 +621,7 @@ impl StudioGraph {
 /// The agent's id in every graph.
 pub const AGENT: &str = "agent";
 
-fn activity_tone(a: AgentActivity) -> Tone {
+pub(crate) fn activity_tone(a: AgentActivity) -> Tone {
     match a {
         AgentActivity::Working => Tone::Live,
         AgentActivity::Stopped => Tone::Muted,
@@ -607,7 +633,7 @@ fn activity_tone(a: AgentActivity) -> Tone {
     }
 }
 
-fn task_tone(state: TaskState) -> Tone {
+pub(crate) fn task_tone(state: TaskState) -> Tone {
     match state {
         TaskState::Done => Tone::Good,
         TaskState::Canceled => Tone::Muted,
@@ -617,7 +643,7 @@ fn task_tone(state: TaskState) -> Tone {
     }
 }
 
-fn ci_tone(status: &CiStatus) -> Tone {
+pub(crate) fn ci_tone(status: &CiStatus) -> Tone {
     match status {
         CiStatus::Success => Tone::Good,
         CiStatus::Failure => Tone::Bad,
@@ -625,7 +651,7 @@ fn ci_tone(status: &CiStatus) -> Tone {
     }
 }
 
-fn step_tone(state: VerificationStepState) -> Tone {
+pub(crate) fn step_tone(state: VerificationStepState) -> Tone {
     match state {
         VerificationStepState::Pending | VerificationStepState::Skipped => Tone::Muted,
         VerificationStepState::Running => Tone::Live,
@@ -637,7 +663,7 @@ fn step_tone(state: VerificationStepState) -> Tone {
 /// Most rows a list card shows before it says how many more there are.
 pub const MAX_ROWS: usize = 8;
 
-fn cap_rows(rows: &mut Vec<NodeRow>) {
+pub(crate) fn cap_rows(rows: &mut Vec<NodeRow>) {
     if rows.len() > MAX_ROWS {
         let more = rows.len() - (MAX_ROWS - 1);
         rows.truncate(MAX_ROWS - 1);
@@ -1787,7 +1813,7 @@ pub const MIN_FIT_ZOOM: f32 = 0.7;
 
 /// How tall one of `node`'s rows is.
 pub fn row_height(node: &StudioNode, row: &NodeRow) -> f32 {
-    let base = if node.kind == NodeKind::Agent {
+    let base = if node.kind.is_hero() {
         AGENT_ROW_HEIGHT
     } else if node.compact {
         DENSE_ROW_HEIGHT
@@ -1799,7 +1825,7 @@ pub fn row_height(node: &StudioNode, row: &NodeRow) -> f32 {
 
 /// The height of `node`'s header.
 pub fn header_height(node: &StudioNode) -> f32 {
-    if node.kind == NodeKind::Agent {
+    if node.kind.is_hero() {
         AGENT_HEADER_HEIGHT
     } else {
         HEADER_HEIGHT
@@ -1808,7 +1834,7 @@ pub fn header_height(node: &StudioNode) -> f32 {
 
 /// How big a card is.
 pub fn node_size(node: &StudioNode) -> (f32, f32) {
-    let w = if node.kind == NodeKind::Agent {
+    let w = if node.kind.is_hero() {
         AGENT_WIDTH
     } else {
         CARD_WIDTH
@@ -2169,7 +2195,7 @@ pub fn fit_view(
         graph
             .nodes
             .iter()
-            .filter(|n| matches!(n.kind, NodeKind::Agent | NodeKind::Attention))
+            .filter(|n| n.kind.is_hero() || n.kind == NodeKind::Attention)
             .filter_map(rect),
     )
     .unwrap_or(content);
@@ -2528,6 +2554,7 @@ mod tests {
             waiting_on: Some("agent".into()),
             detail: None,
             pr_url: None,
+            reviewer: None,
         });
         let g = assemble(&i);
         assert!(g.attention().is_empty());

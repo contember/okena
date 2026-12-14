@@ -147,6 +147,7 @@ impl LoopState {
             },
             detail: Some(self.detail.clone()).filter(|d| !d.is_empty()),
             pr_url: self.pr.as_ref().map(|p| p.url.clone()),
+            reviewer: self.reviewer.clone(),
         }
     }
 }
@@ -459,15 +460,9 @@ fn reviewer_ladder(
             if merge.wait_for_ci_before_review && !ci_ready {
                 return;
             }
-            let candidates: Vec<&String> = merge
-                .reviewers
-                .iter()
-                .filter(|r| !r.trim().is_empty() && !r.eq_ignore_ascii_case(&pr.author))
-                .collect();
-            if candidates.is_empty() {
+            let Some(login) = next_in_rotation(&merge.reviewers, &pr.author, *rotation) else {
                 return;
-            }
-            let login = candidates[*rotation % candidates.len()].clone();
+            };
             *rotation = rotation.wrapping_add(1);
             out.push(LoopAction::RequestReviewer(login.clone()));
             state.reviewer = Some(login);
@@ -499,6 +494,35 @@ fn reviewer_ladder(
         }
         (Some(_), None) => state.review_requested_at = Some(now),
     }
+}
+
+/// The login the shared rotation asks next for a PR by `author`: the
+/// configured reviewers, blanks and the author left out, taken in turn by
+/// `rotation`. `None` when nobody is left. Advancing `rotation` is the
+/// caller's, once it has asked.
+pub fn next_in_rotation(reviewers: &[String], author: &str, rotation: usize) -> Option<String> {
+    let candidates: Vec<&String> = reviewers
+        .iter()
+        .filter(|r| !r.trim().is_empty() && !r.eq_ignore_ascii_case(author))
+        .collect();
+    if candidates.is_empty() {
+        return None;
+    }
+    Some(candidates[rotation % candidates.len()].trim().to_string())
+}
+
+/// A review a person asked for by hand ([`crate::review_request`]): the loop
+/// is raised to `merged` and follows `login` from now, so the rotation asks
+/// nobody else and reminders count from now. Returns what raising the goal
+/// takes (nothing: only leaving `merged` disarms).
+pub fn adopt_reviewer(state: &mut LoopState, login: &str, now: i64) -> Vec<LoopAction> {
+    let out = set_goal(state, LoopGoal::Merged);
+    state.reviewer = Some(login.to_string());
+    state.review_requested_at = Some(now);
+    state.reminded = false;
+    state.escalated = false;
+    state.detail = format!("review requested from @{login}");
+    out
 }
 
 /// At most one nudge, the most blocking new fact first, and only to an idle
@@ -1472,5 +1496,46 @@ mod tests {
         let json = serde_json::to_string(&t.state).unwrap();
         let back: LoopState = serde_json::from_str(&json).unwrap();
         assert_eq!(back, t.state);
+    }
+
+    #[test]
+    fn the_rotation_skips_blanks_and_the_author() {
+        let list = vec![
+            "alice".to_string(),
+            " ".into(),
+            "Bob".into(),
+            "carol".into(),
+        ];
+        assert_eq!(next_in_rotation(&list, "bob", 0).as_deref(), Some("alice"));
+        assert_eq!(next_in_rotation(&list, "bob", 1).as_deref(), Some("carol"));
+        assert_eq!(next_in_rotation(&list, "bob", 2).as_deref(), Some("alice"));
+        assert_eq!(next_in_rotation(&["bob".into()], "bob", 0), None);
+        assert_eq!(next_in_rotation(&[], "bob", 0), None);
+    }
+
+    #[test]
+    fn an_adopted_reviewer_is_followed_not_rotated_past() {
+        let mut t = Timeline::new(LoopGoal::Reviewed);
+        let mut p = pr();
+        t.tick(idle(), Some(&p));
+        assert!(adopt_reviewer(&mut t.state, "carol", t.now).is_empty());
+        assert_eq!(t.state.goal, LoopGoal::Merged);
+        assert_eq!(
+            t.state.summary(&t.config).reviewer.as_deref(),
+            Some("carol")
+        );
+        green(&mut p);
+        p.requested_reviewers = vec!["carol".into()];
+        let mut seen = Vec::new();
+        for _ in 0..300 {
+            seen.extend(t.tick(idle(), Some(&p)).into_iter().filter(|a| {
+                matches!(
+                    a,
+                    LoopAction::RemindReviewer(_) | LoopAction::RequestReviewer(_)
+                )
+            }));
+        }
+        assert_eq!(seen, [LoopAction::RemindReviewer("carol".into())]);
+        assert_eq!(t.rotation, 0, "the rotation was not used");
     }
 }

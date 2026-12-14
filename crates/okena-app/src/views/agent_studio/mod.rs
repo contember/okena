@@ -9,6 +9,13 @@
 //! session's own client, so a devbox session's studio reads the devbox. Read
 //! again every few seconds while open, like the projects canvas.
 //!
+//! Centred on a Linear project instead (`OverlayRequest::ProjectStudio`), it
+//! is the project studio: the project's run in the middle, each ticket with
+//! its agent and PR, and QA, from `okena_core::project_studio` over the run
+//! the machine reports (`ProjectRunStatus`) — or, with no run, the project's
+//! tickets (`TaskGroupDetail`). Its controls steer the run
+//! (`ProjectRunControl`).
+//!
 //! Hosted by the window over its main area (`OverlayRequest::AgentStudio`);
 //! it says when it wants to close with [`AgentStudioEvent::Close`].
 //! See `docs/reference/agent-studio.md`.
@@ -21,6 +28,8 @@ use crate::views::canvas_kit::{Drag, DragEnd, View};
 use gpui::*;
 use okena_core::agent_studio::{NodeKind, StudioAction, StudioFacts, StudioGraph};
 use okena_core::api::ActionRequest;
+use okena_core::project_run::{ProjectRun, RunControl, RunTicket};
+use okena_core::project_studio::{ProjectStudioInput, StudioCentre};
 use okena_core::tasks::Task;
 use okena_ui::simple_input::SimpleInputState;
 use std::cell::RefCell;
@@ -38,8 +47,12 @@ const TICKETS_STALE_AFTER: Duration = crate::views::known_tasks::STATE_STALE_AFT
 const TICKET_PROVIDER: &str = "linear";
 
 pub enum AgentStudioEvent {
-    /// The person closed the studio, or acted somewhere it covers.
+    /// The person closed the studio: the window focuses the session it was
+    /// centred on.
     Close,
+    /// A card focused a session or project itself; close without moving the
+    /// focus again.
+    Left,
     /// The person turned the empty-state cards on or off: the window keeps
     /// it for the next studio it opens.
     ShowEmpty(bool),
@@ -56,12 +69,46 @@ struct WireframeImage {
     failed: bool,
 }
 
+/// What the studio is centred on.
+#[derive(Clone, Debug, PartialEq)]
+enum Centre {
+    /// An agent session (client project id).
+    Session(String),
+    /// A Linear project and its run.
+    Project(StudioCentre),
+}
+
+/// Where the answer box sends what is typed.
+#[derive(Clone, Debug, PartialEq)]
+enum AnswerTo {
+    /// The session in the middle.
+    Agent,
+    /// A note for every later worker of the run.
+    RunNote,
+    /// The agent on a ticket of the run, by key.
+    Worker(String),
+}
+
+/// A project studio's reading of its run.
+#[derive(Default)]
+struct RunRead {
+    run: Option<ProjectRun>,
+    /// The project's tickets when there is no run.
+    tickets: Vec<RunTicket>,
+    /// Whether the machine answered at all.
+    loaded: bool,
+}
+
 pub struct AgentStudio {
     ctx: InfoPanelContext,
-    /// The session in the middle (client project id).
+    /// The session in the middle (client project id); empty while the
+    /// studio is on a project.
     project_id: String,
-    /// Sessions the studio was centred on before, for Back.
-    history: Vec<String>,
+    /// The project in the middle, when it is on one.
+    project: Option<StudioCentre>,
+    run: RunRead,
+    /// What the studio was centred on before, for Back.
+    history: Vec<Centre>,
     facts: Option<StudioFacts>,
     reading: bool,
     /// Why the last read failed, shown quietly on the toolbar.
@@ -88,6 +135,7 @@ pub struct AgentStudio {
     lightbox: Option<String>,
     /// The answer being typed to the agent, while its box is open.
     answer: Option<Entity<SimpleInputState>>,
+    answer_to: AnswerTo,
     sending: bool,
     focus_handle: FocusHandle,
 }
@@ -112,6 +160,8 @@ impl AgentStudio {
         let mut studio = Self {
             ctx,
             project_id,
+            project: None,
+            run: RunRead::default(),
             history: Vec::new(),
             facts: None,
             reading: false,
@@ -129,6 +179,7 @@ impl AgentStudio {
             open: Vec::new(),
             lightbox: None,
             answer: None,
+            answer_to: AnswerTo::Agent,
             sending: false,
             focus_handle: cx.focus_handle(),
         };
@@ -136,8 +187,46 @@ impl AgentStudio {
         studio
     }
 
+    /// The project studio on `centre`.
+    pub fn for_project(
+        centre: StudioCentre,
+        ctx: InfoPanelContext,
+        show_empty: bool,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let mut studio = Self::new(String::new(), ctx, show_empty, cx);
+        studio.project = Some(centre);
+        studio.reset(cx);
+        studio
+    }
+
+    fn centre(&self) -> Centre {
+        match &self.project {
+            Some(p) => Centre::Project(p.clone()),
+            None => Centre::Session(self.project_id.clone()),
+        }
+    }
+
+    fn set_centre(&mut self, centre: Centre) {
+        match centre {
+            Centre::Session(id) => {
+                self.project_id = id;
+                self.project = None;
+            }
+            Centre::Project(p) => {
+                self.project_id = String::new();
+                self.project = Some(p);
+            }
+        }
+    }
+
     pub fn project_id(&self) -> &str {
         &self.project_id
+    }
+
+    /// The machine the studio reads from.
+    pub fn connection_id(&self) -> &str {
+        self.ctx.client.connection_id()
     }
 
     pub fn focus_handle(&self) -> &FocusHandle {
@@ -153,24 +242,31 @@ impl AgentStudio {
         okena_transport::client::strip_prefix(client_id, self.ctx.client.connection_id())
     }
 
+    /// Follow the sidebar: centre on the session the person selected, keeping
+    /// the way back.
+    pub fn follow(&mut self, project_id: String, cx: &mut Context<Self>) {
+        self.center_on(project_id, cx);
+    }
+
     /// Point the studio at another session, keeping the way back.
     fn center_on(&mut self, project_id: String, cx: &mut Context<Self>) {
-        if project_id == self.project_id {
+        if self.project.is_none() && project_id == self.project_id {
             return;
         }
-        let previous = std::mem::replace(&mut self.project_id, project_id);
-        self.history.push(previous);
+        self.history.push(self.centre());
+        self.set_centre(Centre::Session(project_id));
         self.reset(cx);
     }
 
     fn back(&mut self, cx: &mut Context<Self>) {
         if let Some(previous) = self.history.pop() {
-            self.project_id = previous;
+            self.set_centre(previous);
             self.reset(cx);
         }
     }
 
     fn reset(&mut self, cx: &mut Context<Self>) {
+        self.run = RunRead::default();
         self.facts = None;
         self.error = None;
         self.tickets_at = None;
@@ -188,6 +284,13 @@ impl AgentStudio {
     /// Read the change, its wireframes and (when stale) the tickets.
     fn refresh(&mut self, cx: &mut Context<Self>) {
         if self.reading {
+            return;
+        }
+        if let Some(centre) = self.project.clone() {
+            self.refresh_run(centre, cx);
+            return;
+        }
+        if self.project_id.is_empty() {
             return;
         }
         self.reading = true;
@@ -295,6 +398,104 @@ impl AgentStudio {
         .detach();
     }
 
+    /// Read the project's run, or with none its tickets.
+    fn refresh_run(&mut self, centre: StudioCentre, cx: &mut Context<Self>) {
+        self.reading = true;
+        let client = self.ctx.client.clone();
+        let tickets_due = self
+            .tickets_at
+            .is_none_or(|at| at.elapsed() >= TICKETS_STALE_AFTER);
+        let want = centre.clone();
+        cx.spawn(async move |this, cx| {
+            let result = crate::blocking::unblock(move || {
+                let runs = client
+                    .post_action(ActionRequest::ProjectRunStatus {
+                        group_id: Some(want.group_id.clone()),
+                    })
+                    .and_then(|v| {
+                        serde_json::from_value::<Vec<ProjectRun>>(
+                            v.unwrap_or_default()["runs"].clone(),
+                        )
+                        .map_err(|e| format!("unexpected runs: {e}"))
+                    });
+                let run = match runs {
+                    Ok(runs) => Ok(okena_core::project_run::shown(runs)),
+                    Err(e) => Err(e),
+                };
+                // With no run, the project's tickets as the tracker has them.
+                let tickets = match &run {
+                    Ok(None) if tickets_due => client
+                        .post_action(ActionRequest::TaskGroupDetail {
+                            provider: want.provider.clone(),
+                            axis: okena_core::tasks::GroupAxis::Project,
+                            group_id: want.group_id.clone(),
+                        })
+                        .and_then(|v| v.ok_or_else(|| "no project came back".to_string()))
+                        .and_then(|v| {
+                            serde_json::from_value::<okena_core::tasks::TaskGroupDetail>(v)
+                                .map_err(|e| format!("unexpected project: {e}"))
+                        })
+                        .map(|d| Some(collect::plain_tickets(&d.tasks))),
+                    _ => Ok(None),
+                };
+                (run, tickets)
+            })
+            .await;
+            cx.update(|cx| {
+                let _ = this.update(cx, |this, cx| {
+                    this.reading = false;
+                    if this.project.as_ref() != Some(&centre) {
+                        return;
+                    }
+                    let (run, tickets) = result;
+                    match run {
+                        Ok(run) => {
+                            this.error = None;
+                            this.run.loaded = true;
+                            if this.run.run != run {
+                                this.run.run = run;
+                                cx.notify();
+                            }
+                        }
+                        Err(e) => {
+                            this.error =
+                                Some(if crate::views::agent_session::is_older_daemon(&e) {
+                                    "This machine's okena predates project runs".to_string()
+                                } else {
+                                    e
+                                });
+                            cx.notify();
+                        }
+                    }
+                    match tickets {
+                        Ok(Some(tickets)) => {
+                            this.tickets_at = Some(Instant::now());
+                            this.run.tickets = tickets;
+                            cx.notify();
+                        }
+                        Ok(None) => {}
+                        Err(e) => log::debug!("[studio] the project could not be read: {e}"),
+                    }
+                });
+            });
+        })
+        .detach();
+    }
+
+    /// The project studio's input, as it stands.
+    fn project_input(&self, cx: &App) -> Option<ProjectStudioInput> {
+        let centre = self.project.as_ref()?;
+        Some(collect::collect_project(
+            self.ctx.workspace.read(cx),
+            &self.ctx.terminals,
+            self.ctx.client.connection_id(),
+            centre,
+            self.run.run.as_ref(),
+            &self.run.tickets,
+            cx,
+        ))
+    }
+
     /// Read every wireframe image not read yet, or changed since.
     fn load_images(&mut self, cx: &mut Context<Self>) {
         let Some(facts) = &self.facts else {
@@ -374,6 +575,14 @@ impl AgentStudio {
     /// The graph as assembled, for the legend, and as shown: open cards
     /// open, the filters applied.
     fn graphs(&self, cx: &App) -> Option<(StudioGraph, StudioGraph)> {
+        if let Some(input) = self.project_input(cx) {
+            let full = okena_core::project_studio::assemble(&input);
+            let shown = full
+                .clone()
+                .opened(&self.open)
+                .filtered(&self.hidden, self.show_empty);
+            return Some((full, shown));
+        }
         let input = collect::collect(
             self.ctx.workspace.read(cx),
             &self.ctx.terminals,
@@ -390,8 +599,11 @@ impl AgentStudio {
     }
 
     /// Every card's origin: dragged, placed by hand, else laid out.
-    fn origins(&self, graph: &StudioGraph) -> HashMap<String, (f32, f32)> {
-        let mut at = okena_core::agent_studio::layout(graph);
+    fn origins(&self, graph: &StudioGraph, cx: &App) -> HashMap<String, (f32, f32)> {
+        let mut at = match self.project_input(cx) {
+            Some(input) => okena_core::project_studio::layout(&input, graph),
+            None => okena_core::agent_studio::layout(graph),
+        };
         for (id, origin) in &self.placed {
             if let Some(slot) = at.get_mut(id) {
                 *slot = *origin;
@@ -417,7 +629,7 @@ impl AgentStudio {
                     &id,
                     cx,
                 );
-                cx.emit(AgentStudioEvent::Close);
+                cx.emit(AgentStudioEvent::Left);
             }
             StudioAction::OpenStudio(id) => self.center_on(id, cx),
             StudioAction::OpenUrl(url) => cx.open_url(&url),
@@ -433,14 +645,10 @@ impl AgentStudio {
                     cx,
                 );
             }
-            StudioAction::Answer => {
-                let input = cx.new(|cx| {
-                    SimpleInputState::new(cx).placeholder("Type your answer, then Enter")
-                });
-                input.update(cx, |i, cx| i.focus(window, cx));
-                self.answer = Some(input);
-                cx.notify();
-            }
+            StudioAction::Answer => self.open_answer(AnswerTo::Agent, window, cx),
+            StudioAction::RunNote => self.open_answer(AnswerTo::RunNote, window, cx),
+            StudioAction::RunMessage(key) => self.open_answer(AnswerTo::Worker(key), window, cx),
+            StudioAction::Run(control) => self.control(control, cx),
             StudioAction::Send(text) => self.send(text, cx),
             StudioAction::Toggle(id) => {
                 if let Some(i) = self.open.iter().position(|o| *o == id) {
@@ -451,6 +659,58 @@ impl AgentStudio {
                 cx.notify();
             }
         }
+    }
+
+    fn open_answer(&mut self, to: AnswerTo, window: &mut Window, cx: &mut Context<Self>) {
+        let placeholder = match &to {
+            AnswerTo::Agent | AnswerTo::Worker(_) => "Type your answer, then Enter",
+            AnswerTo::RunNote => "A line every worker started from now on is told",
+        };
+        let input = cx.new(|cx| SimpleInputState::new(cx).placeholder(placeholder));
+        input.update(cx, |i, cx| i.focus(window, cx));
+        self.answer = Some(input);
+        self.answer_to = to;
+        cx.notify();
+    }
+
+    /// Send `control` to the run the studio is on.
+    fn control(&mut self, control: RunControl, cx: &mut Context<Self>) {
+        let Some(run_id) = self.run.run.as_ref().map(|r| r.id.clone()) else {
+            return;
+        };
+        let note = matches!(
+            control,
+            RunControl::Note { .. } | RunControl::Message { .. }
+        );
+        if note {
+            self.sending = true;
+        }
+        let client = self.ctx.client.clone();
+        cx.spawn(async move |this, cx| {
+            let result = crate::blocking::unblock(move || {
+                client.post_action(ActionRequest::ProjectRunControl { run_id, control })
+            })
+            .await;
+            cx.update(|cx| {
+                let _ = this.update(cx, |this, cx| {
+                    match result {
+                        Ok(_) if note => {
+                            this.sending = false;
+                            this.answer = None;
+                            crate::views::panels::toast::ToastManager::success("Sent", cx);
+                        }
+                        Ok(_) => {}
+                        Err(e) => {
+                            this.sending = false;
+                            crate::views::panels::toast::ToastManager::error(e, cx);
+                        }
+                    }
+                    this.refresh(cx);
+                    cx.notify();
+                });
+            });
+        })
+        .detach();
     }
 
     /// Type `text` into the agent and submit it, as the panel does.
@@ -492,9 +752,17 @@ impl AgentStudio {
     }
 
     fn submit_answer(&mut self, cx: &mut Context<Self>) {
-        if let Some(input) = &self.answer {
-            let text = input.read(cx).value().to_string();
-            self.send(text, cx);
+        let Some(input) = &self.answer else {
+            return;
+        };
+        let text = input.read(cx).value().trim().to_string();
+        if text.is_empty() || self.sending {
+            return;
+        }
+        match self.answer_to.clone() {
+            AnswerTo::Agent => self.send(text, cx),
+            AnswerTo::RunNote => self.control(RunControl::Note { text }, cx),
+            AnswerTo::Worker(ticket) => self.control(RunControl::Message { ticket, text }, cx),
         }
     }
 
@@ -530,7 +798,7 @@ impl AgentStudio {
 
     fn fit(&mut self, cx: &mut Context<Self>) {
         if let Some(graph) = self.graph(cx) {
-            let at = self.origins(&graph);
+            let at = self.origins(&graph, cx);
             if let Some(view) = okena_core::agent_studio::fit_view(&graph, &at, self.size()) {
                 self.view = Some(view);
                 cx.notify();

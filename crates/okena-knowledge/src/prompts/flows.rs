@@ -107,6 +107,10 @@ pub enum Flow {
     SessionToSpec,
     /// Turning a session's work into one Linear ticket, its PRs attached.
     SessionToTask,
+    /// QA at the end of a project run: test the project's built work as a
+    /// whole on its Verify ticket, and file a fix ticket for each failure.
+    /// Rendered into `task-start`'s note, like [`Flow::TaskVerify`].
+    ProjectVerify,
 }
 
 impl Flow {
@@ -145,6 +149,7 @@ impl Flow {
             Flow::SpecDetect => "spec-detect",
             Flow::SessionToSpec => "session-to-spec",
             Flow::SessionToTask => "session-to-task",
+            Flow::ProjectVerify => "project-verify",
         }
     }
 
@@ -180,6 +185,7 @@ impl Flow {
             Flow::SpecDetect => "Find a session's spec work",
             Flow::SessionToSpec => "Turn a session into a spec",
             Flow::SessionToTask => "Turn a session into a task",
+            Flow::ProjectVerify => "Project run: QA",
         }
     }
 
@@ -391,6 +397,23 @@ impl Flow {
                 "session_id",
                 "work",
             ],
+            Flow::ProjectVerify => &[
+                // The Linear project, its page and its provider id (the
+                // container a fix ticket goes in).
+                "project",
+                "url",
+                "project_id",
+                // The OpenSpec change it carries, or empty.
+                "change",
+                // The Verify ticket.
+                "key",
+                "title",
+                // Every build ticket with its PR, one line each.
+                "tickets",
+                // Which QA round this is, and the last round's failures.
+                "round",
+                "previous",
+            ],
         }
     }
 
@@ -425,6 +448,7 @@ impl Flow {
             Flow::SpecDetect,
             Flow::SessionToSpec,
             Flow::SessionToTask,
+            Flow::ProjectVerify,
         ]
     }
 
@@ -433,7 +457,7 @@ impl Flow {
     /// agent is not told it twice.
     pub const fn sent_within(self) -> Option<Flow> {
         match self {
-            Flow::TaskVerify => Some(Flow::TaskStart),
+            Flow::TaskVerify | Flow::ProjectVerify => Some(Flow::TaskStart),
             _ => None,
         }
     }

@@ -287,6 +287,9 @@ pub struct WindowView {
     /// Whether this window's studios show cards for empty kinds; the last
     /// choice made in one, for the next.
     studio_show_empty: bool,
+    /// The project focused when the studio last looked: a sidebar click
+    /// that changes it moves the open studio to that session.
+    studio_seen_focus: Option<String>,
     /// The Projects overview's cards, created the first time this window
     /// shows them.
     projects_overview: Option<Entity<crate::views::projects_overview::ProjectsOverview>>,
@@ -582,6 +585,7 @@ impl WindowView {
             agent_studio: None,
             focus_agent_studio: false,
             studio_show_empty: false,
+            studio_seen_focus: None,
             projects_overview: None,
             last_overview_lanes: false,
             center_next_navigation: false,
@@ -636,6 +640,39 @@ impl WindowView {
             // Consumed once per observation: an explicit jump (switcher Tab)
             // centers the target; other switches just ensure it's visible.
             let center_navigation = std::mem::take(&mut this.center_next_navigation);
+
+            // An open studio follows the sidebar: selecting another agent
+            // session re-centres it there, and anything else closes it so
+            // the selection shows.
+            let focused_project = fm.focused_project_id().cloned();
+            if let Some(studio) = this.agent_studio.clone()
+                && focused_project.is_some()
+                && focused_project != this.studio_seen_focus
+            {
+                this.studio_seen_focus = focused_project.clone();
+                let id = focused_project.clone().unwrap_or_default();
+                // The machine the session lives on; a local one has none.
+                let session_on = this
+                    .workspace
+                    .read(cx)
+                    .project(&id)
+                    .filter(|p| p.is_agent_session())
+                    .map(|p| {
+                        p.connection_id.clone().unwrap_or_else(|| {
+                            okena_transport::client::LOCAL_DAEMON_CONNECTION_ID.to_string()
+                        })
+                    });
+                match session_on {
+                    // The studio reads from one machine: a session on it is
+                    // followed in place (Back returns), one on another
+                    // machine gets a studio reading from there.
+                    Some(on) if on == studio.read(cx).connection_id() => {
+                        studio.update(cx, |studio, cx| studio.follow(id, cx));
+                    }
+                    Some(_) => this.open_agent_studio(id, false, cx),
+                    None => this.agent_studio = None,
+                }
+            }
 
             // The daemon walks an idle project's worktree only every 30 s, so a
             // switch to it asks for a fresh status at once.

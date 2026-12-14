@@ -257,6 +257,7 @@ pub(super) fn create(
         kind: parse_kind(&kind),
         parent_external_id,
         container_id,
+        group_id: None,
     };
     task_result(p.create_task(&draft))
 }

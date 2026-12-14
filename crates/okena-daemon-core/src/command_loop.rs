@@ -3026,13 +3026,31 @@ pub async fn daemon_command_loop(
                 | ActionRequest::AutomationsApproveRun { .. }
                 | ActionRequest::LoopSet { .. }
                 | ActionRequest::LoopStatus
+                | ActionRequest::PrReviewCandidates { .. }
+                | ActionRequest::PrRequestReview { .. }
                 | ActionRequest::OrchestratorTool { .. }
                 | ActionRequest::OrchestratorOpen
-                | ActionRequest::OrchestratorStatus),
+                | ActionRequest::OrchestratorStatus
+                | ActionRequest::ProjectRunStart { .. }
+                | ActionRequest::ProjectRunControl { .. }),
             ) => {
                 runtime.spawn(async move {
                     use crate::automations::{Request, ask};
                     let result = match action {
+                        ActionRequest::ProjectRunStart { spec } => {
+                            ask(|reply| Request::ProjectRunStart { spec, reply })
+                                .await
+                                .and_then(|r| r)
+                        }
+                        ActionRequest::ProjectRunControl { run_id, control } => {
+                            ask(|reply| Request::ProjectRunControl {
+                                run_id,
+                                control,
+                                reply,
+                            })
+                            .await
+                            .and_then(|r| r)
+                        }
                         ActionRequest::AutomationsStatus => ask(Request::Status).await,
                         ActionRequest::AutomationsRun { job } => {
                             ask(|reply| Request::RunJob { job, reply })
@@ -3059,6 +3077,27 @@ pub async fn daemon_command_loop(
                             .and_then(|r| r)
                         }
                         ActionRequest::LoopStatus => ask(Request::LoopStatus).await,
+                        ActionRequest::PrReviewCandidates { project_id, pr_url } => {
+                            ask(|reply| Request::PrReviewCandidates {
+                                project_id,
+                                pr_url,
+                                reply,
+                            })
+                            .await
+                            .and_then(|r| r)
+                        }
+                        ActionRequest::PrRequestReview {
+                            project_id,
+                            pr_url,
+                            reviewer,
+                        } => ask(|reply| Request::PrRequestReview {
+                            project_id,
+                            pr_url,
+                            reviewer,
+                            reply,
+                        })
+                        .await
+                        .and_then(|r| r),
                         ActionRequest::OrchestratorTool {
                             terminal_id,
                             tool,
@@ -3084,6 +3123,16 @@ pub async fn daemon_command_loop(
                         });
                     }
                 });
+                continue;
+            }
+            // Read from the runs the automations loop last published, so a
+            // studio polling it never waits on a minute that starts worktrees.
+            RemoteCommand::Action(ActionRequest::ProjectRunStatus { group_id }) => {
+                if let Some(reply) = reply {
+                    let _ = reply.send(CommandResult::Ok(Some(
+                        crate::automations::project_run::snapshot(group_id.as_deref()),
+                    )));
+                }
                 continue;
             }
             // Secrets and integration checks touch the network and files,

@@ -17,11 +17,16 @@ Edges show how they hang together. Every card acts on a click. Desktop only.
   group or ticket of its own, i.e. the agent that shaped it — else on the
   session it was opened from. Every agent on the change is a card either way.
 - **Moving between sessions:** **Studio** on another agent's card re-centres
-  on it; **← Back** returns.
+  on it; **← Back** returns. Selecting another agent session in the sidebar
+  re-centres the open studio on that session too, and **← Back** returns from
+  that as well. Selecting a project that is not an agent session closes the
+  studio and shows the project.
 
 The studio covers the window's main area (the grid, a harness view or an
-extension page) until closed with **Close** or Esc. The sidebar stays. Opening
-a session's terminal or a project from a card closes the studio and focuses it.
+extension page) until closed with **Close** or Esc. The sidebar stays. Closing
+focuses the session the studio was showing; closing a project studio
+leaves you where it was opened. Opening a session's terminal or a
+project from a card closes the studio and focuses that one instead.
 A card does what clicking it says; it carries no button that repeats its own
 click (no **Open terminal** or **Open PR**), only buttons for other actions.
 
@@ -118,6 +123,48 @@ breathing ring, and the card it comes from rings too. Most urgent first:
    ready to test (with its Verify ticket) or to archive.
 
 The toolbar counts them.
+
+## Project studio
+
+The same canvas centred on a Linear project and its [project
+run](automations.md#project-runs), built by `okena_core::project_studio`.
+
+- **Opening it:** **Open the project studio** in the RUN section of a project
+  in the Tasks view, or the network icon on a task's detail, which opens the
+  studio of the task's project. The studio reads the machine the run is on.
+- **The run** is in the middle: status, progress, workers busy against the
+  cap, the goal, QA's round, the notes and the last events. Its buttons are
+  **Pause** / **Resume**, **Stop**, **−** / **+** workers and **Note**. A note
+  is typed in the box at the bottom and every worker started after it is
+  told. The card opens the project in Linear. To its left is the repository
+  the run works in.
+- **Tickets** stand in bands left to right by how deep they sit in the
+  blocked-by graph (what nothing blocks first), then the fixes QA asked for,
+  then QA. Each ticket is a chain read across:
+  - **The ticket:** the run's phase, its state in Linear, what it still waits
+    on and why it failed. The card opens the ticket. Buttons: **Retry** /
+    **Skip** when it failed, **Start now** / **Skip** while it waits,
+    **Message** while it works.
+  - **The worker on it:** activity and report. The card opens its terminal.
+    Buttons: **Studio** (re-centres on it; **← Back** returns), **Message**.
+  - **Its PR:** the loop's phase, the branch, CI and failing checks.
+- **QA** is the Verify ticket's chain. Its worker's newest verification run
+  is the **QA plan** card, with each step's result. Its test environment has
+  a card with its URLs.
+- **Edges:** blocked-by (green once the blocker is done), ticket → worker →
+  PR, the run to the first band, and every last build ticket to the Verify
+  ticket, since QA waits for all of them. A fix hangs off the Verify ticket.
+- **Needs you**, above the run: a worker asking a question (**Answer** sends
+  the reply through the run's `message` control) or blocked, a failed ticket
+  (**Retry** / **Skip**), QA stopped or given up (**Retry QA**), a failed test
+  environment, and the run's last error.
+
+With no run the studio shows the project's tickets with their Linear state
+only, read with `task_group_detail`, and nothing to steer. A finished run
+keeps its cards; only **Resume** is offered. The studio reads
+`project_run_status` every few seconds while open. Sessions come from the
+workspace mirror, as in the agent studio. A daemon without project runs says
+so on the toolbar.
 
 ## Where the data comes from
 

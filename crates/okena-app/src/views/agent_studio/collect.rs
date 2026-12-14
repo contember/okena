@@ -11,6 +11,8 @@ use okena_core::agent_studio::{
     StudioInput, TaskFacts, WorktreeFacts, model_from_args,
 };
 use okena_core::harness::AgentState;
+use okena_core::project_run::{ProjectRun, RunTicket};
+use okena_core::project_studio::{ProjectStudioInput, SessionFacts, StudioCentre};
 use okena_core::spec_work::TicketFacts;
 use okena_core::tasks::Task;
 use okena_terminal::TerminalsRegistry;
@@ -288,6 +290,102 @@ pub(super) fn collect(
             .unwrap_or_default(),
         services,
     })
+}
+
+/// A project's tickets as the tracker has them, for a studio with no run.
+pub(super) fn plain_tickets(tasks: &[Task]) -> Vec<RunTicket> {
+    tasks
+        .iter()
+        .map(|t| {
+            let mut r = RunTicket::new(t.id.external_id.clone(), t.display_key.clone());
+            r.title = t.title.clone();
+            r.url = t.url.clone();
+            r.state = t.state;
+            r.state_name = t.state_name.clone();
+            r
+        })
+        .collect()
+}
+
+/// The project studio's input: the run (or the tickets), and what the
+/// mirror knows of each session the run started.
+pub(super) fn collect_project(
+    ws: &Workspace,
+    terminals: &TerminalsRegistry,
+    connection_id: &str,
+    centre: &StudioCentre,
+    run: Option<&ProjectRun>,
+    tickets: &[RunTicket],
+    cx: &gpui::App,
+) -> ProjectStudioInput {
+    // A session as the mirror names it: prefixed by its connection, or bare.
+    let client_id = |daemon_id: &str| {
+        let prefixed = okena_transport::client::make_prefixed_id(connection_id, daemon_id);
+        if ws.project(&prefixed).is_some() {
+            Some(prefixed)
+        } else {
+            ws.project(daemon_id).map(|p| p.id.clone())
+        }
+    };
+    let mut sessions = HashMap::new();
+    let mut wanted: Vec<(String, Option<String>)> = Vec::new();
+    if let Some(run) = run {
+        for t in &run.tickets {
+            if let Some(s) = &t.session {
+                wanted.push((s.clone(), t.pr_url.clone()));
+            }
+        }
+        if let Some(s) = &run.qa.session {
+            wanted.push((s.clone(), None));
+        }
+    }
+    for (daemon_id, pr_url) in wanted {
+        let Some(id) = client_id(&daemon_id) else {
+            continue;
+        };
+        let Some(info) = AgentSessionInfo::collect(ws, terminals, &id) else {
+            continue;
+        };
+        let Some(project) = ws.project(&id) else {
+            continue;
+        };
+        let ci = pr_url.as_deref().and_then(|url| {
+            info.assets
+                .iter()
+                .find(|a| a.pr.as_ref().is_some_and(|p| p.url == url))
+                .and_then(|a| a.ci.clone())
+        });
+        sessions.insert(
+            daemon_id,
+            SessionFacts {
+                project_id: id.clone(),
+                name: info.name.clone(),
+                activity: Some(activity_of(&info)),
+                closed: info.closed(),
+                status: info.status.clone(),
+                question: info.question.clone(),
+                ci,
+                runs: project.verification_runs.clone(),
+                test_envs: project
+                    .agent
+                    .as_ref()
+                    .map(|a| a.test_envs.clone())
+                    .unwrap_or_default(),
+            },
+        );
+    }
+    let repo_project = run
+        .filter(|r| !r.repo_id.is_empty())
+        .and_then(|r| client_id(&r.repo_id));
+    ProjectStudioInput {
+        title: centre.title.clone(),
+        url: centre.url.clone(),
+        run: run.cloned(),
+        tickets: tickets.to_vec(),
+        sessions,
+        repo_project,
+        machine: crate::views::host_route::host_name(connection_id, cx),
+    }
 }
 
 /// Who a change's studio is about: the session that shaped the change (on it

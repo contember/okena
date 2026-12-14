@@ -217,7 +217,7 @@ are replaced, so write `automations.jobs` as the full list.
 okena settings set automations.enabled true
 okena settings set automations.intake '{"enabled":true,"label_prefix":"okena","projects":{"<TEAM>":"<project>"},"require_assigned_to_me":true,"triggers":[{"name":"build"}]}'
 okena settings set automations.auto_approve '{"enabled":true,"authors":["<login>"]}'
-okena settings set automations.loops '{"enabled":true,"default_goal":"reviewed","merge":{"method":"squash","reviewers":["<login>"]}}'
+okena settings set automations.loops '{"enabled":true,"default_goal":"merged","merge":{"method":"squash","reviewers":["<login>"]}}'
 okena settings set automations.main_pull '{"enabled":true}'
 okena settings set automations.slack '{"dm_user":"<email>"}'
 okena settings set automations.jobs '[{"name":"Morning brief","project":"<project>","trigger":{"kind":"schedule","cron":"30 8 * * mon-fri","timezone":"<IANA zone>"},"run":{"kind":"prompt","prompt":"<what to do>"},"on_conflict":"restart"}]'

@@ -1678,6 +1678,7 @@ mod tests {
                 kind: TaskKind::Story,
                 parent_external_id: Some("10".into()),
                 container_id: None,
+                group_id: None,
             })
             .expect("creates");
         assert_eq!(task.display_key, "#11");

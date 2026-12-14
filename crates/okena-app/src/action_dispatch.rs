@@ -1412,6 +1412,21 @@ fn strip_remote_ids(action: ActionRequest, connection_id: &str) -> ActionRequest
             project_id: s(&project_id),
             goal,
         },
+        ActionRequest::PrReviewCandidates { project_id, pr_url } => {
+            ActionRequest::PrReviewCandidates {
+                project_id: s(&project_id),
+                pr_url,
+            }
+        }
+        ActionRequest::PrRequestReview {
+            project_id,
+            pr_url,
+            reviewer,
+        } => ActionRequest::PrRequestReview {
+            project_id: s(&project_id),
+            pr_url,
+            reviewer,
+        },
         ActionRequest::AgentHookEvent {
             terminal_id,
             event,
@@ -2166,6 +2181,12 @@ fn strip_remote_ids(action: ActionRequest, connection_id: &str) -> ActionRequest
         ActionRequest::AgentStudio { project_id } => ActionRequest::AgentStudio {
             project_id: s(&project_id),
         },
+        // A run names its repository as a project of the daemon it runs on.
+        ActionRequest::ProjectRunStart { mut spec } => {
+            spec.repo = s(&spec.repo);
+            ActionRequest::ProjectRunStart { spec }
+        }
+        a @ (ActionRequest::ProjectRunStatus { .. } | ActionRequest::ProjectRunControl { .. }) => a,
         ActionRequest::SpecDetect { project_id, again } => ActionRequest::SpecDetect {
             project_id: s(&project_id),
             again,

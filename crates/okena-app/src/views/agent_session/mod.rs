@@ -16,6 +16,7 @@ mod detect;
 mod launch;
 pub(crate) mod model;
 mod render;
+mod review;
 mod spec;
 mod testing;
 mod test_env;
@@ -218,6 +219,8 @@ pub struct AgentSessionPanel {
     spec: spec::SpecPanelState,
     /// The TEST ENVIRONMENT section's state (`test_env.rs`).
     test_env: test_env::TestEnvUi,
+    /// The reviewer picker on the PR's `review required` chip (`review.rs`).
+    review: review::ReviewUi,
 }
 
 struct EmbeddedTerminal {
@@ -290,6 +293,7 @@ impl AgentSessionPanel {
             menu_open: false,
             spec: Default::default(),
             test_env: Default::default(),
+            review: Default::default(),
         }
     }
 
@@ -333,6 +337,7 @@ impl AgentSessionPanel {
         // Another agent opens on Info, like any panel does, with its logs shut.
         self.tab = PanelTab::default();
         self.open_logs.clear();
+        self.review = Default::default();
         self.test_env.reset();
         // Showing a session again reads its tasks' states afresh, starting
         // now rather than at the next frame.

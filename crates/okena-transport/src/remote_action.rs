@@ -73,6 +73,15 @@ fn client_kind_for(action: &ActionRequest) -> ActionClientKind {
         | ActionRequest::AutomationsIntegrations => ActionClientKind::LongMutation,
         // Setting a loop reads its PR and may arm auto-merge through `gh`.
         ActionRequest::LoopSet { .. } => ActionClientKind::LongMutation,
+        // Both read the PR through `gh` on the automations loop, which may be
+        // in the middle of its minute; a request also asks GitHub to change it.
+        ActionRequest::PrReviewCandidates { .. } | ActionRequest::PrRequestReview { .. } => {
+            ActionClientKind::LongMutation
+        }
+        // A start reads the project from Linear; a control may message an agent.
+        ActionRequest::ProjectRunStart { .. } | ActionRequest::ProjectRunControl { .. } => {
+            ActionClientKind::LongMutation
+        }
         // Answered by the automations loop, which may be in the middle of
         // its minute; a tool call may start a session or cut a worktree.
         ActionRequest::OrchestratorTool { .. }

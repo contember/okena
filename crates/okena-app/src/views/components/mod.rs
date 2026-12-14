@@ -40,7 +40,7 @@ pub use ui_helpers::{
 pub use worktree_card::{WorktreeSummary, render_worktree_card};
 pub mod asset_row;
 pub use asset_row::{
-    AgentAsk, AgentAsks, AssetRowOptions, is_open_pr, render_asset_row, render_asset_row_opts,
-    render_asset_row_with,
+    AgentAsk, AgentAsks, AssetRowOptions, ReviewAsks, ReviewHost, ReviewPicker, is_open_pr,
+    render_asset_row, render_asset_row_opts, render_asset_row_with,
 };
 pub mod agent_state;

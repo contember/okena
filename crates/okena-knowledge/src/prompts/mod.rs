@@ -488,7 +488,8 @@ mod tests {
     fn builtins_run_work_on_opus_and_helpers_on_sonnet() {
         use Flow::*;
         let expected = |flow: Flow| match flow {
-            TaskStart | TasksStart | TaskCoordinate | TasksCoordinate | TaskVerify => Some("opus"),
+            TaskStart | TasksStart | TaskCoordinate | TasksCoordinate | TaskVerify
+            | ProjectVerify => Some("opus"),
             TaskBreakDown | TaskCreate | TaskRefine | SpecDraft | DocumentRefine
             | KnowledgeDraft | FreeformDraft | ProjectScan | ProjectsScan | MachineSetup
             | TestEnvDetect => {

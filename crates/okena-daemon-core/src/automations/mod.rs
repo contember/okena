@@ -20,6 +20,7 @@ mod jobs;
 mod loops;
 pub mod my_prs;
 mod orchestrator;
+pub mod project_run;
 pub(crate) mod slack;
 
 use std::path::PathBuf;
@@ -64,6 +65,19 @@ pub enum Request {
         reply: oneshot::Sender<Result<serde_json::Value, String>>,
     },
     LoopStatus(oneshot::Sender<serde_json::Value>),
+    /// Who could review a session's PR, for the picker.
+    PrReviewCandidates {
+        project_id: String,
+        pr_url: String,
+        reply: oneshot::Sender<Result<serde_json::Value, String>>,
+    },
+    /// Get a session's PR reviewed and loop it to merged.
+    PrRequestReview {
+        project_id: String,
+        pr_url: String,
+        reviewer: Option<String>,
+        reply: oneshot::Sender<Result<serde_json::Value, String>>,
+    },
     /// A tool call from the agent in `terminal_id`, checked against the
     /// orchestrator's mode.
     OrchestratorTool {
@@ -74,6 +88,17 @@ pub enum Request {
     },
     OrchestratorOpen(oneshot::Sender<Result<serde_json::Value, String>>),
     OrchestratorStatus(oneshot::Sender<serde_json::Value>),
+    /// Start a project run; replies with it, then runs its first minute.
+    ProjectRunStart {
+        spec: okena_core::project_run::ProjectRunSpec,
+        reply: oneshot::Sender<Result<serde_json::Value, String>>,
+    },
+    /// Steer a project run; replies with it, then runs a minute of it.
+    ProjectRunControl {
+        run_id: String,
+        control: okena_core::project_run::RunControl,
+        reply: oneshot::Sender<Result<serde_json::Value, String>>,
+    },
 }
 
 static REQUESTS: OnceLock<mpsc::UnboundedSender<Request>> = OnceLock::new();
@@ -173,6 +198,7 @@ pub async fn run_automations(
         .as_deref()
         .map(AutomationsState::load)
         .unwrap_or_default();
+    project_run::publish(&state.runs);
     let mut engine = Engine {
         workspace,
         settings,
@@ -259,6 +285,8 @@ impl Engine {
             chores::main_pull(self, &config).await;
         }
         loops::tick(self, &config).await;
+        // After the loops, so each worker's loop phase is this minute's.
+        self.project_runs_tick(&config).await;
         self.deliver_wakes().await;
         self.save();
     }
@@ -310,6 +338,26 @@ impl Engine {
             Request::LoopStatus(reply) => {
                 let _ = reply.send(self.loop_status(&config));
             }
+            Request::PrReviewCandidates {
+                project_id,
+                pr_url,
+                reply,
+            } => {
+                let result = self.review_candidates(&config, &project_id, &pr_url).await;
+                let _ = reply.send(result);
+            }
+            Request::PrRequestReview {
+                project_id,
+                pr_url,
+                reviewer,
+                reply,
+            } => {
+                let result = self
+                    .request_review(&config, &project_id, &pr_url, reviewer.as_deref())
+                    .await;
+                self.save();
+                let _ = reply.send(result);
+            }
             Request::OrchestratorTool {
                 terminal_id,
                 tool,
@@ -327,6 +375,35 @@ impl Engine {
             Request::OrchestratorStatus(reply) => {
                 let _ = reply.send(self.orchestrator_status(&config));
             }
+            Request::ProjectRunStart { spec, reply } => {
+                match self.project_run_start(&config, spec).await {
+                    Ok(id) => {
+                        let run = self.project_run(&id);
+                        let _ = reply.send(Ok(serde_json::to_value(run).unwrap_or_default()));
+                        // The first minute now, after the answer: starting
+                        // worktrees takes a while.
+                        self.project_run_tick(&config, &id).await;
+                    }
+                    Err(e) => {
+                        let _ = reply.send(Err(e));
+                    }
+                }
+            }
+            Request::ProjectRunControl {
+                run_id,
+                control,
+                reply,
+            } => match self.project_run_control(&run_id, control).await {
+                Ok(run) => {
+                    let _ = reply.send(Ok(serde_json::to_value(&run).unwrap_or_default()));
+                    if config.enabled && run.status == okena_core::project_run::RunStatus::Running {
+                        self.project_run_tick(&config, &run_id).await;
+                    }
+                }
+                Err(e) => {
+                    let _ = reply.send(Err(e));
+                }
+            },
         }
     }
 
@@ -365,10 +442,12 @@ impl Engine {
             "slack": { "configured": slack::configured(&config.slack) },
             "loops": self.loop_status(config),
             "orchestrator": self.orchestrator_status(config),
+            "runs": self.state.runs,
         })
     }
 
     pub fn save(&self) {
+        project_run::publish(&self.state.runs);
         if let Some(path) = &self.state_path
             && let Err(e) = self.state.save(path)
         {

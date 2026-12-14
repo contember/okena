@@ -95,8 +95,8 @@ impl AgentSessionPanel {
     }
 
     /// What can be done with the session's open PR, under it: loop the agent
-    /// on it until it is reviewed, or carry it all the way to merged. While a
-    /// loop runs, where it is and the way to stop it.
+    /// on it until it is merged. While a loop runs, where it is and the way to
+    /// stop it.
     fn render_pr_loop(&self, info: &AgentSessionInfo, cx: &mut Context<Self>) -> AnyElement {
         let t = theme(cx);
         let running = info.looped.as_ref().filter(|l| !l.phase.is_finished());
@@ -149,38 +149,22 @@ impl AgentSessionPanel {
                 })
                 .on_click(cx.listener(|this, _, _window, cx| this.set_loop(None, cx))),
             );
-        } else {
-            buttons = buttons.child(
-                self.pill_button(
-                    "agent-panel-loop",
-                    Some("icons/refresh.svg"),
-                    "Loop until reviewed",
-                    t.text_secondary,
-                    false,
-                    cx,
-                )
-                .tooltip(|window, cx| {
-                    gpui_component::tooltip::Tooltip::new(
-                        "Wake the agent whenever its PR has something new for it (red CI, review threads, conflicts) until it is approved",
-                    )
-                    .build(window, cx)
-                })
-                .on_click(cx.listener(|this, _, _window, cx| this.set_loop(Some(""), cx))),
-            );
         }
+        // One loop from the panel: all the way to merged. A loop running to
+        // `reviewed` (started from the CLI or an older client) can be raised.
         if !merging {
             buttons = buttons.child(
                 self.pill_button(
-                    "agent-panel-merge-it",
+                    "agent-panel-loop-merged",
                     Some("icons/git-pull-request.svg"),
-                    "Merge it",
+                    if running.is_some() { "Loop until merged instead" } else { "Loop until merged" },
                     t.success,
                     true,
                     cx,
                 )
                 .tooltip(|window, cx| {
                     gpui_component::tooltip::Tooltip::new(
-                        "Loop until the PR is merged: arm auto-merge, ask a reviewer, and wake the agent for anything in the way",
+                        "Carry the PR to merged: ask a reviewer once CI is green (and remind them), wake the agent for red CI, review threads, conflicts or a stale branch, and arm auto-merge",
                     )
                     .build(window, cx)
                 })
@@ -1046,10 +1030,15 @@ impl AgentSessionPanel {
         for (i, asset) in info.assets.iter().enumerate() {
             let footer = (loop_on == Some(i)).then(|| self.render_pr_loop(info, cx));
             let agent = self.agent_asks(info.closed(), info.running, cx);
+            let review = self.review_asks(info, asset, cx);
             body = body.child(crate::views::components::render_asset_row_opts(
                 asset,
                 theme(cx).bg_primary,
-                crate::views::components::AssetRowOptions { footer, agent },
+                crate::views::components::AssetRowOptions {
+                    footer,
+                    agent,
+                    review,
+                },
                 cx,
             ));
         }
@@ -1197,10 +1186,15 @@ impl AgentSessionPanel {
             }
             let footer = (loop_on == Some(i)).then(|| self.render_pr_loop(info, cx));
             let agent = self.agent_asks(info.closed(), info.running, cx);
+            let review = self.review_asks(info, asset, cx);
             body = body.child(crate::views::components::render_asset_row_opts(
                 asset,
                 t.bg_primary,
-                crate::views::components::AssetRowOptions { footer, agent },
+                crate::views::components::AssetRowOptions {
+                    footer,
+                    agent,
+                    review,
+                },
                 cx,
             ));
         }

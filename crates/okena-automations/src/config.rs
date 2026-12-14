@@ -416,7 +416,7 @@ impl Default for SlackEvents {
 pub struct LoopsConfig {
     /// Off: looped sessions are left alone, and no new loop can be set.
     pub enabled: bool,
-    /// The goal of a loop set without one (the agent panel's Loop toggle).
+    /// The goal of a loop set without one (`okena project loop --goal on`).
     pub default_goal: LoopGoal,
     /// An idle agent with its goal unmet is nudged after this long.
     pub stall_minutes: u32,
@@ -430,7 +430,7 @@ impl Default for LoopsConfig {
     fn default() -> Self {
         Self {
             enabled: true,
-            default_goal: LoopGoal::Reviewed,
+            default_goal: LoopGoal::Merged,
             stall_minutes: 20,
             max_nudges: 8,
             merge: MergeConfig::default(),

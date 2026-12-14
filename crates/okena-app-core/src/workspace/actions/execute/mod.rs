@@ -1488,9 +1488,14 @@ pub fn execute_action(
         | ActionRequest::PullRequestsMine
         | ActionRequest::LoopSet { .. }
         | ActionRequest::LoopStatus
+        | ActionRequest::PrReviewCandidates { .. }
+        | ActionRequest::PrRequestReview { .. }
         | ActionRequest::OrchestratorTool { .. }
         | ActionRequest::OrchestratorOpen
-        | ActionRequest::OrchestratorStatus => {
+        | ActionRequest::OrchestratorStatus
+        | ActionRequest::ProjectRunStart { .. }
+        | ActionRequest::ProjectRunStatus { .. }
+        | ActionRequest::ProjectRunControl { .. } => {
             ActionResult::Err("automations are handled by the daemon".to_string())
         }
         ActionRequest::AgentHandover { .. }

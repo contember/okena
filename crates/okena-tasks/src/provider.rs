@@ -160,6 +160,10 @@ pub struct TaskDraft {
     /// Which team or project to create it in. Ignored for a sub-task.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub container_id: Option<String>,
+    /// A group (Linear project) to put it in as well, sub-task or not: how a
+    /// project run files a fix inside the project it runs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group_id: Option<String>,
 }
 
 /// Changes to an existing task. A field left `None` is left as it is.
@@ -336,6 +340,20 @@ pub trait TaskProvider: Send + Sync {
         Err(TaskError::Unsupported {
             provider: self.id(),
             what: "reading a group in full",
+        })
+    }
+
+    /// Every "blocked by" relation on the tasks of one group: what a project
+    /// run orders its tickets by. Blockers outside the group are included,
+    /// with their state.
+    fn group_blockers(
+        &self,
+        _axis: &okena_core::tasks::GroupAxis,
+        _group_id: &str,
+    ) -> Result<Vec<okena_core::tasks::TaskBlocker>, TaskError> {
+        Err(TaskError::Unsupported {
+            provider: self.id(),
+            what: "reading blocked-by relations",
         })
     }
 

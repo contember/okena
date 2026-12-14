@@ -99,4 +99,72 @@ pub struct AgentLoop {
     /// The PR it follows, once found.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pr_url: Option<String>,
+    /// The login whose review the loop asked for, or found already asked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reviewer: Option<String>,
+}
+
+/// Where a reviewer offered for a PR comes from. The picker lists them in
+/// this order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReviewerSource {
+    /// GitHub's suggestion for this PR (`suggestedReviewers`): people who
+    /// touched the lines it changes.
+    Suggested,
+    /// `automations.loops.merge.reviewers`, the loop's rotation.
+    Rotation,
+    /// Someone who reviewed one of the repository's recently merged PRs.
+    Recent,
+}
+
+impl ReviewerSource {
+    pub const fn label(self) -> &'static str {
+        match self {
+            ReviewerSource::Suggested => "suggested by GitHub",
+            ReviewerSource::Rotation => "in the rotation",
+            ReviewerSource::Recent => "reviews here recently",
+        }
+    }
+}
+
+/// One person the picker offers to review a PR.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReviewCandidate {
+    pub login: String,
+    /// Their display name, when GitHub gave one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    pub source: ReviewerSource,
+    /// Their review is already requested: picking them asks nobody new.
+    #[serde(default)]
+    pub requested: bool,
+}
+
+/// What `pr_review_candidates` answers: who could review a PR, best first,
+/// and whether this machine can carry it to merge.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReviewCandidates {
+    #[serde(default)]
+    pub pr_url: String,
+    #[serde(default)]
+    pub number: u32,
+    /// Still a draft: going marks it ready for review first.
+    #[serde(default)]
+    pub draft: bool,
+    #[serde(default)]
+    pub author: String,
+    /// Logins whose review is requested and not yet given.
+    #[serde(default)]
+    pub requested: Vec<String>,
+    /// Who "Next in rotation" asks: an already requested reviewer, else the
+    /// rotation's next login, else the best candidate. `None`: nobody.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_reviewer: Option<String>,
+    #[serde(default)]
+    pub candidates: Vec<ReviewCandidate>,
+    /// Why nothing can be asked here (loops or automations turned off),
+    /// said instead of offering a button that would fail.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unavailable: Option<String>,
 }

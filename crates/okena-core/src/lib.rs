@@ -37,6 +37,8 @@ pub mod owner_only;
 pub mod process;
 pub mod profiles;
 pub mod project_map;
+pub mod project_run;
+pub mod project_studio;
 pub mod regular_file;
 pub mod render_probe;
 pub mod review;

@@ -16,7 +16,7 @@ use super::{Engine, gh, now_secs};
 
 /// The task connection the intake reads: the configured one, else the first
 /// Linear connection, else the legacy `linear` credential.
-fn connection(config: &AutomationsConfig) -> String {
+pub(super) fn connection(config: &AutomationsConfig) -> String {
     if !config.intake.connection.trim().is_empty() {
         return config.intake.connection.trim().to_string();
     }
@@ -77,6 +77,11 @@ pub async fn round(
     let mut skipped = Vec::new();
     let mut ambiguous = Vec::new();
     for task in tickets {
+        // A project run builds it: one agent per ticket.
+        if okena_automations::project_run::owned_by_run(&engine.state.runs, &task.id.external_id) {
+            skipped.push(serde_json::json!({ "ticket": task.display_key, "reason": "a project run owns it" }));
+            continue;
+        }
         match intake::eligible(
             &task.display_key,
             &task.id.external_id,
@@ -535,7 +540,7 @@ fn put(engine: &mut Engine, entry: IntakeEntry) {
 
 /// The session a `task_start_work` reply says it started:
 /// `agent_session.project_id`.
-fn started_session(reply: &serde_json::Value) -> Option<String> {
+pub(super) fn started_session(reply: &serde_json::Value) -> Option<String> {
     reply["agent_session"]["project_id"]
         .as_str()
         .map(str::to_string)

@@ -39,7 +39,8 @@ fn tone_color(tone: Tone, t: &ThemeColors) -> u32 {
 /// Each kind's colour: its eyebrow and its legend dot.
 fn kind_color(kind: NodeKind, t: &ThemeColors) -> u32 {
     match kind {
-        NodeKind::Agent => t.button_primary_bg,
+        NodeKind::Agent | NodeKind::Run => t.button_primary_bg,
+        NodeKind::Worker => t.term_cyan,
         NodeKind::Attention => t.error,
         NodeKind::SubAgent | NodeKind::Peer => t.term_cyan,
         NodeKind::Project | NodeKind::Worktree => t.folder_teal,
@@ -68,7 +69,7 @@ impl Render for AgentStudio {
                 )
                 .into_any_element();
         };
-        let at = self.origins(&graph);
+        let at = self.origins(&graph, cx);
 
         // The first view: everything fitted, once the canvas knows its size.
         if self.view.is_none() {
@@ -286,7 +287,7 @@ impl AgentStudio {
         let r = view.rect_to_screen(node_rect(node, origin));
         let tone = tone_color(node.tone, t);
         let accent = kind_color(node.kind, t);
-        let is_agent = node.kind == NodeKind::Agent;
+        let is_agent = node.kind.is_hero();
         let detail = z >= DETAIL_MIN_ZOOM;
         let pad = CARD_PADDING * z;
         let title_color = if node.empty {
@@ -380,7 +381,7 @@ impl AgentStudio {
         let text = |size: f32| px((size * z).max(4.0));
         let tone = tone_color(node.tone, t);
         let accent = kind_color(node.kind, t);
-        let is_agent = node.kind == NodeKind::Agent;
+        let is_agent = node.kind.is_hero();
         let pad = CARD_PADDING * z;
 
         // ── Header: eyebrow and state, title, subtitle ──
@@ -577,7 +578,7 @@ impl AgentStudio {
         let z = view.zoom;
         let text = |size: f32| px((size * z).max(4.0));
         let color = tone_color(row.tone, t);
-        let is_agent = node.kind == NodeKind::Agent;
+        let is_agent = node.kind.is_hero();
         let (font, line) = if is_agent {
             (13.5, 18.0)
         } else if node.compact {
@@ -885,7 +886,15 @@ impl AgentStudio {
                                 .text_size(ui_text_sm(cx))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(rgb(t.text_muted))
-                                .child("ANSWER THE AGENT"),
+                                .child(match &self.answer_to {
+                                    super::AnswerTo::Agent => "ANSWER THE AGENT".to_string(),
+                                    super::AnswerTo::RunNote => {
+                                        "A NOTE FOR EVERY LATER WORKER".to_string()
+                                    }
+                                    super::AnswerTo::Worker(key) => {
+                                        format!("MESSAGE THE AGENT ON {key}")
+                                    }
+                                }),
                         )
                         .children(question.map(|q| {
                             div()
@@ -1008,6 +1017,15 @@ impl AgentStudio {
 
 /// The agent's question, for the answer box.
 fn collect_question(studio: &AgentStudio, cx: &App) -> Option<String> {
+    match &studio.answer_to {
+        super::AnswerTo::Agent => {}
+        super::AnswerTo::RunNote => return None,
+        super::AnswerTo::Worker(key) => {
+            let session = studio.run.run.as_ref()?.ticket(key)?.session.clone()?;
+            let input = studio.project_input(cx)?;
+            return input.sessions.get(&session)?.question.clone();
+        }
+    }
     studio
         .ctx
         .workspace

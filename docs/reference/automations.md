@@ -102,7 +102,7 @@ left as written and logged. Write `{{` and `}}` for literal braces.
 ```
 
 1. **Pick-up.** Each round polls the task connection (`connection`, else the first Linear one) for open tickets with a trigger label (`okena:build`). With `require_assigned_to_me` it only takes tickets assigned to the connection's own user.
-2. **Skipped tickets.** A ticket is skipped when it carries `okena:running`, `okena:done` or `okena:failed`, when the ledger is already working on it, or when its team is not listed. A ticket with two trigger labels gets one comment asking for one.
+2. **Skipped tickets.** A ticket is skipped when it carries `okena:running`, `okena:done` or `okena:failed`, when the ledger is already working on it, when an active [project run](#project-runs) owns it, or when its team is not listed. A ticket with two trigger labels gets one comment asking for one.
 3. **Starting work.** Oldest change first, while fewer than `max_concurrent` are working, the round does the following:
    - It writes the ledger row.
    - It starts work as the Tasks pane does (`task_start_work`: branch, worktree, agent with the task brief). The trigger's `note` is added to the brief, and a `model:<name>` label on the ticket picks the model. `<name>` goes through `intake.model_aliases` first (`{"fable-5.1": "claude-fable-5-1"}`); a name that is a family and a version (`opus-5`, `sonnet-5`) otherwise runs the family alias (`opus`, `sonnet`), as cmd-twr did.
@@ -199,7 +199,7 @@ agent, and wakes the agent with a nudge when there is something new for it.
   - `reviewed`: approved, CI green, no unresolved review threads.
   - `merged`: GitHub says MERGED, and nothing less.
 - **Setting one.** Any of these sets the goal; `off` (or **Stop loop**) ends the loop:
-  - the agent panel's **Loop** (the default goal) and **Merge it** buttons;
+  - the agent panel's **Loop until merged** button (it raises a loop running to `reviewed`, too);
   - `okena project loop <session> --goal reviewed|merged|on|off`;
   - `"loop": "reviewed"` or `"loop": "merged"` on a job or an intake trigger, which loops the session it starts. An intake loop starts out knowing the ticket's branch.
 - **Finding the PR.** The supervisor takes the first it finds: a PR the agent registered or a removed worktree left (tracked), then the newest open PR of a branch the session works on (the intake's branch, branches the agent pushed, worktrees of its tasks, its own checkout). Until one exists the phase is `implementing`.
@@ -234,6 +234,46 @@ same card is drawn without a session, such as a task's detail, the chips are
 plain. On every PR card a click on the `PR #N` chip opens the pull request,
 and the small copy button joined to its right copies its link.
 
+The `review required` chip gets the PR reviewed and carried to merge. It is a
+button wherever the card belongs to an open session, running or stopped,
+since the daemon does the asking and the loop does the waiting; drawn without
+a session it is plain. A click opens a picker that reads the PR once
+(`pr_review_candidates`, one `gh api graphql` call) and lists people, best
+first:
+
+1. GitHub's suggested reviewers for the PR (`suggestedReviewers`);
+2. `merge.reviewers`, starting from the login the rotation asks next;
+3. up to five people who reviewed the repository's 15 most recently merged
+   PRs, those with the most reviews first.
+
+The PR's author is never offered, since GitHub refuses it, and each login
+appears once, in the best place it ranks. Each line shows the login, the
+name when GitHub has one, why the person is offered, and `requested` when
+their review is already requested. **Next in rotation** heads the list: it
+asks the reviewer already requested, else the rotation's next login, else
+the first person listed.
+
+A click (`pr_request_review`, on the daemon that owns the session):
+
+- marks a draft ready for review (`gh pr ready`): asking for a review says
+  the PR is ready, and a loop neither asks reviewers on a draft nor arms
+  auto-merge on one. If that fails, nothing else happens and the error says why;
+- requests the review (`gh pr edit --add-reviewer`), unless that person's
+  review is already requested. Taking the rotation's next login moves the
+  shared rotation on, as the loop would;
+- loops the session to `merged`: a running loop keeps going with its goal
+  raised, otherwise a new loop starts on this PR. The loop records the
+  reviewer, so it asks nobody else, and reminds and escalates from now;
+- tells the agent with the `loop-review-requested` partial: a review was
+  requested from that person and okena carries the PR to merge, so it waits
+  and addresses review threads rather than acting on its own. A stopped
+  agent is not told; the loop wakes it once it runs again.
+
+The chip then reads `review requested · <login>`, and the loop strip under the
+card shows the phase. While automations or loops are turned off on the
+machine, the picker says so and offers nobody. A machine running an older
+okena gets the usual "update it" message.
+
 Waiting is free. CI running, a reviewer who has not reviewed, or GitHub not
 having merged yet spends no nudge, and an agent that stops to wait for them is
 not nudged. A loop can wait a weekend for a review and still have its whole
@@ -244,7 +284,7 @@ failed, and you are told.
 
 These steps never spend the budget:
 
-- **Asking a reviewer.** Once CI is green (or at once with `wait_for_ci_before_review: false`), the loop asks the next login from `merge.reviewers`. The list is shared across loops, so each loop takes the next login, and the PR's author is skipped. A PR that already has a review request keeps that reviewer.
+- **Asking a reviewer.** Once CI is green (or at once with `wait_for_ci_before_review: false`), the loop asks the next login from `merge.reviewers`. The list is shared across loops, so each loop takes the next login, and the PR's author is skipped. A PR that already has a review request keeps that reviewer. A reviewer picked from the `review required` chip is the loop's reviewer from then on.
 - **Reminding.** After `remind_minutes` without a review, while nothing is left for the agent, the loop leaves a comment mentioning the reviewer (the `loop-remind-reviewer` partial).
 - **Escalating.** After `escalate_minutes` you get a notification, and a Slack post with `slack.events.loop_escalations`. The same path tells you when a PR is closed unmerged or the budget runs out.
 - **Auto-merge** (`merged` only). The loop arms auto-merge with `gh pr merge --auto --<method>` on a non-draft PR. If GitHub clears it (a merge-queue eviction), it is armed again once per new head commit. **Stop loop**, `--goal off`, closing the session, and switching the goal to `reviewed` all disarm the auto-merge the loop armed (`gh pr merge --disable-auto`).
@@ -255,7 +295,7 @@ These steps never spend the budget:
 "automations": {
   "loops": {
     "enabled": true,
-    "default_goal": "reviewed",       // what Loop and `--goal on` mean
+    "default_goal": "merged",         // what `--goal on` and a loop set without a goal mean
     "stall_minutes": 20,
     "max_nudges": 8,
     "merge": {
@@ -340,6 +380,100 @@ name sessions by ticket or branch and project, start real sessions rather than
 subagents, say what a refused tool would have done, and watch with
 `okena_wake_me`. It is told the mode when it starts; a mode changed later is
 enforced at once but only learned by the agent when a tool is refused.
+
+## Project runs
+
+A project run builds a whole Linear project with agents: each ticket in
+blocked-by order, up to N at a time, each carried by a [loop](#loops) to its
+PR goal, then QA on the Verify ticket. Code dispatches; agents only build,
+test and file fixes. Start one with **Run project** on a project in the Tasks
+view (`docs/reference/specs.md#a-linear-project-in-the-tasks-view`) and watch
+or steer it there or in the project studio
+(`docs/reference/agent-studio.md#project-studio`).
+
+```jsonc
+// ActionRequest::ProjectRunStart { spec }
+{
+  "provider": "linear",          // the task connection; a name this machine lacks falls back to its Linear one
+  "group_id": "<project id>",
+  "repo": "",                    // the repository's project; empty: intake.projects by the tickets' team
+  "max_parallel": 3,             // 1..12
+  "goal": "merged",              // or "reviewed"
+  "agent_command": null, "model": null,
+  "verify": null,                // the Verify ticket's key; null: told apart by title or label
+  "max_qa_rounds": 3
+}
+```
+
+Starting needs `automations.enabled` and `automations.loops.enabled`, and no
+other active run on the same project. A run is kept in
+`automations_state.json` (`runs`, the last ten finished ones too) and goes on
+after a restart. With `automations.enabled: false` every run waits.
+
+Each minute, and right after any control, an active run:
+
+1. **Reads the project** — its tickets (`task_group_detail`), their blocked-by
+   relations (`group_blockers`: Linear's `inverseRelations` of type `blocks`,
+   one request) and the Verify ticket's sub-issues.
+   - A ticket new to the run is the **Verify** ticket (its title starts with
+     "Verify", or it has a `verify` / `*:verify` label), a **fix** when QA has
+     already failed, else a **build** ticket.
+   - A ticket closed in Linear is done (or skipped when canceled), whatever
+     the run thought.
+2. **Follows each started ticket** through its session:
+   - the loop's `merged`, or `done` for `reviewed`, makes it **done**;
+   - a failed loop, a session closed before the goal, or a deleted session
+     makes it **failed**;
+   - with no loop, the agent reporting `done` is enough.
+
+   The outcome is written to the ticket as the intake writes it
+   (`<prefix>:done` / `:failed` and a comment).
+3. **Starts what is ready**, while it is running.
+   - A build or fix ticket waits until every blocker in the run is done or
+     skipped, and every blocker outside the run is closed.
+   - Tickets marked **Start now** go first and ignore both the blockers and
+     the cap; the rest go in key order, up to `max_parallel` working at once.
+   - A ticket the label intake is working on is left to it. The intake, in
+     turn, skips every ticket an active run owns.
+   - A start is `task_start_work` in the run's repository, with the run's
+     agent and model and the `project-run-note` partial as the note (the
+     project, its change, the goal, every note added so far). The ticket's
+     loop is then set on the goal. The ticket moves to In Progress with
+     `<prefix>:running` and a comment.
+   - Every worker is nested under the run's **lead**, the first worker still
+     open (`agent_set_started_by`), so the run is one group in the Agents
+     list.
+4. **Runs QA last.** When every build ticket is done or skipped, the Verify
+   ticket's agent starts with the `project-verify` flow as its brief. The
+   run also starts a test environment for that session.
+   - The agent tests the base branch with the test-plan tools, files a fix
+     ticket under the Verify ticket for each failure, and records a verdict
+     (`okena_test_run_finish`).
+   - **Passed** ends the run as done.
+   - **Failed** waits for the agent's fix tickets, which the run dispatches.
+     When none comes within two minutes, the run files one itself with the
+     failed steps. Once the fixes are done, the QA session is told to test
+     again (`project-verify-again`), or a new one starts when it was closed.
+   - After `max_qa_rounds` failed rounds the run fails. A QA session that
+     ends with no verdict stops QA until **Retry QA**.
+5. With no Verify ticket, the run is done when every build ticket is.
+
+Controls (`ActionRequest::ProjectRunControl { run_id, control }`):
+
+| Control | Effect |
+|---|---|
+| `pause` / `resume` | Stop or go on starting tickets. Running agents carry on. Resume also reopens a stopped or failed run. |
+| `stop` | End the run. Its agents and loops are left as they are. |
+| `set_parallel` | Change how many work at once (1–12). |
+| `retry` / `skip` / `start_now` | Per ticket: start a failed one again with a new agent, leave one out (it unblocks what it blocks), or start one now. |
+| `note` | A line every worker started from now on is told. |
+| `message` | Send text to the agent on a ticket (`agent_send_instruction`). |
+| `retry_qa` | Run QA again after it stopped or gave up, with one more round when the limit was reached. |
+
+`ActionRequest::ProjectRunStatus { group_id }` lists the runs, active first,
+from a snapshot the loop publishes on every save, so it answers at once even
+while a minute is busy. `okena automations status --json` shows them under
+`runs`.
 
 ## CLI
 

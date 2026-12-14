@@ -283,6 +283,18 @@ of a task:
   as the session panel's change chip does; nothing opens while the change is
   only on `origin/spec/<id>` or not found on this machine. The tooltip says how
   the change was found.
+- **RUN:** the project's [run](automations.md#project-runs), read from this
+  machine and every connected one: its status and machine, tickets built,
+  tickets by phase, what failed, the last events, and **Pause** / **Resume**,
+  **Stop**, **−** / **+** workers and **Retry QA**. With no run, **Run
+  project** opens a small form — machine (this one or a connected remote),
+  repository (it starts on the one the project's change or agents live in,
+  else the machine's first; a click cycles through the machine's
+  repositories and "by team", which uses `intake.projects`), workers,
+  goal (merged or reviewed), agent and model — and starts it there. **Open
+  the project studio** opens the
+  [project studio](agent-studio.md#project-studio). A machine whose okena
+  predates project runs is named, with a note to update it.
 - **AGENTS:** every open agent session started on one of the project's tasks,
   linked to the project or one of its tickets, or on its change
   (`project_sessions`), with who waits on you. A click focuses the session.
