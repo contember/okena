@@ -3,8 +3,9 @@
 //! The daemon polls for tickets carrying `<prefix>:<trigger>`, starts work on
 //! each (worktree, branch and agent, as the Tasks pane does), and follows the
 //! agent session to an outcome. Two guards stop a second pickup: the ledger
-//! entry, written before the start, and the `<prefix>:running` label, which
-//! people see and other machines respect.
+//! entry, written before the start, and the ticket's claim (the
+//! `<prefix>:running` label and a comment, `okena_core::claims`), which the
+//! start writes and every machine respects.
 
 use serde::{Deserialize, Serialize};
 
@@ -170,15 +171,11 @@ pub fn eligible<'a>(
     Ok(picked)
 }
 
-pub fn pickup_comment(
-    host: &str,
-    label: &str,
-    branch: &str,
-    model: Option<&str>,
-    ignored: &[String],
-) -> String {
+/// The line the intake adds to the claim comment of a ticket it picks up
+/// (`okena_core::claims::claim_comment`).
+pub fn pickup_note(label: &str, model: Option<&str>, ignored: &[String]) -> String {
     let mut text = format!(
-        "🛠 okena picked this up on `{host}` (`{label}`), model **{}**. Branch `{branch}`.",
+        "Picked up from `{label}`, model **{}**.",
         model.unwrap_or("default")
     );
     if !ignored.is_empty() {
@@ -351,10 +348,7 @@ mod tests {
     #[test]
     fn comments() {
         assert_eq!(team_of("NAN-123"), "NAN");
-        assert!(
-            pickup_comment("devbox", "okena:build", "feat/nan-1-x", None, &[])
-                .contains("model **default**")
-        );
+        assert!(pickup_note("okena:build", None, &[]).contains("model **default**"));
         assert!(
             start_failed_comment("okena", "no project")
                 .ends_with("Remove `okena:failed` to retry.")

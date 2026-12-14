@@ -2249,6 +2249,16 @@ pub enum ActionRequest {
         /// the task is used again rather than cut a second time.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         started_by: Option<String>,
+        /// How the start treats the ticket's claim (`crate::claims`). The
+        /// default refuses a ticket another session or machine works on;
+        /// `override` is a person's "Start anyway". An older daemon ignores
+        /// it and claims nothing.
+        #[serde(default, skip_serializing_if = "crate::claims::StartClaim::is_check")]
+        claim: crate::claims::StartClaim,
+        /// A line added to the claim comment written on the ticket, such as
+        /// which intake label picked it up.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        claim_note: Option<String>,
     },
     /// Tear down everything created for a task: the agent session, every
     /// worktree created for it, their terminals and the agent processes inside
@@ -5225,6 +5235,39 @@ mod tests {
         assert!(started_by.is_none());
         let wire = serde_json::to_value(&by_person).unwrap();
         assert!(wire.get("started_by").is_none(), "{wire}");
+    }
+
+    #[test]
+    fn a_start_checks_the_claim_unless_told_otherwise() {
+        use crate::claims::StartClaim;
+        let plain: ActionRequest = serde_json::from_value(serde_json::json!({
+            "action": "task_start_work", "provider": "linear",
+            "task_external_id": "ENG-1", "project_ids": ["p1"],
+        }))
+        .unwrap();
+        let ActionRequest::TaskStartWork { claim, .. } = &plain else {
+            panic!("expected a start");
+        };
+        assert_eq!(*claim, StartClaim::Check);
+        // Nothing on the wire for the default: an older daemon reads it as
+        // before.
+        let wire = serde_json::to_value(&plain).unwrap();
+        assert!(wire.get("claim").is_none(), "{wire}");
+
+        let anyway: ActionRequest = serde_json::from_value(serde_json::json!({
+            "action": "task_start_work", "provider": "linear",
+            "task_external_id": "ENG-1", "project_ids": ["p1"],
+            "claim": "override", "claim_note": "From `okena:build`.",
+        }))
+        .unwrap();
+        let ActionRequest::TaskStartWork {
+            claim, claim_note, ..
+        } = &anyway
+        else {
+            panic!("expected a start");
+        };
+        assert_eq!(*claim, StartClaim::Override);
+        assert_eq!(claim_note.as_deref(), Some("From `okena:build`."));
     }
 
     #[test]

@@ -14,6 +14,7 @@
 //! - [`providers`] — concrete implementations (Linear, Azure DevOps).
 //! - [`store`] — per-profile credential persistence.
 
+pub mod claims;
 pub mod provider;
 pub mod providers;
 pub mod store;

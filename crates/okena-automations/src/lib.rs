@@ -6,6 +6,7 @@
 //! `automations` loop does the I/O. See `docs/reference/automations.md`.
 
 pub mod chores;
+pub mod claims;
 pub mod config;
 pub mod cron;
 pub mod github;

@@ -222,6 +222,11 @@ pub struct AgentLauncher {
     step: Step,
     starting: bool,
     error: Option<String>,
+    /// The task whose start is being sent, by provider id.
+    pending_task: Option<String>,
+    /// A task refused for its claim (`okena_core::claims`): choosing it again
+    /// starts it anyway.
+    claimed: Option<String>,
 }
 
 impl AgentLauncher {
@@ -257,6 +262,8 @@ impl AgentLauncher {
             step: Step::Places,
             starting: false,
             error: None,
+            pending_task: None,
+            claimed: None,
         };
         this.refresh(cx);
         this
@@ -485,6 +492,18 @@ impl AgentLauncher {
 
     fn fail(&mut self, error: String, cx: &mut Context<Self>) {
         self.starting = false;
+        let pending = self.pending_task.take();
+        let error = match pending {
+            Some(id) if okena_core::claims::is_refusal(&error) => {
+                self.claimed = Some(id);
+                let said = error
+                    .split_once(okena_core::claims::REFUSED)
+                    .map(|(_, rest)| rest.to_string())
+                    .unwrap_or(error);
+                format!("{said}. Choose it again to start anyway.")
+            }
+            _ => error,
+        };
         self.error = Some(error);
         cx.notify();
     }
@@ -592,6 +611,26 @@ impl AgentLauncher {
             Err(e) => return self.fail(e, cx),
         };
         let command = Self::default_command(cx);
+        // Chosen again after a refusal for its claim: start anyway.
+        let claim = if self.claimed.as_deref() == Some(task.id.external_id.as_str()) {
+            okena_core::claims::StartClaim::Override
+        } else {
+            okena_core::claims::StartClaim::Check
+        };
+        self.claimed = None;
+        self.pending_task = Some(task.id.external_id.clone());
+        // One agent per task: a session this desktop shows already on it.
+        if claim == okena_core::claims::StartClaim::Check
+            && let Some(busy) = self
+                .workspace
+                .read(cx)
+                .projects()
+                .iter()
+                .find(|p| p.is_work_on(&task.id.external_id))
+        {
+            let message = okena_core::claims::refusal_local(&task.display_key, &busy.name);
+            return self.fail(message, cx);
+        }
         Self::remember(&target, None, cx);
         self.starting = true;
         self.error = None;
@@ -619,6 +658,8 @@ impl AgentLauncher {
             hand_picked: false,
             context: Vec::new(),
             started_by: None,
+            claim,
+            claim_note: None,
         };
         // Its session shows up under the task; the work is not one session to
         // jump into the way a bare agent is.

@@ -13,8 +13,9 @@ Code: the pure part (config, cron, run matching, decisions, state) is
 
 ## How it runs
 
-One loop wakes a second past every minute boundary. It reads
-`settings.automations`; with `enabled: false` it does nothing. It starts and
+One loop wakes a second past every minute boundary. It follows the
+[ticket claims](#ticket-claims) this machine holds, then reads
+`settings.automations`; with `enabled: false` it does nothing more. It starts and
 tells agents through the same actions a client sends (`agent_start_session`,
 `task_start_work`, `agent_send_instruction`, `agent_close`), over the daemon's
 own bridge, so a session it starts is like one you started: it shows in the
@@ -102,15 +103,15 @@ left as written and logged. Write `{{` and `}}` for literal braces.
 ```
 
 1. **Pick-up.** Each round polls the task connection (`connection`, else the first Linear one) for open tickets with a trigger label (`okena:build`). With `require_assigned_to_me` it only takes tickets assigned to the connection's own user.
-2. **Skipped tickets.** A ticket is skipped when it carries `okena:running`, `okena:done` or `okena:failed`, when the ledger is already working on it, when an active [project run](#project-runs) owns it, or when its team is not listed. A ticket with two trigger labels gets one comment asking for one.
+2. **Skipped tickets.** A ticket is skipped when it carries `okena:running` (it is [claimed](#ticket-claims) on some machine), `okena:done` or `okena:failed`, when the ledger is already working on it, when an active [project run](#project-runs) owns it, or when its team is not listed. A ticket with two trigger labels gets one comment asking for one.
 3. **Starting work.** Oldest change first, while fewer than `max_concurrent` are working, the round does the following:
    - It writes the ledger row.
-   - It starts work as the Tasks pane does (`task_start_work`: branch, worktree, agent with the task brief). The trigger's `note` is added to the brief, and a `model:<name>` label on the ticket picks the model. `<name>` goes through `intake.model_aliases` first (`{"fable-5.1": "claude-fable-5-1"}`); a name that is a family and a version (`opus-5`, `sonnet-5`) otherwise runs the family alias (`opus`, `sonnet`), as cmd-twr did.
-   - It moves the ticket to In Progress, adds `okena:running` and comments with the branch and machine.
-4. **Following the agent.** Later rounds check each agent session and the branch's PR through `gh`.
-   - **Done:** the PR merged, the agent reported `done`, the agent reported `ready_for_review` with its PR open, or the session was closed with an open PR. This writes `okena:done` and a comment with the PR.
-   - **Failed:** the session was closed without a PR, or the PR was closed unmerged. This writes `okena:failed`.
-   - **Deleted session:** the ticket is left as it is.
+   - It starts work as the Tasks pane does (`task_start_work`: branch, worktree, agent with the task brief), as an automation's start (`claim: "automation"`). The start [claims](#ticket-claims) the ticket first: `okena:running` and a comment naming this machine, the session and the branch, with the trigger label and the model. A ticket claimed meanwhile on another machine, or one whose claim loses a race, is not started; its ledger row reads `gone` with the reason, and nothing is written to the ticket.
+   - The trigger's `note` is added to the brief, and a `model:<name>` label on the ticket picks the model. `<name>` goes through `intake.model_aliases` first (`{"fable-5.1": "claude-fable-5-1"}`); a name that is a family and a version (`opus-5`, `sonnet-5`) otherwise runs the family alias (`opus`, `sonnet`), as cmd-twr did.
+   - It moves the ticket to In Progress.
+4. **Following the agent.** Later rounds check each agent session and the branch's PR through `gh`, by the claims' [release rule](#ticket-claims).
+   - **Done:** the PR merged, the agent reported `done`, or the session waits for review, was closed or was deleted with its PR open. This writes `okena:done` in place of `okena:running`, and a comment with the PR.
+   - **Failed:** the session was closed or deleted without a PR, or its PR was closed unmerged. This writes `okena:failed` in place of `okena:running`, so the trigger label does not pick the ticket up again at once.
    - Remove `okena:failed` (or `done`) from a ticket to run it again.
 
 `okena automations intake --dry-run` lists what a round would start without
@@ -121,6 +122,99 @@ The intake itself does not supervise the agent beyond that. A trigger with
 which feeds CI failures and review threads back, and checks a "done" claim
 against the PR. The agent reports its own state through okena's MCP
 (`docs/reference/agent-status.md`).
+
+## Ticket claims
+
+The ticket in the tracker is the one place every okena looks, so it is the
+lock that keeps two agents off one ticket: a laptop and a devbox do not see
+each other's sessions (the laptop sees the devbox's, not the other way
+round), but both read the ticket. Every start of work on a ticket, on any
+machine and whether or not the intake runs there, claims it first
+([ADR-0013](../decisions/0013-ticket-claims.md)).
+
+**The claim** is the label `<prefix>:running` (`automations.intake.label_prefix`,
+default `okena`) and a comment:
+
+```text
+🛠 okena is working on this on `devbox` (session `ENG-123`, branch `feat/eng-123-export`).
+Picked up from `okena:build`, model **default**.
+
+`okena-claim:3f9a1c2b7d`
+```
+
+The token tells this claim's comment from every other one. An older okena's
+intake already skips a ticket carrying `okena:running`, so a claim keeps it
+away too; its own pickup comment (`okena picked this up on `devbox``) reads as
+a claim by that machine.
+
+**Starting.** `task_start_work` passes through the daemon's claim step before
+anything is created (`crates/okena-daemon-core/src/claims.rs`, off the command
+loop and the workspace lock). The step reads the ticket and its comments:
+
+| `claim` on the start | A claimed ticket | A free ticket |
+|---|---|---|
+| `check` (default: Tasks pane, launcher, an agent's `okena_start_work`) | refused: `claimed elsewhere: ENG-123 is being worked on on `devbox` by session `ENG-123`` | claimed |
+| `override` (a person's **Start anyway**) | claimed over the old claim | claimed |
+| `automation` (label intake, project runs) | refused | claimed |
+| `keep` (a project run's QA on its Verify ticket) | started, nothing claimed | started, nothing claimed |
+
+A start claims its task and every task in `also`; a coordinator over picked
+tasks claims none (each agent it starts claims its own). The start also
+refuses, unless overridden, a task an open work session on the same daemon
+already works on (`ProjectData::is_work_on`), which covers a provider or team
+without the label. A provider that cannot carry a claim (Azure DevOps has no
+label writes here; a Linear team without the label) starts unclaimed, with a
+line in the log.
+
+**Races.** Two machines that read a ticket in the same moment both find it
+free and both claim it. After writing its comment, each reads the comments
+again. Of the claim comments written since it read the ticket, the earliest
+wins (equal times: the smaller token). The other takes its comment back,
+leaves the label (the winner's too), and refuses the start before anything
+is created. An older okena's intake writes its label after starting, so a
+start racing it within the same seconds is not caught.
+
+**A start that fails** after its claim takes back what the claim wrote: its
+comment, and the label when the claim added it.
+
+**Releasing.** One rule decides when work on a claimed ticket ended
+(`okena_automations::claims::end`), from the session and its branch's PR:
+
+| Session | PR | Outcome |
+|---|---|---|
+| any | merged | done |
+| agent reported `done` | none or open | done |
+| waits for review, closed, or deleted | open | done |
+| closed or deleted | none, or closed unmerged | freed |
+| open (or waiting for review) | anything else | held |
+
+*Done* writes `<prefix>:done` in place of `<prefix>:running` and a comment
+with the PR. *Freed* takes the label and the claim comment off, so the
+ticket can be picked up again; the intake writes `<prefix>:failed` instead,
+and a project run its own failure, since their trigger would otherwise pick
+the ticket up again at once. The intake and project runs end their own claims;
+every other start's claim is kept in `<profile>/ticket_claims.json` and
+followed each minute, whether or not automations are enabled. A machine only
+ever ends the claims it made; a ticket claimed elsewhere is never released
+here.
+
+**Handover.** A session [moved to another machine](handover.md) is claimed
+there (over the sender's claim, as an override); the sender then takes only
+its comment back and stops following it. A receiver from before claims leaves
+the sender's label behind.
+
+**What does not claim.** Helpers on a task are not work on it: refine and
+break-down agents, **New agent on this task** (`AgentStartInGroup`), a
+free-form session started with `okena_start_session`, and `spec_build_start`
+neither check nor claim. Work they lead to starts through `task_start_work`
+(the intake's labels or `okena_start_work`) and claims there.
+
+**Clients.** The Tasks pane and the launcher check the sessions the desktop
+shows, its own and every connected machine's, before sending a start: a task
+an open work session is on shows **Open session** and **Start anyway** instead
+of starting. A daemon's refusal shows where the ticket is claimed and **Start
+anyway** (in the launcher: choose the task again). An older daemon ignores
+`claim` and claims nothing.
 
 ## PR auto-approve
 
@@ -435,17 +529,26 @@ Each minute, and right after any control, an active run:
      the cap; the rest go in key order, up to `max_parallel` working at once.
    - A ticket the label intake is working on is left to it. The intake, in
      turn, skips every ticket an active run owns.
-   - A start is `task_start_work` in the run's repository, with the run's
-     agent and model and the `project-run-note` partial as the note (the
-     project, its change, the goal, every note added so far). The ticket's
-     loop is then set on the goal. The ticket moves to In Progress with
-     `<prefix>:running` and a comment.
+   - A ticket carrying `<prefix>:running` that the run did not start is
+     [claimed](#ticket-claims) elsewhere (another machine, or a session
+     started by hand). It reads `elsewhere` with the reason `claimed
+     elsewhere` and is followed by its state only; once the claim goes
+     without the ticket being closed, it waits for its turn again.
+   - A start is `task_start_work` in the run's repository, as an
+     automation's start, with the run's agent and model and the
+     `project-run-note` partial as the note (the project, its change, the
+     goal, every note added so far). The start claims the ticket (label and
+     a comment naming the run); a start refused for a claim leaves the
+     ticket `elsewhere` rather than failed. The ticket's loop is then set on
+     the goal, and the ticket moves to In Progress.
    - Every worker is nested under the run's **lead**, the first worker still
      open (`agent_set_started_by`), so the run is one group in the Agents
      list.
 4. **Runs QA last.** When every build ticket is done or skipped, the Verify
    ticket's agent starts with the `project-verify` flow as its brief. The
-   run also starts a test environment for that session.
+   Verify ticket is the run's own: its start neither checks nor claims it
+   (`claim: "keep"`). The run also starts a test environment for that
+   session.
    - The agent tests the base branch with the test-plan tools, files a fix
      ticket under the Verify ticket for each failure, and records a verdict
      (`okena_test_run_finish`).

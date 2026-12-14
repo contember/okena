@@ -30,6 +30,10 @@ pub enum RemoteCommand {
         rows: u16,
         connection_id: String,
     },
+    /// A `TaskStartWork` whose ticket the daemon has already claimed
+    /// (`okena_core::claims`): run as a plain action, without claiming again.
+    /// Sent by the daemon to itself only.
+    ClaimedStart(ActionRequest),
     /// Get the full workspace state snapshot.
     GetState,
     /// Render a terminal's visible content as ANSI bytes (for snapshots).

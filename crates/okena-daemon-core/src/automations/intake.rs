@@ -8,6 +8,7 @@ use okena_automations::AutomationsConfig;
 use okena_automations::intake::{
     self, EntryStatus, IntakeEntry, LAUNCH_TIMEOUT_SECS, MAX_SYNC_FAILURES, Skip,
 };
+use okena_automations::claims::{End, SessionLook};
 use okena_core::harness::AgentState;
 use okena_core::tasks::{Task, TaskId, TaskState};
 use okena_state::Toast;
@@ -239,6 +240,10 @@ async fn start(
         "provider": conn,
         "task_external_id": task.id.external_id,
         "project_ids": [project_id],
+        // The start claims the ticket (label and comment) and refuses one
+        // claimed elsewhere; the outcome is the intake's to write.
+        "claim": "automation",
+        "claim_note": intake::pickup_note(&label, model.as_deref(), ignored),
     });
     if let Some(model) = &model {
         action["model"] = model.clone().into();
@@ -283,34 +288,20 @@ async fn start(
                     log::warn!("[automations] intake: looping {}: {e}", entry.identifier);
                 }
             }
-            let comment = intake::pickup_comment(
-                &engine.host(),
-                &label,
-                &entry.branch,
-                model.as_deref(),
-                ignored,
-            );
-            let running = config.intake.label(intake::RUNNING);
+            // The claim (label and comment) was written by the start.
             let c = conn.to_string();
             let id = task_id(conn, &entry.issue_id);
-            let written = tokio::task::spawn_blocking(move || {
+            let moved = tokio::task::spawn_blocking(move || {
                 let p = okena_tasks::provider_for(&c).ok_or("no task connection")?;
                 // Best effort: work has started whatever the ticket says.
-                if let Err(e) = p.set_state(&id, TaskState::InProgress) {
-                    log::warn!(
-                        "[automations] intake: moving {} to in progress: {e}",
-                        id.external_id
-                    );
-                }
-                p.edit_labels(&id, &[running], &[])
-                    .map_err(|e| e.to_string())?;
-                p.add_comment(&id, &comment).map_err(|e| e.to_string())
+                p.set_state(&id, TaskState::InProgress)
+                    .map_err(|e| e.to_string())
             })
             .await
             .unwrap_or_else(|e| Err(e.to_string()));
-            if let Err(e) = written {
+            if let Err(e) = moved {
                 log::warn!(
-                    "[automations] intake: writing pickup to {}: {e}",
+                    "[automations] intake: moving {} to in progress: {e}",
                     entry.identifier
                 );
             }
@@ -331,6 +322,17 @@ async fn start(
                 );
             }
             Ok(())
+        }
+        // Claimed on another machine, or lost the claim to one: not a
+        // failure, and nothing is written. It comes back once its claim goes.
+        Err(e) if okena_core::claims::is_refusal(&e) => {
+            entry.status = EntryStatus::Gone;
+            entry.reason = e.clone();
+            entry.finished_at = Some(now_secs());
+            entry.synced = true;
+            put(engine, entry);
+            engine.save();
+            Err(e)
         }
         Err(e) => {
             entry.status = EntryStatus::Failed;
@@ -437,36 +439,27 @@ async fn reconcile(engine: &mut Engine, _config: &AutomationsConfig) {
         };
         let state = pr.as_ref().map(|(s, _)| s.as_str());
         let url = pr.as_ref().map(|(_, u)| u.clone());
-        let outcome = match (session, state) {
-            (_, Some("MERGED")) => Some((EntryStatus::Done, String::new())),
-            (Session::Done, Some("CLOSED")) | (Session::Closed, Some("CLOSED")) => Some((
-                EntryStatus::Failed,
-                "its PR was closed without merging".into(),
-            )),
-            (Session::Done, _) => Some((EntryStatus::Done, String::new())),
-            (Session::Closed, Some("OPEN")) => Some((EntryStatus::Done, String::new())),
-            // Handed over for review with its PR up: the ticket's work is done.
-            (Session::Review, Some("OPEN")) => Some((EntryStatus::Done, String::new())),
-            (Session::Closed, _) => Some((
-                EntryStatus::Failed,
-                "the agent session was closed without a PR".into(),
-            )),
-            (Session::Missing, Some("CLOSED")) => Some((
-                EntryStatus::Failed,
-                "its PR was closed without merging".into(),
-            )),
-            (Session::Missing, _) => {
-                Some((EntryStatus::Gone, "the agent session was deleted".into()))
-            }
-            (Session::Open | Session::Review, _) => None,
+        // One rule for every claim (`okena_automations::claims::end`); where
+        // a claim made by hand is freed, the intake writes `failed`, so its
+        // trigger label does not pick the ticket up again at once.
+        let look = match session {
+            Session::Missing => SessionLook::Missing,
+            Session::Closed => SessionLook::Closed,
+            Session::Done => SessionLook::Done,
+            Session::Review => SessionLook::Review,
+            Session::Open => SessionLook::Open,
+        };
+        let outcome = match okena_automations::claims::end(look, state.zip(url.as_deref())) {
+            End::Hold => None,
+            End::Done { .. } => Some((EntryStatus::Done, String::new())),
+            End::Free { reason } => Some((EntryStatus::Failed, reason)),
         };
         if let Some((status, reason)) = outcome {
             entry.status = status;
             entry.reason = reason;
             entry.pr_url = url;
             entry.finished_at = Some(now);
-            // A deleted session's ticket is left as it is.
-            entry.synced = status == EntryStatus::Gone;
+            entry.synced = false;
             put(engine, entry);
         }
     }

@@ -60,6 +60,21 @@ impl ProjectData {
         self.linked_tasks().any(|t| t.id.external_id == external_id)
     }
 
+    /// Whether this is an open agent session doing the work on the task
+    /// `external_id`: what "one agent per task" counts (`okena_core::claims`).
+    ///
+    /// A coordinator over picked tasks is linked to every one of them and
+    /// works on none (it keeps `repo_ids`, having no worktree); one an agent
+    /// started is always doing its tasks. Helpers (refine, break down, a new
+    /// agent in a group) are free-form sessions, not work.
+    pub fn is_work_on(&self, external_id: &str) -> bool {
+        self.is_agent_session()
+            && !self.is_closed()
+            && self.works_on(external_id)
+            && self.purpose() == Some(okena_core::harness::AgentPurpose::Work)
+            && (self.repo_ids.is_empty() || self.started_by.is_some())
+    }
+
     /// Whether this project is a spec-writing session.
     ///
     /// Stored rather than derived from the project's name: the name is a slug

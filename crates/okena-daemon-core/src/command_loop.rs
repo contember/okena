@@ -3303,6 +3303,25 @@ pub async fn daemon_command_loop(
                 }
                 continue;
             }
+            // ── Starting work: the ticket is claimed first, off the loop ──
+            // `claims::start_work` reads and claims the ticket on the provider,
+            // then sends the start back as `ClaimedStart`, which runs it here.
+            RemoteCommand::Action(action @ ActionRequest::TaskStartWork { .. })
+                if self_bridge.is_some() =>
+            {
+                let bridge = self_bridge.clone().expect("checked above");
+                let workspace = workspace.clone();
+                let settings = settings.clone();
+                runtime.spawn(async move {
+                    let result =
+                        crate::claims::start_work(action, bridge, workspace, settings).await;
+                    if let Some(reply) = reply {
+                        let _ = reply.send(result);
+                    }
+                });
+                continue;
+            }
+            RemoteCommand::ClaimedStart(action) => RemoteCommand::Action(action),
             // ── Task-provider calls: off the queue and the workspace lock ──
             // Each is one or more round trips to Linear or Azure DevOps — a
             // state change is three — and none of them touches the workspace.
@@ -5810,6 +5829,10 @@ pub async fn daemon_command_loop(
             }
 
             // ── GetState: full workspace snapshot ────────────────────────────
+            // Turned into a plain action before this match.
+            RemoteCommand::ClaimedStart(_) => {
+                CommandResult::Err("a claimed start reached the wrong arm".into())
+            }
             RemoteCommand::GetState => {
                 // Taken before the state locks: the hub has its own lock.
                 let (claude_dialogs, claude_sessions, claude_pr_links) = claude_hub

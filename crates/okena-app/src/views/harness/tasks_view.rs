@@ -1802,6 +1802,36 @@ impl HarnessPane {
             cx.notify();
             return;
         }
+        // One agent per task: a session this desktop shows (here or on a
+        // connected machine) already working on it is offered instead.
+        if extras.claim != okena_core::claims::StartClaim::Override
+            && let Some((session, message)) = self.work_session_on(task, cx)
+        {
+            self.tasks.start_form = None;
+            self.tasks.claim_refused = Some(super::ClaimRefused {
+                start: super::QueuedStart {
+                    task: task.clone(),
+                    project_ids,
+                    branch,
+                    agent_command,
+                    extras,
+                },
+                message,
+                session: Some(session),
+            });
+            self.drain_starts(cx);
+            cx.notify();
+            return;
+        }
+        // Kept to send again as it was, should the daemon refuse it for its
+        // claim and the person start anyway.
+        let retry = super::QueuedStart {
+            task: task.clone(),
+            project_ids: project_ids.clone(),
+            branch: branch.clone(),
+            agent_command: agent_command.clone(),
+            extras: extras.clone(),
+        };
         self.tasks.last_projects = project_ids.clone();
 
         // The work runs where its projects are: this machine's daemon, or a
@@ -1849,6 +1879,8 @@ impl HarnessPane {
                         hand_picked: extras.hand_picked,
                         // A person started this, not an agent.
                         started_by: None,
+                        claim: extras.claim,
+                        claim_note: None,
                     })
                     .and_then(|v| v.ok_or_else(|| "Missing start-work result".to_string()))
             })
@@ -1909,6 +1941,19 @@ impl HarnessPane {
                                 this.report_error(failures.join(" · "), cx);
                             }
                         }
+                        // Claimed on another machine: say where, and offer to
+                        // start anyway.
+                        Err(e) if okena_core::claims::is_refusal(&e) => {
+                            let message = e
+                                .split_once(okena_core::claims::REFUSED)
+                                .map(|(_, rest)| rest.to_string())
+                                .unwrap_or(e);
+                            this.tasks.claim_refused = Some(super::ClaimRefused {
+                                start: retry,
+                                message,
+                                session: None,
+                            });
+                        }
                         Err(e) => this.report_error(e, cx),
                     }
                     cx.notify();
@@ -1916,6 +1961,126 @@ impl HarnessPane {
             });
         })
         .detach();
+    }
+
+    /// An open session doing the work on `task` that this desktop shows, and
+    /// where it is, in words.
+    fn work_session_on(&self, task: &Task, cx: &Context<Self>) -> Option<(String, String)> {
+        let ws = self.workspace.read(cx);
+        let busy = ws
+            .projects()
+            .iter()
+            .find(|p| p.is_work_on(&task.id.external_id))?;
+        let place = if busy.connection_id.is_some() {
+            " on a connected machine"
+        } else {
+            ""
+        };
+        Some((
+            busy.id.clone(),
+            format!(
+                "{} is being worked on{place}, by session `{}`",
+                task.display_key, busy.name
+            ),
+        ))
+    }
+
+    /// "Start anyway": send the refused start again, overriding the claim.
+    fn start_anyway(&mut self, cx: &mut Context<Self>) {
+        let Some(refused) = self.tasks.claim_refused.take() else {
+            return;
+        };
+        let mut start = refused.start;
+        start.extras.claim = okena_core::claims::StartClaim::Override;
+        self.start_work(
+            &start.task,
+            start.project_ids,
+            start.branch,
+            start.agent_command,
+            start.extras,
+            cx,
+        );
+    }
+
+    /// The notice for a start refused for its task's claim.
+    fn render_claim_refused(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let refused = self.tasks.claim_refused.as_ref()?;
+        let t = theme(cx);
+        let mut buttons = h_flex().gap(px(8.0)).justify_end().child(self.small_button(
+            "claim-cancel",
+            "Cancel",
+            cx.listener(|this, _, _window, cx| {
+                this.tasks.claim_refused = None;
+                cx.notify();
+            }),
+            cx,
+        ));
+        if let Some(session) = refused.session.clone() {
+            buttons = buttons.child(self.small_button(
+                "claim-open",
+                "Open session",
+                cx.listener(move |this, _, _window, cx| {
+                    this.tasks.claim_refused = None;
+                    this.open_session(session.clone(), cx);
+                }),
+                cx,
+            ));
+        }
+        buttons = buttons.child(self.primary_button(
+            "claim-anyway",
+            "Start anyway",
+            cx.listener(|this, _, _window, cx| this.start_anyway(cx)),
+            cx,
+        ));
+        Some(
+            div()
+                .absolute()
+                .inset_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .bg(with_alpha(0x000000, 0.45))
+                .occlude()
+                .on_scroll(|_, _, cx| cx.stop_propagation())
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .child(
+                    v_flex()
+                        .w(px(480.0))
+                        .gap(px(10.0))
+                        .px(px(16.0))
+                        .py(px(14.0))
+                        .rounded(px(8.0))
+                        .border_1()
+                        .border_color(rgb(t.border))
+                        .bg(rgb(t.bg_primary))
+                        .child(
+                            div()
+                                .text_size(ui_text(14.0, cx))
+                                .text_color(rgb(t.text_primary))
+                                .child(format!(
+                                    "{} is already being worked on",
+                                    refused.start.task.display_key
+                                )),
+                        )
+                        .child(
+                            div()
+                                .text_size(ui_text_sm(cx))
+                                .text_color(rgb(t.text_secondary))
+                                .child(refused.message.clone()),
+                        )
+                        .child(
+                            div()
+                                .text_size(ui_text_ms(cx))
+                                .text_color(rgb(t.text_muted))
+                                .child(
+                                    "One agent works a task at a time. Start anyway only when \
+                                     that work has stopped and its claim was left behind.",
+                                ),
+                        )
+                        .child(buttons),
+                )
+                .into_any_element(),
+        )
     }
 
     /// Collect okena's signals for one task from the projects linked to it.
@@ -4888,6 +5053,7 @@ impl HarnessPane {
                     .into_any_element()
             })
             .children(self.render_start_form(cx))
+            .children(self.render_claim_refused(cx))
             .into_any_element()
     }
 }

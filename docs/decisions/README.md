@@ -31,3 +31,4 @@ on either side.
 - 0010 — [A project map is agent-written docs plus one validated manifest in the repo's knowledge root](0010-project-maps.md) — accepted (2026-09-13)
 - 0011 — [Links between projects are written into both projects' maps](0011-project-links-on-both-sides.md) — accepted (2026-09-13)
 - 0012 — [Extensions from git run as sandboxed WASM in the daemon and return declarative views](0012-wasm-extensions.md) — accepted (2026-09-18)
+- 0013 — [Claim a ticket in the tracker before any machine works on it](0013-ticket-claims.md) — accepted (2026-12-14)

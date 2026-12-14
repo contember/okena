@@ -176,6 +176,10 @@ lists each link with the connector to read it with, and quotes pasted notes
 tickets a source is a link in the proposal's `## Source` section, never quoted
 content. okena does not scaffold the change: the process picks its id.
 
+Each agent the process dispatches, by an intake label or `okena_start_work`,
+[claims its ticket](automations.md#ticket-claims) as it starts, so a ticket
+already worked on, here or on another machine, is not started twice.
+
 ### The link
 
 A session's change is agent-reported state on the session

@@ -295,9 +295,15 @@ pub struct Plan {
     pub finished: Option<RunStatus>,
 }
 
+/// Why a ticket is [`TicketPhase::External`] while another machine or
+/// session claims it (`okena_core::claims`).
+pub const CLAIMED_ELSEWHERE: &str = "claimed elsewhere";
+
 /// Decide what to start. `intake_owned` are the issue ids the label intake is
-/// working on: the run leaves those alone.
-pub fn plan(run: &mut ProjectRun, intake_owned: &[String]) -> Plan {
+/// working on, `claimed` the ones whose ticket carries the claim label
+/// (another machine, or a session started by hand): the run leaves both
+/// alone. A ticket left for its claim comes back once the claim is gone.
+pub fn plan(run: &mut ProjectRun, intake_owned: &[String], claimed: &[String]) -> Plan {
     let mut out = Plan::default();
     // Waiting or queued, from the blockers.
     let snapshot = run.tickets.clone();
@@ -306,9 +312,22 @@ pub fn plan(run: &mut ProjectRun, intake_owned: &[String]) -> Plan {
         .iter_mut()
         .filter(|t| t.role != TicketRole::Verify)
     {
+        if t.phase == TicketPhase::External
+            && t.reason == CLAIMED_ELSEWHERE
+            && !claimed.contains(&t.issue_id)
+            && !intake_owned.contains(&t.issue_id)
+        {
+            t.phase = TicketPhase::Waiting;
+            t.reason.clear();
+        }
         if matches!(t.phase, TicketPhase::Waiting | TicketPhase::Queued) {
             if intake_owned.contains(&t.issue_id) {
                 t.phase = TicketPhase::External;
+                continue;
+            }
+            if claimed.contains(&t.issue_id) {
+                t.phase = TicketPhase::External;
+                t.reason = CLAIMED_ELSEWHERE.to_string();
                 continue;
             }
             t.phase = if t.start_now || t.open_blockers(&snapshot).is_empty() {
@@ -676,7 +695,7 @@ mod tests {
     fn tickets_start_in_order_up_to_the_cap_and_wait_on_blockers() {
         let mut r = run();
         assert_eq!(r.verify().unwrap().key, "ENG-4");
-        let p = plan(&mut r, &[]);
+        let p = plan(&mut r, &[], &[]);
         assert_eq!(p.start, vec!["a", "b"]);
         assert_eq!(phase(&r, "ENG-3"), TicketPhase::Waiting);
         assert!(!p.start_qa);
@@ -684,7 +703,7 @@ mod tests {
         started(&mut r, "ENG-1", "s1");
         started(&mut r, "ENG-2", "s2");
         // Both slots taken: nothing more.
-        assert!(plan(&mut r, &[]).start.is_empty());
+        assert!(plan(&mut r, &[], &[]).start.is_empty());
 
         // One merges: ENG-3 still waits on ENG-2.
         follow(
@@ -694,7 +713,7 @@ mod tests {
             5,
         );
         assert_eq!(phase(&r, "ENG-1"), TicketPhase::Done);
-        assert!(plan(&mut r, &[]).start.is_empty());
+        assert!(plan(&mut r, &[], &[]).start.is_empty());
         assert_eq!(phase(&r, "ENG-3"), TicketPhase::Waiting);
 
         follow(
@@ -703,7 +722,7 @@ mod tests {
             LoopGoal::Merged,
             6,
         );
-        assert_eq!(plan(&mut r, &[]).start, vec!["c"]);
+        assert_eq!(plan(&mut r, &[], &[]).start, vec!["c"]);
     }
 
     #[test]
@@ -712,16 +731,16 @@ mod tests {
         let tasks = vec![task("a", "ENG-1", "One", TaskState::Todo)];
         let mut outside = blocks("x", "OPS-9", "a");
         merge_tickets(&mut r, &tasks, std::slice::from_ref(&outside), 0);
-        assert!(plan(&mut r, &[]).start.is_empty());
+        assert!(plan(&mut r, &[], &[]).start.is_empty());
         outside.blocker_state = TaskState::Done;
         merge_tickets(&mut r, &tasks, &[outside], 1);
-        assert_eq!(plan(&mut r, &[]).start, vec!["a"]);
+        assert_eq!(plan(&mut r, &[], &[]).start, vec!["a"]);
     }
 
     #[test]
     fn a_ticket_the_intake_owns_is_left_to_it() {
         let mut r = run();
-        let p = plan(&mut r, &["a".to_string()]);
+        let p = plan(&mut r, &["a".to_string()], &[]);
         assert_eq!(p.start, vec!["b"]);
         assert_eq!(phase(&r, "ENG-1"), TicketPhase::External);
         assert!(owned_by_run(std::slice::from_ref(&r), "b"));
@@ -730,6 +749,28 @@ mod tests {
         let tasks = vec![task("a", "ENG-1", "Data model", TaskState::Done)];
         merge_tickets(&mut r, &tasks, &[], 3);
         assert_eq!(phase(&r, "ENG-1"), TicketPhase::Done);
+    }
+
+    #[test]
+    fn a_ticket_claimed_elsewhere_waits_for_its_claim_to_go() {
+        let mut r = run();
+        let claimed = vec!["a".to_string()];
+        let p = plan(&mut r, &[], &claimed);
+        assert_eq!(p.start, vec!["b"]);
+        assert_eq!(phase(&r, "ENG-1"), TicketPhase::External);
+        assert_eq!(r.ticket_mut("ENG-1").unwrap().reason, CLAIMED_ELSEWHERE);
+        // Still claimed: still left alone.
+        assert!(!plan(&mut r, &[], &claimed).start.contains(&"a".to_string()));
+        // The claim was released without the work done: the run takes it.
+        assert!(plan(&mut r, &[], &[]).start.contains(&"a".to_string()));
+    }
+
+    #[test]
+    fn a_ticket_the_intake_owned_stays_external_after_it() {
+        let mut r = run();
+        plan(&mut r, &["a".to_string()], &[]);
+        plan(&mut r, &[], &[]);
+        assert_eq!(phase(&r, "ENG-1"), TicketPhase::External);
     }
 
     #[test]
@@ -775,7 +816,7 @@ mod tests {
                 1,
             );
         }
-        let p = plan(&mut r, &[]);
+        let p = plan(&mut r, &[], &[]);
         assert!(p.start_qa);
         // The daemon started it.
         r.qa.phase = QaPhase::Testing;
@@ -802,7 +843,7 @@ mod tests {
         // No fix ticket from the agent: after the grace, the run files one.
         let mut filed = false;
         for _ in 0..=FIX_GRACE_MINUTES {
-            filed |= plan(&mut r, &[]).file_fix;
+            filed |= plan(&mut r, &[], &[]).file_fix;
         }
         assert!(filed);
         assert!(fix_description(&r).contains("- Search returns matches"));
@@ -818,7 +859,7 @@ mod tests {
         tasks.push(task("f", "ENG-5", "Fix search", TaskState::Todo));
         merge_tickets(&mut r, &tasks, &[], 5);
         assert_eq!(r.ticket("ENG-5").unwrap().role, TicketRole::Fix);
-        let p = plan(&mut r, &[]);
+        let p = plan(&mut r, &[], &[]);
         assert_eq!(p.start, vec!["f"]);
         assert!(!p.rerun_qa);
         started(&mut r, "ENG-5", "s5");
@@ -828,7 +869,7 @@ mod tests {
             LoopGoal::Merged,
             6,
         );
-        assert!(plan(&mut r, &[]).rerun_qa);
+        assert!(plan(&mut r, &[], &[]).rerun_qa);
 
         r.qa.phase = QaPhase::Testing;
         r.qa.rounds = 2;
@@ -842,7 +883,7 @@ mod tests {
         };
         follow_qa(&mut r, Some(&passed), 7);
         assert_eq!(phase(&r, "ENG-4"), TicketPhase::Done);
-        assert_eq!(plan(&mut r, &[]).finished, Some(RunStatus::Done));
+        assert_eq!(plan(&mut r, &[], &[]).finished, Some(RunStatus::Done));
     }
 
     #[test]
@@ -865,7 +906,7 @@ mod tests {
             LoopGoal::Merged,
             2,
         );
-        assert!(!plan(&mut r, &[]).start_qa, "a failed build holds QA");
+        assert!(!plan(&mut r, &[], &[]).start_qa, "a failed build holds QA");
         assert_eq!(r.attention(), vec!["ENG-3 failed: its loop gave up"]);
 
         control(
@@ -876,7 +917,7 @@ mod tests {
             3,
         )
         .unwrap();
-        assert!(plan(&mut r, &[]).start_qa);
+        assert!(plan(&mut r, &[], &[]).start_qa);
         r.qa.phase = QaPhase::Testing;
         r.qa.rounds = 1;
         let failed = SessionView {
@@ -889,13 +930,13 @@ mod tests {
         };
         follow_qa(&mut r, Some(&failed), 4);
         assert_eq!(r.qa.phase, QaPhase::GaveUp);
-        assert_eq!(plan(&mut r, &[]).finished, Some(RunStatus::Failed));
+        assert_eq!(plan(&mut r, &[], &[]).finished, Some(RunStatus::Failed));
 
         // Retry QA gives it one more round.
         control(&mut r, RunControl::RetryQa, 5).unwrap();
         assert_eq!(r.qa.phase, QaPhase::Waiting);
         assert_eq!(r.spec.max_qa_rounds, 2);
-        assert!(plan(&mut r, &[]).start_qa);
+        assert!(plan(&mut r, &[], &[]).start_qa);
     }
 
     #[test]
@@ -912,7 +953,7 @@ mod tests {
     fn pause_stops_starts_and_start_now_jumps_the_queue_and_the_cap() {
         let mut r = run();
         control(&mut r, RunControl::Pause, 1).unwrap();
-        assert!(plan(&mut r, &[]).start.is_empty());
+        assert!(plan(&mut r, &[], &[]).start.is_empty());
         assert!(control(&mut r, RunControl::Pause, 1).is_err());
         control(&mut r, RunControl::Resume, 2).unwrap();
 
@@ -926,10 +967,10 @@ mod tests {
             3,
         )
         .unwrap();
-        assert_eq!(plan(&mut r, &[]).start, vec!["c"]);
+        assert_eq!(plan(&mut r, &[], &[]).start, vec!["c"]);
 
         control(&mut r, RunControl::Stop, 4).unwrap();
-        assert!(plan(&mut r, &[]).start.is_empty());
+        assert!(plan(&mut r, &[], &[]).start.is_empty());
         assert!(!r.status.is_active());
     }
 
@@ -1025,7 +1066,7 @@ mod tests {
         );
         assert_eq!(phase(&r, "ENG-1"), TicketPhase::Done);
         // No Verify ticket: the run ends when the builds do.
-        assert_eq!(plan(&mut r, &[]).finished, Some(RunStatus::Done));
+        assert_eq!(plan(&mut r, &[], &[]).finished, Some(RunStatus::Done));
 
         let mut t = RunTicket::new("b", "ENG-2");
         t.phase = TicketPhase::Starting;

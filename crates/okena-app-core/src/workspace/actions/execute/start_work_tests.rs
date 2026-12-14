@@ -303,6 +303,7 @@ impl Fixture {
             hand_picked: false,
             context: Vec::new(),
             started_by: Some(COORDINATOR.into()),
+            claim: Default::default(),
         };
         start_work_with(
             &mut self.ws,
@@ -804,6 +805,7 @@ fn a_start_a_person_makes_still_reports_a_plain_directory_and_goes_ahead() {
         hand_picked: false,
         context: Vec::new(),
         started_by: None,
+        claim: Default::default(),
     };
     let started = ok(start_work_with(
         &mut f.ws,
@@ -820,4 +822,59 @@ fn a_start_a_person_makes_still_reports_a_plain_directory_and_goes_ahead() {
     assert!(started["agent_session"].is_object());
     // Nobody's sub-agent.
     assert!(f.sub_agents().is_empty());
+}
+
+/// What the Tasks pane sends: a person's start of `key` in `alpha`.
+fn person_start(f: &mut Fixture, key: &str, claim: okena_core::claims::StartClaim) -> ActionResult {
+    let req = StartWork {
+        provider: "linear".into(),
+        task_external_id: key.into(),
+        project_ids: vec!["alpha".into()],
+        agent_root: None,
+        branch: None,
+        agent_command: None,
+        model: None,
+        note: None,
+        coordinate: false,
+        also: Vec::new(),
+        siblings: Vec::new(),
+        branches: Default::default(),
+        hand_picked: false,
+        context: Vec::new(),
+        started_by: None,
+        claim,
+    };
+    start_work_with(
+        &mut f.ws,
+        WindowId::Main,
+        &mut f.focus,
+        req,
+        &provider(),
+        &f.backend,
+        &f.terminals,
+        &f.settings,
+        &mut TestCx,
+    )
+}
+
+#[test]
+fn a_person_cannot_start_a_task_a_session_here_works_on_unless_they_insist() {
+    use okena_core::claims::{StartClaim, is_refusal};
+    let mut f = Fixture::new(&["alpha"]);
+    ok(person_start(&mut f, "QBL-1", StartClaim::Check));
+    let worktrees = f.worktrees();
+
+    let refused = err(person_start(&mut f, "QBL-1", StartClaim::Check));
+    assert!(is_refusal(&refused), "{refused}");
+    assert!(refused.contains("by session `QBL-1`"), "{refused}");
+    // Refused before anything was cut.
+    assert_eq!(f.worktrees(), worktrees);
+
+    // "Start anyway" is not refused for the session; what happens next is
+    // the start's own business (here the branch is taken).
+    if let ActionResult::Err(e) = person_start(&mut f, "QBL-1", StartClaim::Override) {
+        assert!(!is_refusal(&e), "{e}");
+    }
+    // Another task is free.
+    ok(person_start(&mut f, "QBL-2", StartClaim::Check));
 }

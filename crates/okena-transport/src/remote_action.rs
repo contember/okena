@@ -1186,6 +1186,8 @@ mod action_timeout_tests {
             hand_picked: false,
             context: Vec::new(),
             started_by: None,
+            claim: Default::default(),
+            claim_note: None,
         }
     }
 

@@ -130,6 +130,10 @@ pub(crate) struct TasksState {
     /// only honest way to do it — the alternative was a guard that silently
     /// dropped every start after the first.
     pub(crate) queued_starts: Vec<QueuedStart>,
+    /// A start refused because the task is claimed: another machine or a
+    /// session here works on it. Shown until the person starts anyway, opens
+    /// the session, or cancels.
+    pub(crate) claim_refused: Option<ClaimRefused>,
     /// How the selected task should be split among agents, when it has
     /// sub-tasks. Per-task, so switching tasks does not carry a choice made
     /// about a different breakdown.
@@ -171,6 +175,17 @@ pub(crate) struct TasksState {
     pub(crate) projects: project_detail::ProjectsState,
 }
 
+/// A start refused for its task's claim (`okena_core::claims`), kept so
+/// "Start anyway" sends it again as it was.
+pub(crate) struct ClaimRefused {
+    pub(crate) start: QueuedStart,
+    /// Where the task is being worked on, in words.
+    pub(crate) message: String,
+    /// The session working on it that this desktop shows, local or on a
+    /// connected machine, to offer opening instead.
+    pub(crate) session: Option<String>,
+}
+
 /// A start that has been asked for and is waiting for the one before it.
 pub(crate) struct QueuedStart {
     pub(crate) task: Task,
@@ -204,6 +219,9 @@ pub(crate) struct StartExtras {
     /// The model picked on the launcher for this launch; `None` runs the
     /// template's. Every agent one launch starts runs the same.
     pub(crate) model: Option<String>,
+    /// How the task's claim is treated: checked, or overridden by "Start
+    /// anyway".
+    pub(crate) claim: okena_core::claims::StartClaim,
 }
 
 /// State of the "Start work" dialog.
@@ -441,6 +459,7 @@ impl HarnessPane {
                 new_task_sources,
                 start_form: None,
                 queued_starts: Vec::new(),
+                claim_refused: None,
                 strategy: std::collections::HashMap::new(),
                 action: std::collections::HashMap::new(),
                 filter: task_filter::TaskFilter::default(),

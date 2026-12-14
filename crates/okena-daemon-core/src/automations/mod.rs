@@ -43,6 +43,12 @@ use crate::workspace_cx::DaemonWorkspaceCx;
 
 const STATE_FILE: &str = "automations_state.json";
 
+/// The task connection the intake reads (and claims made without a
+/// connection of their own fall back to).
+pub fn intake_connection(config: &AutomationsConfig) -> String {
+    intake::connection(config)
+}
+
 /// What an `automations_*` action asks the loop.
 pub enum Request {
     Status(oneshot::Sender<serde_json::Value>),
@@ -256,6 +262,8 @@ impl Engine {
     }
 
     async fn minute(&mut self) {
+        // Claims made by hand are followed whether or not automations run.
+        crate::claims::tick(&self.workspace).await;
         let config = self.config();
         if !config.enabled {
             return;

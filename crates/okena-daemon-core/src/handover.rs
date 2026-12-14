@@ -241,6 +241,9 @@ async fn send(ctx: &Context, project_id: String, to: String) -> Result<serde_jso
     .await;
     match outcome {
         Ok(arrived) => {
+            // The receiver claims the session's tickets there; this
+            // machine's claim goes without freeing them.
+            crate::claims::hand_over(&project_id).await;
             if let Err(e) = local(ctx, ActionRequest::AgentClose { project_id }).await {
                 log::warn!("[handover] moved, but closing the session here failed: {e}");
             }
@@ -518,15 +521,36 @@ async fn receive(ctx: &Context, bundle: HandoverBundle) -> Result<serde_json::Va
     })
     .await;
     let (branch, repo_path) = branch?;
+    let session = bundle.session.clone();
     let attached = local(
         ctx,
         ActionRequest::AgentHandoverAttach {
             bundle,
             repo_project_id,
-            branch,
+            branch: branch.clone(),
         },
     )
     .await;
+    // Work on tickets is claimed here now (`docs/reference/handover.md`).
+    if let Ok(Some(reply)) = &attached
+        && let Some(id) = reply["project_id"].as_str()
+        && session.purpose == Some(okena_core::harness::AgentPurpose::Work)
+    {
+        let tasks: Vec<_> = session
+            .task_ref
+            .iter()
+            .chain(&session.also_tasks)
+            .cloned()
+            .collect();
+        crate::claims::arrive(
+            tasks,
+            id.to_string(),
+            session.name.clone(),
+            repo_path.clone(),
+            branch,
+        )
+        .await;
+    }
     let _ =
         blocking(move || git(Path::new(&repo_path), &["update-ref", "-d", &local_ref]).map(|_| ()))
             .await;

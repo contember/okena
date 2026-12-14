@@ -13,7 +13,8 @@ use crate::provider::{
     task_branch_name,
 };
 use okena_core::tasks::{
-    GroupAxis, GroupMilestone, Task, TaskBlocker, TaskGroup, TaskGroupDetail, TaskId, TaskKind, TaskState,
+    GroupAxis, GroupMilestone, Task, TaskBlocker, TaskComment, TaskGroup, TaskGroupDetail, TaskId, TaskKind,
+    TaskState,
 };
 use okena_transport::http::{self, HttpError, HttpRequest};
 use std::time::Duration;
@@ -395,6 +396,20 @@ mutation CreateComment($issueId: String!, $body: String!) {
   commentCreate(input: { issueId: $issueId, body: $body }) {
     success
   }
+}
+"#;
+
+const QUERY_COMMENTS: &str = r#"
+query IssueComments($id: String!) {
+  issue(id: $id) {
+    comments(first: 100) { nodes { id body createdAt } }
+  }
+}
+"#;
+
+const MUTATION_DELETE_COMMENT: &str = r#"
+mutation DeleteComment($id: String!) {
+  commentDelete(id: $id) { success }
 }
 "#;
 
@@ -1252,6 +1267,61 @@ impl TaskProvider for LinearProvider {
         }
     }
 
+    fn list_comments(&self, id: &TaskId) -> Result<Vec<TaskComment>, TaskError> {
+        check_provider(id)?;
+        let data = self.graphql(
+            "linear.comments",
+            QUERY_COMMENTS,
+            serde_json::json!({ "id": id.external_id }),
+        )?;
+        let nodes = data
+            .get("issue")
+            .and_then(|i| i.get("comments"))
+            .and_then(|c| c.get("nodes"))
+            .and_then(|n| n.as_array())
+            .ok_or_else(|| TaskError::Protocol {
+                provider: PROVIDER_ID,
+                message: format!("no comments for issue `{}`", id.external_id),
+            })?;
+        let mut comments: Vec<TaskComment> = nodes
+            .iter()
+            .filter_map(|n| {
+                Some(TaskComment {
+                    id: n.get("id")?.as_str()?.to_string(),
+                    body: n.get("body").and_then(|b| b.as_str()).unwrap_or_default().to_string(),
+                    created_at: n
+                        .get("createdAt")
+                        .and_then(|b| b.as_str())
+                        .unwrap_or_default()
+                        .to_string(),
+                })
+            })
+            .collect();
+        comments.sort_by(|a, b| a.created_at.cmp(&b.created_at));
+        Ok(comments)
+    }
+
+    fn delete_comment(&self, comment_id: &str) -> Result<(), TaskError> {
+        let data = self.graphql(
+            "linear.comment_delete",
+            MUTATION_DELETE_COMMENT,
+            serde_json::json!({ "id": comment_id }),
+        )?;
+        let ok = data
+            .get("commentDelete")
+            .and_then(|c| c.get("success"))
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        if ok {
+            Ok(())
+        } else {
+            Err(TaskError::Protocol {
+                provider: PROVIDER_ID,
+                message: "commentDelete reported failure".into(),
+            })
+        }
+    }
+
     fn list_labeled(&self, label: &str, mine_only: bool) -> Result<Vec<Task>, TaskError> {
         let data = self.graphql(
             "linear.labeled",
@@ -1821,6 +1891,11 @@ mod mock_tests {
                     json!({ "data": { "issueUpdate": { "success": true, "issue": issue_node() } } })
                 }
                 "CreateComment" => json!({ "data": { "commentCreate": { "success": true } } }),
+                "IssueComments" => json!({ "data": { "issue": { "comments": { "nodes": [
+                    { "id": "c2", "body": "second", "createdAt": "2026-01-02T00:00:00.000Z" },
+                    { "id": "c1", "body": "first", "createdAt": "2026-01-01T00:00:00.000Z" },
+                ] } } } }),
+                "DeleteComment" => json!({ "data": { "commentDelete": { "success": true } } }),
                 "IssueStates" => json!({ "data": { "issue": { "id": UUID, "team": { "states": {
                     "nodes": [
                         { "id": "s-todo", "name": "Todo", "type": "unstarted", "position": 0.0 },
@@ -1907,6 +1982,22 @@ mod mock_tests {
         let vars = variables(&sent, "CreateComment");
         assert_eq!(vars["issueId"], UUID);
         assert_eq!(vars["body"], "Picked up");
+    }
+
+    #[test]
+    fn comments_are_read_oldest_first_and_deleted_by_id() {
+        let _net = NET.lock().unwrap_or_else(|e| e.into_inner());
+        let sent = Sent::default();
+        let _mock = linear_api(sent.clone());
+
+        let comments = provider().list_comments(&by_key()).expect("reads");
+        let ids: Vec<&str> = comments.iter().map(|c| c.id.as_str()).collect();
+        assert_eq!(ids, ["c1", "c2"]);
+        assert_eq!(comments[0].body, "first");
+        assert_eq!(variables(&sent, "IssueComments")["id"], "QBL-9");
+
+        provider().delete_comment("c2").expect("deletes");
+        assert_eq!(variables(&sent, "DeleteComment")["id"], "c2");
     }
 
     #[test]

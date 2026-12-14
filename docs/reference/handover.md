@@ -28,6 +28,11 @@ The other machine then:
 3. cuts a worktree of it, running the usual creation hooks (ports, env files);
 4. starts the session with `claude --resume <id>` and a note saying what moved, which directory and branch it now has, and that dev servers and ports did not come along. It then continues the task, or keeps waiting if it was waiting on you.
 
+A work session's tickets are [claimed](automations.md#ticket-claims) on the
+other machine (label and a comment naming it), over this machine's claim;
+this machine then deletes only its own claim comment and stops following
+the ticket, so closing the session here does not free it.
+
 When that succeeds, the session here is **closed**. Its worktree and branch stay, as Close always leaves them. If any step fails after the agent was stopped, the agent is resumed here and nothing changes.
 
 ## Requirements and limits

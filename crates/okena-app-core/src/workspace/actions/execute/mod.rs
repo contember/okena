@@ -1397,11 +1397,14 @@ pub fn execute_action(
             hand_picked,
             context,
             started_by,
+            claim,
+            claim_note: _,
         } => tasks::start_work(
             ws,
             window_id,
             focus_manager,
             tasks::StartWork {
+                claim,
                 provider,
                 task_external_id,
                 project_ids,

@@ -385,6 +385,21 @@ impl Task {
     }
 }
 
+/// One comment on a task, as the provider reads it back.
+///
+/// What a ticket claim is read from (`crate::claims`): which machine and
+/// session work on a ticket, and which of two claims came first.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskComment {
+    /// The provider's id for the comment, for deleting it.
+    pub id: String,
+    /// Markdown.
+    pub body: String,
+    /// RFC 3339, as the provider writes it.
+    #[serde(default)]
+    pub created_at: String,
+}
+
 /// One "blocked by" relation inside a group: `task` cannot start until
 /// `blocker` is finished. The blocker may sit outside the group, so its key
 /// and state come along rather than being looked up among the group's tasks.

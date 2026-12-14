@@ -3,7 +3,7 @@
 //! Adding Jira or Azure DevOps later means implementing [`TaskProvider`] and
 //! registering it — no changes in the daemon or the harness UI.
 
-use okena_core::tasks::{Task, TaskId, TaskState};
+use okena_core::tasks::{Task, TaskComment, TaskId, TaskState};
 use std::fmt;
 
 /// How a provider's credentials are supplied.
@@ -265,6 +265,24 @@ pub trait TaskProvider: Send + Sync {
         Err(TaskError::Unsupported {
             provider: self.id(),
             what: "commenting on tasks",
+        })
+    }
+
+    /// A task's comments, oldest first: what a ticket claim is read from
+    /// (`okena_core::claims`).
+    fn list_comments(&self, _id: &TaskId) -> Result<Vec<TaskComment>, TaskError> {
+        Err(TaskError::Unsupported {
+            provider: self.id(),
+            what: "reading comments",
+        })
+    }
+
+    /// Delete one of a task's comments, by the id [`Self::list_comments`]
+    /// gave it: how a claim that ends without work done is taken back.
+    fn delete_comment(&self, _comment_id: &str) -> Result<(), TaskError> {
+        Err(TaskError::Unsupported {
+            provider: self.id(),
+            what: "deleting comments",
         })
     }
 

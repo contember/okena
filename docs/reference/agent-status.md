@@ -199,7 +199,8 @@ task, or beside it, for a session with neither) in the sidebar card's menu,
 the session panel's ⋯ menu and the spec card's ⋯ menu sends
 `AgentStartInGroup`: a new free-form session in the same directory, linked
 to the same task (a link, not a work session: no worktrees, no ticket
-moved), carrying the same change, named after the group's top session with
+moved, and the ticket's [claim](automations.md#ticket-claims) is neither
+checked nor written), carrying the same change, named after the group's top session with
 its number in the group (`Search #2`), and nested under that top session.
 It is briefed to work alongside the others when there is a change or a task,
 and starts bare otherwise. A daemon from before groups refuses it, and the

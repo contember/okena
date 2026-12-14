@@ -662,6 +662,10 @@ pub(super) struct StartWork {
     pub(super) context: Vec<okena_core::context::ContextRef>,
     /// The agent session making this start, when an agent is.
     pub(super) started_by: Option<String>,
+    /// How the ticket's claim is treated. The ticket itself is claimed by
+    /// the daemon before this runs; here only this machine's own sessions
+    /// are checked (`refuse_local_work`).
+    pub(super) claim: okena_core::claims::StartClaim,
 }
 
 /// Start work on a task across one or more projects.
@@ -737,6 +741,7 @@ fn start_work_with(
         hand_picked,
         context: context_refs,
         started_by,
+        claim,
     } = req;
     // Named twice, a project would be cut two worktrees on one branch.
     let project_ids = unique(project_ids);
@@ -919,6 +924,14 @@ fn start_work_with(
         }
     }
     let several = work.len() > 1;
+
+    // ── A session here already on it: one agent per task ────────────────────
+    // An agent's start is checked below, with what it may reuse.
+    if started_by.is_none()
+        && let Err(e) = refuse_local_work(ws, claim, &work)
+    {
+        return ActionResult::Err(e);
+    }
 
     // ── A start an agent makes: settled before anything is created ───────────
     let strict = started_by.is_some();
@@ -1500,6 +1513,36 @@ fn check_sub_agent_start(
     Ok(reusable)
 }
 
+/// Refuse a start on a task a session on this machine already works on,
+/// unless a person said to start anyway.
+///
+/// The ticket's claim says the same across machines; this catches what the
+/// claim cannot: a provider without labels, a team without the label, a
+/// session started before claims.
+fn refuse_local_work(
+    ws: &Workspace,
+    claim: okena_core::claims::StartClaim,
+    work: &[(okena_core::tasks::Task, String)],
+) -> Result<(), String> {
+    if claim == okena_core::claims::StartClaim::Override {
+        return Ok(());
+    }
+    for (task, _) in work {
+        if let Some(busy) = ws
+            .data
+            .projects
+            .iter()
+            .find(|s| is_agent_on(s, "", &task.id.external_id))
+        {
+            return Err(okena_core::claims::refusal_local(
+                &task.display_key,
+                &busy.name,
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Whether `session` is an agent doing the task `external_id`, other than the
 /// one asking.
 ///
@@ -1511,12 +1554,7 @@ fn is_agent_on(
     starter: &str,
     external_id: &str,
 ) -> bool {
-    session.id != starter
-        && session.is_agent_session()
-        && !session.is_closed()
-        && session.works_on(external_id)
-        && session.purpose() == Some(okena_core::harness::AgentPurpose::Work)
-        && (session.repo_ids.is_empty() || session.started_by.is_some())
+    session.id != starter && session.is_work_on(external_id)
 }
 
 /// Whether the repository at `repo_path` has the local branch `branch`.
@@ -1992,6 +2030,8 @@ mod tests {
             hand_picked: false,
             context: Vec::new(),
             started_by: None,
+            claim: Default::default(),
+            claim_note: None,
         };
         assert!(execute_task_provider_action(&start).is_none());
         assert!(

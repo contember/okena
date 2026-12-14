@@ -255,10 +255,19 @@ impl Engine {
         let verify = (run.qa.rounds > 0)
             .then(|| run.verify().map(|v| v.issue_id.clone()))
             .flatten();
+        // Tickets claimed by another machine or a session started by hand
+        // (the claim label), not by this run's own workers.
+        let mut claimed: Vec<String> = Vec::new();
         match read_project(&run.spec, verify).await {
             Ok((tasks, blockers)) => {
                 run.last_error = None;
                 decide::merge_tickets(&mut run, &tasks, &blockers, now);
+                let prefix = &config.intake.label_prefix;
+                claimed = tasks
+                    .iter()
+                    .filter(|t| okena_core::claims::is_claimed(&t.labels, prefix))
+                    .map(|t| t.id.external_id.clone())
+                    .collect();
             }
             Err(e) => {
                 log::warn!("[automations] run {}: {e}", run.id);
@@ -302,7 +311,7 @@ impl Engine {
             .filter(|e| e.status.is_active())
             .map(|e| e.issue_id.clone())
             .collect();
-        let plan = decide::plan(&mut run, &owned);
+        let plan = decide::plan(&mut run, &owned, &claimed);
         for issue in &plan.start {
             self.start_ticket(config, &mut run, issue).await;
             self.store(&run);
@@ -359,6 +368,10 @@ impl Engine {
             "task_external_id": issue,
             "project_ids": [run.repo_id],
             "note": note,
+            // The run writes the outcome itself, and never starts a ticket
+            // claimed elsewhere.
+            "claim": "automation",
+            "claim_note": format!("Project run: {}.", run.spec.group_name),
         });
         if let Some(model) = &run.spec.model {
             action["model"] = model.clone().into();
@@ -392,7 +405,16 @@ impl Engine {
                     }
                     self.nest(run, &session).await;
                 }
-                self.label_started(config, run, issue, &branch).await;
+                self.mark_started(run, issue).await;
+            }
+            // Claimed on another machine, or lost the claim to one: left to
+            // it until its claim goes.
+            Err(e) if okena_core::claims::is_refusal(&e) => {
+                t.phase = TicketPhase::External;
+                t.reason = decide::CLAIMED_ELSEWHERE.to_string();
+                t.attempts = t.attempts.saturating_sub(1);
+                t.started_at = None;
+                run.log(now, format!("{key} is claimed elsewhere: {e}"));
             }
             Err(e) => {
                 t.phase = TicketPhase::Failed;
@@ -460,38 +482,19 @@ impl Engine {
         }
     }
 
-    /// Label and comment a started ticket as the intake does, so the intake
-    /// and other machines leave it alone.
-    async fn label_started(
-        &self,
-        config: &AutomationsConfig,
-        run: &ProjectRun,
-        issue: &str,
-        branch: &str,
-    ) {
-        let running = config.intake.label(intake::RUNNING);
-        let comment = format!(
-            "🛠 okena project run on `{}` started this, branch `{branch}`.",
-            run.host
-        );
+    /// Move a started ticket to In Progress. Its claim (the `running` label
+    /// and a comment naming this machine) was written by the start.
+    async fn mark_started(&self, run: &ProjectRun, issue: &str) {
         let provider = run.spec.provider.clone();
         let id = TaskId::new("linear", issue);
-        let written = tokio::task::spawn_blocking(move || {
-            let p = okena_tasks::provider_for(&provider).ok_or("no task connection")?;
+        let _ = tokio::task::spawn_blocking(move || {
+            let p = okena_tasks::provider_for(&provider)?;
             if let Err(e) = p.set_state(&id, TaskState::InProgress) {
                 log::warn!("[automations] run: moving {} to in progress: {e}", id.external_id);
             }
-            // A team without the label is no reason to stop.
-            if let Err(e) = p.edit_labels(&id, &[running], &[]) {
-                log::warn!("[automations] run: labelling {}: {e}", id.external_id);
-            }
-            p.add_comment(&id, &comment).map_err(|e| e.to_string())
+            Some(())
         })
-        .await
-        .unwrap_or_else(|e| Err(e.to_string()));
-        if let Err(e) = written {
-            log::warn!("[automations] run {}: writing the start to {issue}: {e}", run.id);
-        }
+        .await;
     }
 
     /// Write finished tickets' outcomes to them: the intake's labels and a
@@ -539,6 +542,9 @@ impl Engine {
             "task_external_id": verify.issue_id,
             "project_ids": [run.repo_id],
             "note": brief,
+            // QA tests what the run built; the Verify ticket is the run's
+            // own and is neither checked nor claimed.
+            "claim": "keep",
         });
         if let Some(model) = &run.spec.model {
             action["model"] = model.clone().into();
