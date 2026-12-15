@@ -881,7 +881,8 @@ fn pr_info_from_node(
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty());
-    let is_closed_pr = !node.is_draft && matches!(node.state.as_str(), "MERGED" | "CLOSED");
+    // A draft can be closed too: closed is closed, draft or not.
+    let is_closed_pr = matches!(node.state.as_str(), "MERGED" | "CLOSED");
     if is_closed_pr && !closed_pr_head_matches(head_oid, current_sha, pushed_sha) {
         return None;
     }
@@ -893,17 +894,16 @@ fn pr_info_of(node: PrNode) -> Option<crate::PrInfo> {
     if !node.url.starts_with("http") {
         return None;
     }
-    let state = if node.is_draft {
-        crate::PrState::Draft
-    } else {
-        match node.state.as_str() {
-            "OPEN" => crate::PrState::Open,
-            "MERGED" => crate::PrState::Merged,
-            "CLOSED" => crate::PrState::Closed,
-            other => {
-                log::warn!("Unknown PR state '{}', defaulting to Open", other);
-                crate::PrState::Open
-            }
+    // Merged or closed first: GitHub keeps `isDraft` on a draft it closed,
+    // and reading that as Draft left the PR open on the card, polled forever.
+    let state = match node.state.as_str() {
+        "MERGED" => crate::PrState::Merged,
+        "CLOSED" => crate::PrState::Closed,
+        _ if node.is_draft => crate::PrState::Draft,
+        "OPEN" => crate::PrState::Open,
+        other => {
+            log::warn!("Unknown PR state '{}', defaulting to Open", other);
+            crate::PrState::Open
         }
     };
     let base = node
@@ -1679,6 +1679,23 @@ mod tests {
         );
         let pr = pr_info_from_node(node, Some("local"), Some("pushed")).expect("should parse");
         assert_eq!(pr.state, crate::PrState::Closed);
+    }
+
+    #[test]
+    fn a_closed_draft_reads_closed_not_draft() {
+        // GitHub keeps `isDraft` on a draft it closed.
+        let node = pr_node(
+            r#"{"url":"https://github.com/o/r/pull/6","state":"CLOSED","isDraft":true,"number":6,"baseRefName":"main","headRefOid":"abc123"}"#,
+        );
+        let pr = pr_info_from_node(node, Some("abc123"), None).expect("at the current head");
+        assert_eq!(pr.state, crate::PrState::Closed);
+        assert!(pr.readiness.is_none(), "nothing left in a closed PR's way");
+
+        // And like any closed PR, an old one is not the branch's any more.
+        let node = pr_node(
+            r#"{"url":"https://github.com/o/r/pull/6","state":"CLOSED","isDraft":true,"number":6,"baseRefName":"main","headRefOid":"oldsha"}"#,
+        );
+        assert!(pr_info_from_node(node, Some("newsha"), Some("newsha")).is_none());
     }
 
     #[test]

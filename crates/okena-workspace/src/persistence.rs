@@ -1085,6 +1085,18 @@ pub(crate) fn migrate_workspace(mut data: WorkspaceData) -> WorkspaceData {
         data.version = 2;
     }
 
+    // Not a version step: the on-disk format is unchanged (an upstream
+    // v0.45 reads it), and once clean this finds nothing. A session in a
+    // repository's main checkout used to record, at every turn's end,
+    // whatever branch was checked out there as its own work, so every
+    // session sharing that checkout showed the same branches and PRs. A branch
+    // recorded on two or more of them is no one's in particular: dropped from
+    // all of them, with its PRs.
+    let dropped = drop_shared_checkout_branches(&mut data.projects);
+    if dropped > 0 {
+        log::info!("Dropped {dropped} branch records sessions picked up from a shared checkout");
+    }
+
     if original_version != data.version {
         log::info!(
             "Workspace migrated from v{} to v{}",
@@ -1094,6 +1106,68 @@ pub(crate) fn migrate_workspace(mut data: WorkspaceData) -> WorkspaceData {
     }
 
     data
+}
+
+/// Drop from every agent session rooted in a repository's main checkout the
+/// pushed branches (and the PRs found for them) that another session rooted
+/// there also has. Returns how many branch records went.
+fn drop_shared_checkout_branches(projects: &mut [ProjectData]) -> usize {
+    use std::collections::HashSet;
+    // A repository's main checkout: a project of its own, not a worktree and
+    // not a session.
+    let checkouts: HashSet<String> = projects
+        .iter()
+        .filter(|p| p.worktree_info.is_none() && !p.is_any_agent_session())
+        .map(|p| p.path.clone())
+        .collect();
+    // (root, repo, branch) → how many sessions rooted there recorded it.
+    let mut seen: HashMap<(String, String, String), usize> = HashMap::new();
+    for p in projects.iter() {
+        if !p.is_any_agent_session() || !checkouts.contains(&p.path) {
+            continue;
+        }
+        let Some(agent) = p.agent.as_ref() else {
+            continue;
+        };
+        for b in &agent.pushed_branches {
+            *seen
+                .entry((p.path.clone(), b.repo_path.clone(), b.branch.clone()))
+                .or_default() += 1;
+        }
+    }
+    let mut dropped = 0;
+    for p in projects.iter_mut() {
+        if !p.is_any_agent_session() || !checkouts.contains(&p.path) {
+            continue;
+        }
+        let root = p.path.clone();
+        let Some(agent) = p.agent.as_mut() else {
+            continue;
+        };
+        let shared = |repo: &str, branch: &str| {
+            seen.get(&(root.clone(), repo.to_string(), branch.to_string()))
+                .is_some_and(|n| *n > 1)
+        };
+        let gone: Vec<(String, String)> = agent
+            .pushed_branches
+            .iter()
+            .filter(|b| shared(&b.repo_path, &b.branch))
+            .map(|b| (b.repo_path.clone(), b.branch.clone()))
+            .collect();
+        if gone.is_empty() {
+            continue;
+        }
+        dropped += gone.len();
+        agent
+            .pushed_branches
+            .retain(|b| !gone.contains(&(b.repo_path.clone(), b.branch.clone())));
+        agent.tracked_prs.retain(|t| {
+            !t.branch
+                .as_ref()
+                .is_some_and(|branch| gone.contains(&(t.repo_path.clone(), branch.clone())))
+        });
+    }
+    dropped
 }
 
 /// Remove stale worktrees and interrupted pending projects whose directories
@@ -2626,6 +2700,53 @@ mod tests {
         };
         let migrated = migrate_workspace(data);
         assert_eq!(migrated.version, WORKSPACE_VERSION);
+    }
+
+    #[test]
+    fn loading_drops_branches_sessions_picked_up_from_a_shared_checkout() {
+        let pushed = |branches: &[&str]| {
+            serde_json::json!({
+                "pushed_branches": branches.iter().map(|b| serde_json::json!({
+                    "project": "repo", "repo_path": "/r", "branch": b,
+                })).collect::<Vec<_>>(),
+                "tracked_prs": branches.iter().enumerate().map(|(n, b)| serde_json::json!({
+                    "project": "repo", "repo_path": "/r", "branch": b,
+                    "number": n + 1, "url": format!("https://x/pull/{b}"), "state": "Open",
+                })).collect::<Vec<_>>(),
+            })
+        };
+        let session = |id: &str, path: &str, branches: &[&str]| {
+            serde_json::json!({
+                "id": id, "name": id, "path": path, "layout": null,
+                "custom_session": id, "agent": pushed(branches),
+            })
+        };
+        let json = serde_json::json!({
+            "version": WORKSPACE_VERSION,
+            "projects": [
+                { "id": "repo", "name": "repo", "path": "/r", "layout": null },
+                // Two sessions in the repo's main checkout: `other` was
+                // checked out there and both recorded it; `mine` only one.
+                session("a", "/r", &["other", "mine"]),
+                session("b", "/r", &["other"]),
+                // A session in a checkout of its own keeps everything.
+                session("c", "/elsewhere", &["other"]),
+            ],
+            "project_order": ["repo"],
+        });
+        let data: WorkspaceData = serde_json::from_value(json).unwrap();
+        assert!(data.projects[1].is_any_agent_session(), "fixture is a session");
+        let migrated = migrate_workspace(data);
+        assert_eq!(migrated.version, WORKSPACE_VERSION);
+        let branches = |id: &str| {
+            let agent = migrated.projects.iter().find(|p| p.id == id).unwrap().agent.as_ref().unwrap();
+            let pushed: Vec<_> = agent.pushed_branches.iter().map(|b| b.branch.clone()).collect();
+            let prs: Vec<_> = agent.tracked_prs.iter().filter_map(|t| t.branch.clone()).collect();
+            (pushed, prs)
+        };
+        assert_eq!(branches("a"), (vec!["mine".to_string()], vec!["mine".to_string()]));
+        assert_eq!(branches("b"), (vec![], vec![]));
+        assert_eq!(branches("c"), (vec!["other".to_string()], vec!["other".to_string()]));
     }
 
     #[test]

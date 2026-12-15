@@ -4506,20 +4506,32 @@ pub async fn daemon_command_loop(
                         agent_activity.record_hook_event(&terminal_id, event);
                         let turn_ended =
                             event == okena_core::agent_activity::AgentHookEvent::TurnEnded;
-                        let session = workspace
-                            .lock()
-                            .find_project_for_terminal(&terminal_id)
-                            .map(|p| (p.id.clone(), p.path.clone()));
-                        if let Some((session_id, root)) = session
-                            && (pushed_from.is_some() || turn_ended)
+                        // A turn's end looks only in a checkout the session has
+                        // to itself: in one shared with others, or in a repo's
+                        // main checkout, the branch there is not its work.
+                        let session = {
+                            let ws = workspace.lock();
+                            ws.find_project_for_terminal(&terminal_id).map(|p| {
+                                let shared = ws.data.projects.iter().any(|o| {
+                                    o.id != p.id
+                                        && o.is_any_agent_session()
+                                        && !o.is_closed()
+                                        && o.path == p.path
+                                });
+                                (p.id.clone(), p.path.clone(), shared)
+                            })
+                        };
+                        if let Some((session_id, root, shared)) = session
+                            && (pushed_from.is_some() || (turn_ended && !shared))
                         {
-                            let explicit = pushed_from.is_some();
-                            let dir = pushed_from.unwrap_or(root);
-                            let found = tokio::task::spawn_blocking(move || {
-                                crate::session_pushes::pushed_branch_at(
+                            let found = tokio::task::spawn_blocking(move || match pushed_from {
+                                Some(dir) => crate::session_pushes::pushed_branch_at(
                                     std::path::Path::new(&dir),
-                                    explicit,
-                                )
+                                    true,
+                                ),
+                                None => crate::session_pushes::turn_end_branch(
+                                    std::path::Path::new(&root),
+                                ),
                             })
                             .await
                             .ok()

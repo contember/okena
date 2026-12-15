@@ -45,6 +45,17 @@ pub fn pushed_branch_at(dir: &Path, explicit: bool) -> Option<PushedBranch> {
     })
 }
 
+/// The branch a turn's end records for a session rooted at `dir`: only in a
+/// linked worktree. A repository's main checkout is where people and other
+/// sessions switch branches; what is checked out there at a turn's end says
+/// nothing about this session, and recording it put every branch anyone
+/// checked out there on every session rooted in it. A push the session's
+/// hook sees is recorded wherever it ran ([`pushed_branch_at`], explicit).
+pub fn turn_end_branch(dir: &Path) -> Option<PushedBranch> {
+    git::linked_worktree_checkout(dir)?;
+    pushed_branch_at(dir, false)
+}
+
 /// The main checkout of the repository at `dir`: the directory holding its
 /// common `.git`, so a linked worktree resolves to the checkout it came from,
 /// which is still there once the worktree is removed.
@@ -84,7 +95,7 @@ pub fn record_pushed_branch(
 
 #[cfg(test)]
 mod tests {
-    use super::{pushed_branch_at, record_pushed_branch};
+    use super::{pushed_branch_at, record_pushed_branch, turn_end_branch};
     use okena_core::harness::PushedBranch;
     use std::path::Path;
     use std::process::Command;
@@ -179,6 +190,35 @@ mod tests {
         git(&root, &["checkout", "-q", "feat/y"]);
         let pushed = pushed_branch_at(&root, false).expect("pushed, with an upstream");
         assert_eq!(pushed.branch, "feat/y");
+    }
+
+    #[test]
+    fn a_turn_end_in_a_main_checkout_records_nothing_only_in_a_worktree_of_its_own() {
+        let (tmp, root) = repo();
+        let wt = okena_core::fs::canonical(tmp.path()).join("app-wt");
+        // Both branches pushed, set up before the repository is first read.
+        git(&root, &["branch", "feat/main-side"]);
+        git(&root, &["branch", "feat/own"]);
+        git(&root, &["config", "remote.origin.url", "git@github.com:o/app.git"]);
+        git(
+            &root,
+            &["config", "remote.origin.fetch", "+refs/heads/*:refs/remotes/origin/*"],
+        );
+        for b in ["feat/main-side", "feat/own"] {
+            git(&root, &["update-ref", &format!("refs/remotes/origin/{b}"), "HEAD"]);
+            git(&root, &["config", &format!("branch.{b}.remote"), "origin"]);
+            git(&root, &["config", &format!("branch.{b}.merge"), &format!("refs/heads/{b}")]);
+        }
+        git(&root, &["checkout", "-q", "feat/main-side"]);
+        git(&root, &["worktree", "add", "-q", wt.to_str().unwrap(), "feat/own"]);
+
+        // Someone checked a pushed branch out in the main checkout: not the
+        // work of every session rooted there.
+        assert_eq!(turn_end_branch(&root), None);
+        // A push the hook saw there still counts.
+        assert!(pushed_branch_at(&root, true).is_some());
+        let own = turn_end_branch(&wt).expect("its own worktree's pushed branch");
+        assert_eq!(own.branch, "feat/own");
     }
 
     #[test]
