@@ -175,7 +175,12 @@ impl AgentSessionPanel {
     }
 
     /// A section's label with its count.
-    fn section_heading(&self, label: &str, count: Option<usize>, cx: &App) -> AnyElement {
+    pub(super) fn section_heading(
+        &self,
+        label: &str,
+        count: Option<usize>,
+        cx: &App,
+    ) -> AnyElement {
         let t = theme(cx);
         h_flex()
             .w_full()
@@ -975,6 +980,9 @@ impl AgentSessionPanel {
                 }
             }
         }
+
+        // ── Wireframes (wireframe.rs) ────────────────────────────────────────
+        body = body.children(self.render_wireframes(info, cx));
 
         // ── Where to try it (test_env.rs) ────────────────────────────────────
         if !info.closed() {

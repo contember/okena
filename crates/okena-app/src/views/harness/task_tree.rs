@@ -3,7 +3,7 @@
 
 use std::collections::HashSet;
 
-use okena_core::tasks::{GroupAxis, Task, TaskGroup};
+use okena_core::tasks::{GroupAxis, GroupRole, MemberGroup, Task, TaskGroup};
 
 use super::tasks_view::{TaskRow, order_rows};
 
@@ -72,6 +72,9 @@ pub(super) fn section_rows<'a>(
 pub(super) struct ProjectRows {
     /// `None` for the tasks that are in no project.
     pub project: Option<TaskGroup>,
+    /// How you stand in it when you lead it or are a member: "yours", as
+    /// against a project that is only here because a task of yours is.
+    pub role: Option<GroupRole>,
     /// How many of the rows are the section's own tasks. Context rows hold
     /// the tree together and are not counted, as in the section's own count.
     pub count: usize,
@@ -146,6 +149,7 @@ pub(super) fn by_project(rows: Vec<TaskRow>) -> Result<Vec<ProjectRows>, Vec<Tas
             None => {
                 groups.push(ProjectRows {
                     project,
+                    role: None,
                     count: 0,
                     milestones: Vec::new(),
                 });
@@ -178,6 +182,82 @@ pub(super) fn by_project(rows: Vec<TaskRow>) -> Result<Vec<ProjectRows>, Vec<Tas
         group.milestones.sort_by_key(|m| m.milestone.is_none());
     }
     groups.sort_by_key(|g| g.project.is_none());
+    Ok(groups)
+}
+
+/// Add the projects you lead or are a member of to a section's projects.
+///
+/// A project already headed here is marked with your role. One that is not —
+/// none of its tasks is yours, or every one of them is in `elsewhere` (the
+/// other section's projects) — gets a heading of its own with no rows, so it
+/// can still be selected, specced and run. Those come after the projects that
+/// hold tasks, started first and then the most recently updated, and before
+/// the tasks in no project. `members` is expected already narrowed by any
+/// filter.
+///
+/// `grouped` is [`by_project`]'s answer: rows in no project at all stay as
+/// they are unless a member project needs a heading, when they go under "No
+/// project" last like anywhere else.
+pub(super) fn with_member_projects(
+    grouped: Result<Vec<ProjectRows>, Vec<TaskRow>>,
+    members: &[MemberGroup],
+    elsewhere: &HashSet<String>,
+) -> Result<Vec<ProjectRows>, Vec<TaskRow>> {
+    let mut groups = match grouped {
+        Ok(groups) => groups,
+        Err(rows) => {
+            let headed = members.iter().any(|m| !elsewhere.contains(&m.group.id));
+            if !headed {
+                return Err(rows);
+            }
+            let mut groups = Vec::new();
+            if !rows.is_empty() {
+                groups.push(ProjectRows {
+                    project: None,
+                    role: None,
+                    count: rows.iter().filter(|r| !r.context).count(),
+                    milestones: vec![MilestoneRows {
+                        milestone: None,
+                        count: rows.iter().filter(|r| !r.context).count(),
+                        rows,
+                    }],
+                });
+            }
+            groups
+        }
+    };
+    for group in &mut groups {
+        if let Some(project) = &group.project {
+            group.role = members
+                .iter()
+                .find(|m| m.group.id == project.id)
+                .map(|m| m.role);
+        }
+    }
+    let mut empty: Vec<MemberGroup> = members
+        .iter()
+        .filter(|m| !elsewhere.contains(&m.group.id))
+        .filter(|m| {
+            !groups
+                .iter()
+                .any(|g| g.project.as_ref().is_some_and(|p| p.id == m.group.id))
+        })
+        .cloned()
+        .collect();
+    okena_core::tasks::sort_member_groups(&mut empty);
+    let at = groups
+        .iter()
+        .position(|g| g.project.is_none())
+        .unwrap_or(groups.len());
+    groups.splice(
+        at..at,
+        empty.into_iter().map(|m| ProjectRows {
+            project: Some(m.group),
+            role: Some(m.role),
+            count: 0,
+            milestones: Vec::new(),
+        }),
+    );
     Ok(groups)
 }
 
@@ -579,8 +659,11 @@ mod tests {
 
 #[cfg(test)]
 mod project_tests {
-    use super::{by_project, section_rows};
-    use okena_core::tasks::{GroupAxis, Task, TaskGroup, TaskId, TaskKind, TaskState};
+    use super::{by_project, section_rows, with_member_projects};
+    use okena_core::tasks::{
+        GroupAxis, GroupRole, GroupStage, MemberGroup, Task, TaskGroup, TaskId, TaskKind, TaskState,
+    };
+    use std::collections::HashSet;
 
     fn task(id: &str, parent: Option<&str>, project: Option<&str>) -> Task {
         Task {
@@ -750,5 +833,125 @@ mod project_tests {
             &Default::default(),
         );
         assert_eq!(by_project(rows).err().map(|rows| rows.len()), Some(2));
+    }
+
+    fn member(id: &str, role: GroupRole, stage: GroupStage, updated_at: &str) -> MemberGroup {
+        MemberGroup {
+            group: TaskGroup::new(GroupAxis::Project, id, id.to_uppercase()),
+            role,
+            stage,
+            updated_at: updated_at.into(),
+            teams: Vec::new(),
+        }
+    }
+
+    /// (project, role, count, row ids)
+    type Merged = Vec<(Option<String>, Option<GroupRole>, usize, Vec<String>)>;
+
+    fn merged(
+        tasks: Vec<Task>,
+        members: &[MemberGroup],
+        elsewhere: &[&str],
+    ) -> Option<Merged> {
+        let rows = section_rows(tasks, Vec::new(), |_| None, &Default::default());
+        let elsewhere: HashSet<String> = elsewhere.iter().map(|s| s.to_string()).collect();
+        with_member_projects(by_project(rows), members, &elsewhere)
+            .ok()
+            .map(|groups| {
+                groups
+                    .into_iter()
+                    .map(|g| {
+                        (
+                            g.project.map(|p| p.id),
+                            g.role,
+                            g.count,
+                            g.milestones
+                                .into_iter()
+                                .flat_map(|m| m.rows)
+                                .map(|r| r.task.id.external_id)
+                                .collect(),
+                        )
+                    })
+                    .collect()
+            })
+    }
+
+    #[test]
+    fn your_projects_without_your_tasks_get_empty_headings_after_the_rest() {
+        let got = merged(
+            vec![task("a", None, Some("p1")), task("b", None, None)],
+            &[
+                member("quiet", GroupRole::Member, GroupStage::Planned, "2026-12-10T00:00:00Z"),
+                member("busy", GroupRole::Lead, GroupStage::Started, "2026-12-01T00:00:00Z"),
+            ],
+            &[],
+        )
+        .expect("headed");
+        assert_eq!(
+            got,
+            [
+                (Some("p1".into()), None, 1, ids(&["a"])),
+                (Some("busy".into()), Some(GroupRole::Lead), 0, vec![]),
+                (Some("quiet".into()), Some(GroupRole::Member), 0, vec![]),
+                (None, None, 1, ids(&["b"])),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_project_with_your_tasks_that_is_also_yours_is_marked_not_repeated() {
+        let got = merged(
+            vec![task("a", None, Some("p1"))],
+            &[member("p1", GroupRole::Lead, GroupStage::Started, "")],
+            &[],
+        )
+        .expect("headed");
+        assert_eq!(got, [(Some("p1".into()), Some(GroupRole::Lead), 1, ids(&["a"]))]);
+    }
+
+    #[test]
+    fn a_project_headed_in_the_other_section_is_not_added_empty() {
+        let got = merged(
+            vec![task("a", None, Some("p1"))],
+            &[member("p2", GroupRole::Member, GroupStage::Started, "")],
+            &["p2"],
+        )
+        .expect("headed");
+        assert_eq!(got, [(Some("p1".into()), None, 1, ids(&["a"]))]);
+    }
+
+    #[test]
+    fn with_no_tasks_at_all_your_projects_are_still_listed() {
+        let got = merged(
+            Vec::new(),
+            &[member("p1", GroupRole::Member, GroupStage::Started, "")],
+            &[],
+        )
+        .expect("headed");
+        assert_eq!(got, [(Some("p1".into()), Some(GroupRole::Member), 0, vec![])]);
+    }
+
+    #[test]
+    fn unfiled_tasks_and_no_projects_of_yours_stay_unheaded() {
+        assert!(merged(vec![task("a", None, None)], &[], &[]).is_none());
+        let only_elsewhere = [member("p1", GroupRole::Member, GroupStage::Started, "")];
+        assert!(merged(vec![task("a", None, None)], &only_elsewhere, &["p1"]).is_none());
+    }
+
+    #[test]
+    fn unfiled_tasks_go_last_under_no_project_beside_your_projects() {
+        let got = merged(
+            vec![task("a", None, None)],
+            &[member("p1", GroupRole::Member, GroupStage::Started, "")],
+            &[],
+        )
+        .expect("headed");
+        assert_eq!(
+            got,
+            [
+                (Some("p1".into()), Some(GroupRole::Member), 0, vec![]),
+                (None, None, 1, ids(&["a"])),
+            ]
+        );
     }
 }

@@ -778,6 +778,7 @@ impl HarnessPane {
         self.tasks.ancestors.clear();
         self.tasks.whole_projects.clear();
         self.tasks.project_issues.clear();
+        self.tasks.member_groups.clear();
         // Any walk still running was for the old provider.
         self.tasks.ancestors_generation += 1;
         self.tasks.selected = None;
@@ -850,6 +851,9 @@ impl HarnessPane {
     pub(super) fn refresh_tasks(&mut self, cx: &mut Context<Self>) {
         self.tasks.loading = true;
         cx.notify();
+        // Beside the list, not after it: one provider request each, and
+        // neither waits on the other.
+        self.load_member_groups(cx);
 
         let client = self.client.clone();
         let provider = self.tasks.provider.clone();
@@ -931,6 +935,60 @@ impl HarnessPane {
                         }
                     }
                     this.tasks.loading = false;
+                    cx.notify();
+                });
+            });
+        })
+        .detach();
+    }
+
+    /// Load the open projects you lead or are a member of, so one with none
+    /// of your tasks still has a heading. What was loaded stays on screen
+    /// until the answer lands, and a failure keeps it: the list of your tasks
+    /// is the part that has to be right.
+    fn load_member_groups(&mut self, cx: &mut Context<Self>) {
+        let client = self.client.clone();
+        let provider = self.tasks.provider.clone();
+        let scope = crate::settings::settings_entity(cx)
+            .read(cx)
+            .settings
+            .active_space()
+            .tasks
+            .clone();
+        cx.spawn(async move |this, cx| {
+            let request = ActionRequest::TaskMemberGroups {
+                provider: provider.clone(),
+                scope,
+            };
+            let result = crate::blocking::unblock(move || {
+                client
+                    .post_action(request)
+                    .and_then(|v| v.ok_or_else(|| "the answer had no projects".to_string()))
+                    .and_then(|v| {
+                        serde_json::from_value::<Vec<okena_core::tasks::MemberGroup>>(
+                            v["groups"].clone(),
+                        )
+                        .map_err(|e| format!("unexpected projects: {e}"))
+                    })
+            })
+            .await;
+            cx.update(|cx| {
+                let _ = this.update(cx, |this, cx| {
+                    if this.tasks.provider != provider {
+                        return;
+                    }
+                    match result {
+                        Ok(groups) => {
+                            this.tasks.member_groups = groups;
+                            this.request_project_changes(cx);
+                        }
+                        // A daemon from before it: only the projects your
+                        // tasks bring, as always.
+                        Err(e) if crate::views::agent_session::is_older_daemon(&e) => {
+                            this.tasks.member_groups.clear();
+                        }
+                        Err(e) => log::warn!("[tasks] could not load your projects: {e}"),
+                    }
                     cx.notify();
                 });
             });
@@ -2505,7 +2563,30 @@ impl HarnessPane {
         rows: Vec<TaskRow>,
         cx: &mut Context<Self>,
     ) -> Vec<AnyElement> {
-        let groups = match super::task_tree::by_project(rows) {
+        // Your projects get a heading under Tasks even with none of your
+        // tasks in them; one already headed under Active is not repeated.
+        let members: Vec<okena_core::tasks::MemberGroup> = if section == "tasks" {
+            self.tasks
+                .member_groups
+                .iter()
+                .filter(|g| self.tasks.filter.admits_group(g))
+                .cloned()
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let elsewhere = if members.is_empty() {
+            Default::default()
+        } else {
+            self.active_project_ids(cx)
+        };
+        let grouped = super::task_tree::by_project(rows);
+        let grouped = if section == "tasks" {
+            super::task_tree::with_member_projects(grouped, &members, &elsewhere)
+        } else {
+            grouped
+        };
+        let groups = match grouped {
             Ok(groups) => groups,
             Err(rows) => {
                 return rows
@@ -2548,6 +2629,27 @@ impl HarnessPane {
             }
         }
         out
+    }
+
+    /// Projects headed under Active: those of the running tasks, and of
+    /// their ancestors shown with them.
+    fn active_project_ids(&self, cx: &Context<Self>) -> std::collections::HashSet<String> {
+        let (active, _) = self.board(cx);
+        let mut ids = std::collections::HashSet::new();
+        for task in active {
+            let mut seen = std::collections::HashSet::new();
+            let mut next = Some(task);
+            while let Some(t) = next.take() {
+                if !seen.insert(t.id.external_id.clone()) {
+                    break;
+                }
+                if let Some(p) = t.group(&GroupAxis::Project) {
+                    ids.insert(p.id.clone());
+                }
+                next = t.parent_id.as_deref().and_then(|id| self.known_task(id));
+            }
+        }
+        ids
     }
 
     /// Fold or unfold a project or milestone heading.
@@ -2680,6 +2782,26 @@ impl HarnessPane {
                     .and_then(|p| p.progress)
                     .map(|done| muted(format!("· {done}%"))),
             )
+            .children(group.role.map(|role| {
+                // "Yours": you lead it or are a member, as against a project
+                // that is only here because a task of yours is.
+                div()
+                    .id(SharedString::from(format!("task-{key}-role")))
+                    .flex_shrink_0()
+                    .px(px(5.0))
+                    .rounded(px(4.0))
+                    .text_size(ui_text_ms(cx))
+                    .text_color(rgb(t.term_blue))
+                    .bg(with_alpha(t.term_blue, 0.12))
+                    .child(role.label())
+                    .tooltip(move |window, cx| {
+                        gpui_component::tooltip::Tooltip::new(match role {
+                            okena_core::tasks::GroupRole::Lead => "You lead this project",
+                            okena_core::tasks::GroupRole::Member => "You are a member of this project",
+                        })
+                        .build(window, cx)
+                    })
+            }))
             .children(spec_chip)
             .child(div().flex_1())
             .children(project.map(|p| {
@@ -3463,6 +3585,7 @@ impl HarnessPane {
             )
         });
         if let Some(info) = session_info.as_ref() {
+            body = body.children(self.render_task_wireframes(&task, info, cx));
             body = body.child(self.render_session_facts(info, cx));
         }
 

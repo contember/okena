@@ -644,11 +644,65 @@ pub fn studio_facts(projects: &[ProjectData], project_id: &str) -> ActionResult 
         }
         None => SpecChangeStatus::default(),
     };
-    let facts = studio_facts_for(spec);
+    let mut facts = studio_facts_for(spec);
+    facts.changed = changed_files(projects, project_id);
     match serde_json::to_value(facts) {
         Ok(v) => ActionResult::Ok(Some(v)),
         Err(e) => ActionResult::Err(format!("could not serialize the studio: {e}")),
     }
+}
+
+/// The files session `project_id` changed: uncommitted in its checkouts (its
+/// own directory and its tasks' worktrees), and committed on the branch
+/// since it left the default branch. Best effort, at most 200.
+fn changed_files(projects: &[ProjectData], project_id: &str) -> Vec<String> {
+    const MAX: usize = 200;
+    let Some(session) = projects.iter().find(|p| p.id == project_id) else {
+        return Vec::new();
+    };
+    let tasks: Vec<&str> = session
+        .linked_tasks()
+        .map(|t| t.id.external_id.as_str())
+        .collect();
+    let mut dirs: Vec<&str> = vec![session.path.as_str()];
+    for p in projects {
+        if p.worktree_info.is_some() && !p.is_closed() && tasks.iter().any(|t| p.works_on(t)) {
+            dirs.push(p.path.as_str());
+        }
+    }
+    let mut out: Vec<String> = Vec::new();
+    for dir in dirs {
+        let path = std::path::Path::new(dir);
+        if !path.join(".git").exists() {
+            continue;
+        }
+        out.extend(
+            okena_git::get_diff_file_summary(path)
+                .into_iter()
+                .map(|f| f.path),
+        );
+        if let Some(base) = okena_git::repository::get_default_branch(path) {
+            let range = format!("{base}...HEAD");
+            if let Ok(o) = std::process::Command::new("git")
+                .args(["-C", dir, "diff", "--name-only", &range])
+                .output()
+                && o.status.success()
+            {
+                out.extend(
+                    String::from_utf8_lossy(&o.stdout)
+                        .lines()
+                        .map(str::to_string),
+                );
+            }
+        }
+        if out.len() >= MAX {
+            break;
+        }
+    }
+    out.sort();
+    out.dedup();
+    out.truncate(MAX);
+    out
 }
 
 /// The studio facts for a change read as `spec`: its wireframes are listed
@@ -681,6 +735,7 @@ fn studio_facts_for(spec: SpecChangeStatus) -> okena_core::agent_studio::StudioF
             .filter(|_| !wireframes.is_empty())
             .map(|d| d.to_string_lossy().into_owned()),
         wireframes,
+        changed: Vec::new(),
     }
 }
 

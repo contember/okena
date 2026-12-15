@@ -191,7 +191,7 @@ group and ticket it builds, the Linear project, the Verify ticket, and a phase
 |---|---|
 | `spec_build_start` | At start: the root, the title, phase `shaping`. |
 | Starting work on a ticket | The ticket's description names the change (``Part of OpenSpec change `<id>` `` or `openspec/changes/<id>/`, as `/build`'s agent brief does): the change, the ticket, phase `building`. |
-| `okena_report_spec` (MCP) | The agent, whenever it learns something: only the fields given change, an empty string clears one. |
+| `okena_report_spec` (MCP) | The agent, whenever it learns something: only the fields given change, an empty string clears one. `wireframe: true/false` is the change's decision on whether a person sees a [wireframe](wireframes.md) before the UI is built; `/build` reports it, and a project run on a change that wants one holds its build tickets until one is approved. |
 | A Library **New change** | The scaffolded change (`spec_change`). |
 
 A session with no link of its own is on the change of the session that started
@@ -277,6 +277,28 @@ how those agents link the session they were started for.
 
 ### A Linear project in the Tasks view
 
+The list heads a project when a task of yours is in it, and also when you
+lead it or are one of its members, whether or not any of its issues are
+assigned to you. Those projects are read beside your tasks on every refresh
+(`TaskMemberGroups`, one Linear `projects` query filtered on
+`lead.isMe` or `members.some.isMe`, completed and cancelled ones left out)
+and carry a **Lead** or **Member** chip; a project with only your tasks has
+none. One with none of your tasks gets an empty heading under **Tasks**
+(not repeated when it is already headed under Active), after the projects
+that hold tasks and before "No project": started first, then planned,
+backlog and paused, most recently updated first inside each
+(`sort_member_groups`). The heading selects, specs and runs the project
+like any other, and **Mine** / **Everyone's** loads its open issues.
+
+The space's scope narrows them on the daemon and the filter bar in the view
+(`group_selection_admits`): a project passes a selection on projects by its
+id, one on teams by its teams, and the search by its name. A selection of
+labels, statuses, milestones or iterations hides them, since those describe
+tasks and an empty project has none to match. A provider without the notion
+(Azure DevOps) answers no projects (`TaskProvider::list_member_groups`
+defaults to empty); a daemon that predates `TaskMemberGroups` leaves the list
+as only the projects your tasks bring.
+
 Selecting a project's heading shows the project in the detail pane, in place
 of a task:
 
@@ -295,7 +317,12 @@ of a task:
   repository (it starts on the one the project's change or agents live in,
   else the machine's first; a click cycles through the machine's
   repositories and "by team", which uses `intake.projects`), workers,
-  goal (merged or reviewed), agent and model — and starts it there. **Open
+  goal (merged or reviewed), agent and model — and starts it there. The
+  agent starts on this machine's default agent (Settings › Harness); with
+  none set it reads **Pick an agent** and the run does not start until one
+  is picked (a click cycles through the default and every agent okena
+  knows). The card names the run's **lead**, the session its workers are
+  nested under. **Open
   the project studio** opens the
   [project studio](agent-studio.md#project-studio). A machine whose okena
   predates project runs is named, with a note to update it.

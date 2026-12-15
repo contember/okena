@@ -149,6 +149,13 @@ narrows *inside* a list that never held the rest, which is what makes "the
 filters cannot show anything outside the scope" true for the Tasks view, the
 CLI and an agent over MCP alike.
 
+The projects you lead or are a member of, listed in the Tasks view whether or
+not any of their tasks are yours, are narrowed the same way
+(`TaskScope::admits_group`): by their own id for a project filter, by their
+teams for a team filter, and hidden by any label, status, milestone or
+iteration filter, which only tasks can match. See
+[specs](specs.md#a-linear-project-in-the-tasks-view).
+
 A space's connection and its filters can be edited at any time; Tasks follows
 without a restart.
 

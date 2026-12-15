@@ -940,6 +940,21 @@ impl SecretsSettings {
     }
 }
 
+/// What this machine does with wireframes (`docs/reference/wireframes.md`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WireframeSettings {
+    /// Post a wireframe on its tickets when a person approves it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub share_on_approve: bool,
+}
+
+impl WireframeSettings {
+    /// Left out of `settings.json` while nothing is set.
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
 /// Where this machine's test environments are reached.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TestEnvSettings {
@@ -1297,6 +1312,10 @@ pub struct AppSettings {
     #[serde(default, skip_serializing_if = "TestEnvSettings::is_default")]
     pub test_env: TestEnvSettings,
 
+    /// What this machine does with wireframes: share on approval.
+    #[serde(default, skip_serializing_if = "WireframeSettings::is_default")]
+    pub wireframes: WireframeSettings,
+
     /// Engineering-harness defaults (agent session root).
     #[serde(default)]
     pub harness: HarnessConfig,
@@ -1524,6 +1543,7 @@ impl Default for AppSettings {
             worktree_ports: Default::default(),
             secrets: SecretsSettings::default(),
             test_env: TestEnvSettings::default(),
+            wireframes: WireframeSettings::default(),
             gh_path: None,
             automations: Default::default(),
             machines: Default::default(),

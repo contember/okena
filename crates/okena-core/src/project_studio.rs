@@ -25,6 +25,7 @@ use crate::api::{CiCheckSummary, CiStatus, VerificationRun, VerificationVerdict}
 use crate::project_run::{
     MAX_PARALLEL, ProjectRun, QaPhase, RunControl, RunStatus, RunTicket, TicketPhase, TicketRole,
 };
+use crate::studio_worktrees::WorktreeFacts;
 use crate::test_env::{EnvState, Target, TestEnvRecord};
 use std::collections::{BTreeMap, HashMap};
 
@@ -75,6 +76,34 @@ pub struct ProjectStudioInput {
     pub repo_project: Option<String>,
     /// The machine the run is on, by name.
     pub machine: String,
+    /// The wireframes of the run's change, each with the session (client id)
+    /// that holds it.
+    pub wireframes: Vec<ChangeWireframe>,
+    /// The checkouts the run's workers work in, each with its ticket as
+    /// `owner`: compact cards under the repository
+    /// ([`crate::studio_worktrees`]).
+    pub worktrees: Vec<WorktreeFacts>,
+    /// Worktrees the person hid on this studio, by client project id.
+    pub hidden_worktrees: Vec<String>,
+}
+
+/// A wireframe of the run's change and the session it is kept on.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ChangeWireframe {
+    /// The session holding it (client id): the studio's actions on it go
+    /// there.
+    pub owner: String,
+    pub record: crate::wireframe::WireframeRecord,
+}
+
+/// The id a project studio's wireframe actions carry: `owner#record`.
+pub fn wireframe_ref(owner: &str, id: &str) -> String {
+    format!("{owner}#{id}")
+}
+
+/// `owner` and record id back out of [`wireframe_ref`].
+pub fn split_wireframe_ref(r: &str) -> Option<(&str, &str)> {
+    r.rsplit_once('#')
 }
 
 /// Where a card goes: its column, and in that column's band, its chain
@@ -222,6 +251,23 @@ fn assemble_slotted(input: &ProjectStudioInput) -> (StudioGraph, HashMap<String,
                 RunStatus::Paused | RunStatus::Stopped => Tone::Warn,
             };
             hub.progress = Some(r.progress());
+            // The run's lead: the orchestrator its workers are nested under.
+            if let Some(lead) = r.lead.as_ref().and_then(|l| input.sessions.get(l)) {
+                let mut row = NodeRow::new(format!("Lead: {}", lead.name));
+                if lead.closed {
+                    row = row.detail("closed").tone(Tone::Muted);
+                } else if let Some(a) = lead.activity {
+                    row = row.detail(a.label()).tone(activity_tone(a));
+                }
+                hub.rows
+                    .push(row.action(StudioAction::FocusSession(lead.project_id.clone())));
+                if !lead.closed {
+                    hub.buttons.push((
+                        "Lead".into(),
+                        StudioAction::FocusSession(lead.project_id.clone()),
+                    ));
+                }
+            }
             let working = r.tickets.iter().filter(|t| t.phase.is_working()).count();
             hub.rows.push(
                 NodeRow::new(format!(
@@ -284,6 +330,13 @@ fn assemble_slotted(input: &ProjectStudioInput) -> (StudioGraph, HashMap<String,
                 }
                 hub.buttons.push(("Note".into(), StudioAction::RunNote));
             }
+            if let Some(why) = &r.wireframe_gate {
+                hub.rows.push(
+                    NodeRow::new("Build tickets wait")
+                        .detail(why.clone())
+                        .tone(Tone::Warn),
+                );
+            }
             if let Some(e) = &r.last_error {
                 asks.push(Ask {
                     from: AGENT.into(),
@@ -315,6 +368,71 @@ fn assemble_slotted(input: &ProjectStudioInput) -> (StudioGraph, HashMap<String,
         },
     );
 
+    // The change's wireframes, left of the run, under the repository.
+    for w in &input.wireframes {
+        let r = &w.record;
+        let qualified = wireframe_ref(&w.owner, &r.id);
+        let id = format!("wireframe:{qualified}");
+        let mut card = StudioNode::new(&id, NodeKind::Wireframe, r.title.clone());
+        card.subtitle = Some(format!(
+            "rev {} · {} screen{}",
+            r.revision,
+            r.screens.len(),
+            if r.screens.len() == 1 { "" } else { "s" }
+        ));
+        card.status = Some(r.status.label().to_string());
+        card.tone = match r.status {
+            crate::wireframe::WireframeStatus::Draft => Tone::Muted,
+            crate::wireframe::WireframeStatus::InReview => Tone::Warn,
+            crate::wireframe::WireframeStatus::ChangesRequested => Tone::Live,
+            crate::wireframe::WireframeStatus::Approved => Tone::Good,
+        };
+        for screen in &r.screens {
+            card.rows.push(NodeRow::new(
+                screen.title.clone().unwrap_or_else(|| screen.name.clone()),
+            ));
+        }
+        cap_rows(&mut card.rows);
+        card.action = Some(StudioAction::OpenStudio(w.owner.clone()));
+        let reviewable = !r.screens.is_empty() || r.made_on.is_some();
+        let mut buttons: Vec<(String, StudioAction)> = Vec::new();
+        if reviewable && r.status != crate::wireframe::WireframeStatus::Approved {
+            buttons.push((
+                "Approve".into(),
+                StudioAction::ReviewWireframe {
+                    id: qualified.clone(),
+                    approve: true,
+                },
+            ));
+        }
+        if !r.screens.is_empty() {
+            buttons.push((
+                "Request changes".into(),
+                StudioAction::ReviewWireframe {
+                    id: qualified.clone(),
+                    approve: false,
+                },
+            ));
+        }
+        buttons.push((
+            "View large".into(),
+            StudioAction::OpenStudio(w.owner.clone()),
+        ));
+        card.buttons = buttons.clone();
+        if r.status.wants_review() {
+            card.attention = Some(Urgency::Review);
+            asks.push(Ask {
+                from: id.clone(),
+                urgency: Urgency::Review,
+                title: format!("Wireframe to review: {} (rev {})", r.title, r.revision),
+                rows: Vec::new(),
+                buttons,
+            });
+        }
+        nodes.push(card);
+        edges.push(edge(&id, AGENT, EdgeKind::Structure, Tone::Muted));
+    }
+
     // The repository, left of the run.
     if let Some(r) = run.filter(|r| !r.repo_path.is_empty()) {
         let name = r
@@ -337,6 +455,14 @@ fn assemble_slotted(input: &ProjectStudioInput) -> (StudioGraph, HashMap<String,
                 stack: 0,
             },
         );
+    }
+
+    // The workers' worktrees, compact, under the repository.
+    let has_repo = nodes.iter().any(|n| n.id == "repo");
+    for node in crate::studio_worktrees::cards(&input.worktrees, &input.hidden_worktrees) {
+        let from = if has_repo { "repo" } else { AGENT };
+        edges.push(edge(from, &node.id, EdgeKind::Structure, Tone::Muted));
+        nodes.push(node);
     }
 
     // ── Tickets, by band ──
@@ -843,9 +969,9 @@ fn qa_cards(
 /// Where every card goes, by id: its top-left corner in canvas units, the
 /// run's card centred on the origin.
 ///
-/// The run with what needs you above it and the repository left of it; then
-/// one band per blocked-by depth, fixes, and QA, left to right. A band is up
-/// to three lanes — tickets, their agents, their PRs (QA: its plan and test
+/// The run with what needs you above it and the repository left of it, the
+/// workers' worktrees under the repository; then one band per blocked-by
+/// depth, fixes, and QA, left to right. A band is up to three lanes — tickets, their agents, their PRs (QA: its plan and test
 /// environment) — and holds its chains top to bottom, centred on the run.
 pub fn layout(input: &ProjectStudioInput, graph: &StudioGraph) -> HashMap<String, (f32, f32)> {
     let (_, slots) = assemble_slotted(input);
@@ -866,8 +992,27 @@ pub fn layout(input: &ProjectStudioInput, graph: &StudioGraph) -> HashMap<String
         above -= GAP_Y + h;
         out.insert(id.clone(), (-w / 2.0, above));
     }
-    if let Some((w, h)) = size("repo") {
-        out.insert("repo".into(), (-hub_w / 2.0 - GAP_X - w, -h / 2.0));
+    let left = -hub_w / 2.0 - GAP_X;
+    let mut below = match size("repo") {
+        Some((w, h)) => {
+            out.insert("repo".into(), (left - w, -h / 2.0));
+            h / 2.0 + GAP_Y
+        }
+        None => -hub_h / 2.0,
+    };
+    // The worktrees cards stacked under it, right-aligned with it.
+    for node in graph.nodes.iter().filter(|n| n.kind == NodeKind::Worktree) {
+        let (w, h) = node_size(node);
+        out.insert(node.id.clone(), (left - w, below));
+        below += h + GAP_Y;
+    }
+    // The change's wireframes under them.
+    for w in &input.wireframes {
+        let id = format!("wireframe:{}", wireframe_ref(&w.owner, &w.record.id));
+        if let Some((cw, h)) = size(&id) {
+            out.insert(id, (left - cw, below));
+            below += h + GAP_Y;
+        }
     }
 
     // Lane widths, per band.
@@ -951,6 +1096,58 @@ mod tests {
         t
     }
 
+    #[test]
+    fn a_change_wireframe_holds_the_run_and_asks_for_review() {
+        let mut i = input();
+        let run = i.run.as_mut().unwrap();
+        run.wireframe_gate = Some("waiting on wireframe review: Login".into());
+        i.wireframes = vec![ChangeWireframe {
+            owner: "s1".into(),
+            record: crate::wireframe::WireframeRecord {
+                id: "wf-1".into(),
+                title: "Login".into(),
+                status: crate::wireframe::WireframeStatus::InReview,
+                revision: 1,
+                screens: vec![crate::wireframe::WireframeScreen {
+                    name: "login".into(),
+                    image: Some("login.png".into()),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+        }];
+        let g = assemble(&i);
+        let card = g
+            .node("wireframe:s1#wf-1")
+            .expect("a card for the wireframe");
+        assert_eq!(card.status.as_deref(), Some("in review"));
+        assert_eq!(
+            card.buttons[0].1,
+            StudioAction::ReviewWireframe {
+                id: "s1#wf-1".into(),
+                approve: true
+            }
+        );
+        assert_eq!(
+            split_wireframe_ref("remote:s1#wf-1"),
+            Some(("remote:s1", "wf-1"))
+        );
+        assert!(
+            g.node(AGENT)
+                .unwrap()
+                .rows
+                .iter()
+                .any(|r| r.text == "Build tickets wait")
+        );
+        assert!(
+            g.attention()
+                .iter()
+                .any(|n| n.title.starts_with("Wireframe to review"))
+        );
+        let at = layout(&i, &g);
+        assert!(at.contains_key("wireframe:s1#wf-1"), "placed");
+    }
+
     fn input() -> ProjectStudioInput {
         let mut run = ProjectRun::new("r", ProjectRunSpec::new("linear", "p"), 0);
         let mut verify = ticket("ENG-9", &[]);
@@ -1011,6 +1208,27 @@ mod tests {
         let hub = g.node(AGENT).unwrap();
         assert_eq!(hub.kind, NodeKind::Run);
         assert!(hub.buttons.iter().any(|(l, _)| l == "Pause"));
+    }
+
+    #[test]
+    fn the_hub_shows_the_runs_lead_and_opens_it() {
+        let mut i = input();
+        i.run.as_mut().unwrap().lead = Some("lead".into());
+        i.sessions.insert(
+            "lead".to_string(),
+            SessionFacts {
+                project_id: "remote:local:lead".into(),
+                name: "Run: Add search".into(),
+                activity: Some(AgentActivity::Waiting),
+                ..Default::default()
+            },
+        );
+        let g = assemble(&i);
+        let hub = g.node(AGENT).unwrap();
+        let open = StudioAction::FocusSession("remote:local:lead".into());
+        let row = hub.rows.iter().find(|r| r.text == "Lead: Run: Add search");
+        assert_eq!(row.and_then(|r| r.action.clone()), Some(open.clone()));
+        assert!(hub.buttons.contains(&("Lead".into(), open)));
     }
 
     #[test]
@@ -1082,8 +1300,51 @@ mod tests {
     }
 
     #[test]
+    fn the_workers_worktrees_are_one_card_under_the_repository() {
+        let mut i = input();
+        i.run.as_mut().unwrap().repo_path = "/src/acme".into();
+        i.worktrees = (0..6)
+            .map(|n| WorktreeFacts {
+                project_id: format!("w{n}"),
+                name: format!("acme (ENG-{n})"),
+                repo: Some("acme".into()),
+                branch: Some(format!("eng-{n}")),
+                last_activity_ms: Some(n),
+                owner: Some(format!("ENG-{n}")),
+                ..Default::default()
+            })
+            .collect();
+        i.hidden_worktrees = vec!["w5".into()];
+        let g = assemble(&i);
+        let card = g.node("worktrees").expect("one card");
+        assert_eq!(card.title, "Worktrees (5)");
+        assert!(
+            g.edges
+                .iter()
+                .any(|e| e.from == "repo" && e.to == "worktrees")
+        );
+        let at = layout(&i, &g);
+        let (repo, wt) = (
+            node_rect(g.node("repo").unwrap(), at["repo"]),
+            node_rect(card, at["worktrees"]),
+        );
+        assert!(wt.y >= repo.bottom(), "under the repository");
+        assert!(wt.right() <= at[AGENT].0, "left of the run");
+    }
+
+    #[test]
     fn bands_go_left_to_right_and_no_cards_overlap() {
-        let i = input();
+        let mut i = input();
+        i.run.as_mut().unwrap().repo_path = "/src/acme".into();
+        i.worktrees = (0..9)
+            .map(|n| WorktreeFacts {
+                project_id: format!("w{n}"),
+                name: format!("w{n}"),
+                repo: Some(if n % 2 == 0 { "web" } else { "api" }.into()),
+                last_activity_ms: Some(n),
+                ..Default::default()
+            })
+            .collect();
         let g = assemble(&i);
         let at = layout(&i, &g);
         assert_eq!(at.len(), g.nodes.len(), "every card placed");

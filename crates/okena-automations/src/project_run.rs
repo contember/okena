@@ -10,8 +10,8 @@ use okena_core::agent_loop::{AgentLoop, LoopGoal, LoopPhase};
 use okena_core::api::VerificationVerdict;
 use okena_core::harness::AgentState;
 use okena_core::project_run::{
-    Blocker, MAX_PARALLEL, ProjectRun, QaPhase, RunControl, RunNote, RunStatus, RunTicket,
-    TicketPhase, TicketRole,
+    Blocker, MAX_PARALLEL, ProjectRun, QaPhase, RunControl, RunEvent, RunNote, RunStatus,
+    RunTicket, TicketPhase, TicketRole,
 };
 use okena_core::tasks::{Task, TaskBlocker, TaskState};
 
@@ -354,9 +354,14 @@ pub fn plan(run: &mut ProjectRun, intake_owned: &[String], claimed: &[String]) -
     queued.sort_by(|a, b| {
         (!a.start_now, key_number(&a.key), &a.key).cmp(&(!b.start_now, key_number(&b.key), &b.key))
     });
+    // A change that wants a wireframe nobody approved yet starts no build
+    // ticket on its own; a person's Start now still does.
+    let gated = run.wireframe_gate.is_some();
     for t in queued {
         if t.start_now {
             out.start.push(t.issue_id.clone());
+        } else if gated {
+            continue;
         } else if slots > 0 {
             slots -= 1;
             out.start.push(t.issue_id.clone());
@@ -603,6 +608,106 @@ pub fn fix_description(run: &ProjectRun) -> String {
     text
 }
 
+/// Why a run cannot start, or a ticket of it cannot: no agent to run.
+pub const NO_AGENT: &str =
+    "pick an agent for the run, or set a default agent in Settings › Harness";
+
+/// The agent a run's sessions launch: the run's own, else this machine's
+/// default (`settings.harness.agent_command`). A run always runs an agent:
+/// with neither, the start is refused with [`NO_AGENT`], since a worker
+/// started with none gets a worktree and no session, and nothing builds.
+pub fn resolve_agent(run_agent: Option<&str>, default: Option<&str>) -> Result<String, String> {
+    [run_agent, default]
+        .into_iter()
+        .flatten()
+        .map(str::trim)
+        .find(|c| !c.is_empty())
+        .map(str::to_string)
+        .ok_or_else(|| NO_AGENT.to_string())
+}
+
+/// What the run does about its lead session this minute.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LeadStep {
+    /// Open the run's lead (and nest the run's open sessions under it).
+    Open,
+    /// The lead is there: nest new sessions under it.
+    Keep,
+    /// The lead the run opened was closed: forget it and say so once. The
+    /// run goes on without one; nothing new is nested.
+    Gone,
+    /// Nothing: the run is over, or its lead already went.
+    Nothing,
+}
+
+/// Decide the lead: an active run that never opened its own lead opens one
+/// (a run from before leads too, whose lead was its first worker); one whose
+/// lead was closed carries on without it. `lead_open` is whether
+/// `run.lead` names a session that is still open.
+pub fn lead_step(run: &ProjectRun, lead_open: bool) -> LeadStep {
+    if !run.status.is_active() {
+        return LeadStep::Nothing;
+    }
+    if !run.lead_opened {
+        return LeadStep::Open;
+    }
+    match (&run.lead, lead_open) {
+        (Some(_), true) => LeadStep::Keep,
+        (Some(_), false) => LeadStep::Gone,
+        (None, _) => LeadStep::Nothing,
+    }
+}
+
+/// The session a new agent of the run nests under (`started_by`), if any:
+/// the run's lead, never the session itself. A run whose own lead could not
+/// be opened yet falls back to its first worker, as runs before leads did,
+/// and returns `Err(session)` to make that worker the lead.
+pub fn nest_under(run: &ProjectRun, session: &str) -> Result<Option<String>, String> {
+    match &run.lead {
+        Some(lead) if lead == session => Ok(None),
+        Some(lead) => Ok(Some(lead.clone())),
+        None if run.lead_opened => Ok(None),
+        None => Err(session.to_string()),
+    }
+}
+
+/// The run's tickets as lines for its lead: key, title, phase and why.
+pub fn ticket_lines(run: &ProjectRun) -> String {
+    run.tickets
+        .iter()
+        .map(|t| {
+            let role = match t.role {
+                TicketRole::Verify => " (QA)",
+                TicketRole::Fix => " (fix)",
+                TicketRole::Build => "",
+            };
+            let mut line = format!("- {} {}{role}: {}", t.key, t.title, t.phase.label());
+            let blockers = t.open_blockers(&run.tickets);
+            if t.phase == TicketPhase::Waiting && !blockers.is_empty() {
+                line.push_str(&format!(" (blocked by {})", blockers.join(", ")));
+            }
+            if !t.reason.is_empty() {
+                line.push_str(&format!(" — {}", t.reason));
+            }
+            line
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// The events logged since `before` (the newest event before the minute),
+/// oldest first: what the lead is told after a minute.
+pub fn fresh_events(run: &ProjectRun, before: Option<&RunEvent>) -> Vec<String> {
+    let mut out: Vec<String> = run
+        .events
+        .iter()
+        .take_while(|e| Some(*e) != before)
+        .map(|e| e.text.clone())
+        .collect();
+    out.reverse();
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -677,6 +782,22 @@ mod tests {
             }),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn a_run_waiting_on_a_wireframe_starts_nothing_but_start_now() {
+        let mut r = run();
+        r.wireframe_gate = Some("waiting on wireframe review".into());
+        assert!(plan(&mut r, &[], &[]).start.is_empty());
+        assert_eq!(
+            phase(&r, "ENG-1"),
+            TicketPhase::Queued,
+            "queued, not failed"
+        );
+        r.ticket_mut("ENG-2").unwrap().start_now = true;
+        assert_eq!(plan(&mut r, &[], &[]).start, vec!["b"]);
+        r.wireframe_gate = None;
+        assert!(plan(&mut r, &[], &[]).start.contains(&"a".to_string()));
     }
 
     #[test]
@@ -1092,5 +1213,102 @@ mod tests {
         assert_eq!(runs.len(), 1 + FINISHED_KEPT);
         assert!(runs.iter().any(|r| r.id == "r0"));
         assert!(!runs.iter().any(|r| r.id == "r1"));
+    }
+
+    #[test]
+    fn a_run_runs_its_own_agent_else_the_default_else_none_at_all() {
+        assert_eq!(
+            resolve_agent(Some("codex"), Some("claude")).unwrap(),
+            "codex"
+        );
+        assert_eq!(resolve_agent(Some("  "), Some("claude")).unwrap(), "claude");
+        assert_eq!(resolve_agent(None, Some(" claude ")).unwrap(), "claude");
+        // No silent "none": a run with no agent would cut worktrees with
+        // nobody in them.
+        assert_eq!(resolve_agent(None, None).unwrap_err(), NO_AGENT);
+        assert_eq!(resolve_agent(Some(""), Some("")).unwrap_err(), NO_AGENT);
+    }
+
+    #[test]
+    fn a_run_opens_its_lead_once_and_carries_on_when_it_is_closed() {
+        let mut r = run();
+        assert_eq!(lead_step(&r, false), LeadStep::Open);
+        // A run from before leads, nested under its first worker, still
+        // opens its own.
+        r.lead = Some("s1".into());
+        assert_eq!(lead_step(&r, true), LeadStep::Open);
+        r.lead = Some("lead".into());
+        r.lead_opened = true;
+        assert_eq!(lead_step(&r, true), LeadStep::Keep);
+        assert_eq!(lead_step(&r, false), LeadStep::Gone);
+        r.lead = None;
+        assert_eq!(lead_step(&r, false), LeadStep::Nothing, "not opened again");
+        // A finished run leaves its lead alone.
+        r.lead_opened = false;
+        r.status = RunStatus::Stopped;
+        assert_eq!(lead_step(&r, false), LeadStep::Nothing);
+    }
+
+    #[test]
+    fn workers_nest_under_the_lead_and_never_under_themselves() {
+        let mut r = run();
+        // No lead yet (it could not be opened): the first worker leads.
+        assert_eq!(nest_under(&r, "s1"), Err("s1".to_string()));
+        r.lead = Some("lead".into());
+        r.lead_opened = true;
+        assert_eq!(nest_under(&r, "s1"), Ok(Some("lead".into())));
+        assert_eq!(nest_under(&r, "lead"), Ok(None));
+        // The lead was closed: nothing to nest under, and no worker takes
+        // its place.
+        r.lead = None;
+        assert_eq!(nest_under(&r, "s2"), Ok(None));
+    }
+
+    #[test]
+    fn the_lead_is_told_each_ticket_and_what_happened_since_last_time() {
+        let mut r = run();
+        let lines = ticket_lines(&r);
+        assert!(lines.contains("- ENG-3 Search page: "), "{lines}");
+        assert!(lines.contains("ENG-4 Verify add-search (QA)"), "{lines}");
+        let before = r.events.first().cloned();
+        r.log(5, "Started ENG-1 on `feat/eng-1`");
+        r.log(5, "Started ENG-2 on `feat/eng-2`");
+        assert_eq!(
+            fresh_events(&r, before.as_ref()),
+            [
+                "Started ENG-1 on `feat/eng-1`",
+                "Started ENG-2 on `feat/eng-2`"
+            ]
+        );
+        let last = r.events.first().cloned();
+        assert!(fresh_events(&r, last.as_ref()).is_empty());
+    }
+
+    #[test]
+    fn a_ticket_whose_starts_failed_is_started_again_on_retry() {
+        // A run whose every start failed ("the start never finished", then a
+        // worktree left behind): Retry puts each ticket back in line.
+        let mut r = run();
+        for key in ["ENG-1", "ENG-2"] {
+            let t = r.ticket_mut(key).unwrap();
+            t.phase = TicketPhase::Failed;
+            t.attempts = 2;
+            t.reason = "could not start: no worktrees were created".into();
+        }
+        assert!(plan(&mut r, &[], &[]).start.is_empty());
+        control(
+            &mut r,
+            RunControl::Retry {
+                ticket: "ENG-1".into(),
+            },
+            9,
+        )
+        .unwrap();
+        assert_eq!(plan(&mut r, &[], &[]).start, vec!["a"]);
+        assert_eq!(
+            r.ticket("ENG-1").unwrap().attempts,
+            2,
+            "attempts are not capped"
+        );
     }
 }

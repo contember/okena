@@ -878,3 +878,156 @@ fn a_person_cannot_start_a_task_a_session_here_works_on_unless_they_insist() {
     // Another task is free.
     ok(person_start(&mut f, "QBL-2", StartClaim::Check));
 }
+
+// ── An automation's start: an agent, or nothing ─────────────────────────────
+
+/// What a project run sends: `key` in `alpha`, as an automation.
+fn automation_start(f: &mut Fixture, key: &str, agent: Option<&str>) -> ActionResult {
+    let req = StartWork {
+        provider: "linear".into(),
+        task_external_id: key.into(),
+        project_ids: vec!["alpha".into()],
+        agent_root: None,
+        branch: None,
+        agent_command: agent.map(str::to_string),
+        model: None,
+        note: None,
+        coordinate: false,
+        also: Vec::new(),
+        siblings: Vec::new(),
+        branches: Default::default(),
+        hand_picked: false,
+        context: Vec::new(),
+        started_by: None,
+        claim: okena_core::claims::StartClaim::Automation,
+    };
+    start_work_with(
+        &mut f.ws,
+        WindowId::Main,
+        &mut f.focus,
+        req,
+        &provider(),
+        &f.backend,
+        &f.terminals,
+        &f.settings,
+        &mut TestCx,
+    )
+}
+
+/// Where the open sessions on `key` run, the fixture's coordinator aside.
+fn sessions_on(f: &Fixture, key: &str) -> Vec<String> {
+    f.ws.data
+        .projects
+        .iter()
+        .filter(|p| p.id != COORDINATOR && p.is_agent_session() && !p.is_closed())
+        .filter(|p| p.task_ref.as_ref().is_some_and(|t| t.display_key == key))
+        .map(|p| p.path.clone())
+        .collect()
+}
+
+#[test]
+fn an_automation_with_no_agent_anywhere_creates_nothing() {
+    let mut f = Fixture::new(&["alpha"]);
+    f.settings.harness.agent_command = None;
+    let refused = err(automation_start(&mut f, "QBL-1", None));
+    assert!(refused.contains("no agent to start"), "{refused}");
+    assert!(refused.contains("Settings › Harness"), "{refused}");
+    // Before, this cut a worktree, opened no session, and the run waited on
+    // one that never came.
+    assert!(f.worktrees().is_empty(), "{:?}", f.worktrees());
+    assert_eq!(f.git_worktrees("alpha"), 0);
+
+    // Its own agent is enough.
+    f.settings.harness.agent_command = None;
+    let started = ok(automation_start(&mut f, "QBL-1", Some("claude")));
+    assert!(started["agent_session"].is_object(), "{started}");
+}
+
+#[test]
+fn an_automation_works_in_the_worktree_an_earlier_start_left() {
+    // A first start with no agent cut the worktree and opened no session
+    // (what a project run did on a machine with no default agent).
+    let mut f = Fixture::new(&["alpha"]);
+    let first = ok(automation_start_worktree_only(&mut f, "QBL-1"));
+    let path = first["created"][0]["path"].as_str().unwrap().to_string();
+    assert!(first["agent_session"].is_null());
+    // Okena restarted since: the branch a worktree is on is not saved, so it
+    // is known only to git (a retry once matched on it and never found one).
+    for p in &mut f.ws.data.projects {
+        if let Some(w) = p.worktree_info.as_mut() {
+            w.branch_name.clear();
+        }
+    }
+
+    // The retry used to fail: git checks a branch out once.
+    let again = ok(automation_start(&mut f, "QBL-1", Some("claude")));
+    assert_eq!(again["created"], serde_json::json!([]));
+    assert_eq!(again["reused"][0]["path"], path.as_str());
+    assert_eq!(again["agent_session"]["root"], path.as_str());
+    assert_eq!(f.git_worktrees("alpha"), 1);
+    assert_eq!(sessions_on(&f, "QBL-1"), [path]);
+}
+
+/// A person's start with "no agent": the worktree only.
+fn automation_start_worktree_only(f: &mut Fixture, key: &str) -> ActionResult {
+    let req = StartWork {
+        provider: "linear".into(),
+        task_external_id: key.into(),
+        project_ids: vec!["alpha".into()],
+        agent_root: None,
+        branch: None,
+        agent_command: Some(String::new()),
+        model: None,
+        note: None,
+        coordinate: false,
+        also: Vec::new(),
+        siblings: Vec::new(),
+        branches: Default::default(),
+        hand_picked: false,
+        context: Vec::new(),
+        started_by: None,
+        claim: okena_core::claims::StartClaim::Check,
+    };
+    start_work_with(
+        &mut f.ws,
+        WindowId::Main,
+        &mut f.focus,
+        req,
+        &provider(),
+        &f.backend,
+        &f.terminals,
+        &f.settings,
+        &mut TestCx,
+    )
+}
+
+#[test]
+fn an_automation_leaves_a_worktree_a_session_is_open_in() {
+    let mut f = Fixture::new(&["alpha"]);
+    let first = ok(automation_start_worktree_only(&mut f, "QBL-1"));
+    let path = first["created"][0]["path"].as_str().unwrap().to_string();
+    // Someone opened an agent of their own in it.
+    let mut theirs = project("theirs", Path::new(&path));
+    theirs.custom_session = Some("poking around".into());
+    f.ws.data.projects.push(theirs);
+
+    let refused = err(automation_start(&mut f, "QBL-1", Some("claude")));
+    assert!(
+        refused.contains("has session `theirs` open in it"),
+        "{refused}"
+    );
+    // Left as it was: the worktree, and no agent of the automation's.
+    assert_eq!(f.git_worktrees("alpha"), 1);
+    assert!(sessions_on(&f, "QBL-1").is_empty());
+    assert!(f.backend.agents().is_empty());
+}
+
+#[test]
+fn a_person_still_gets_a_worktree_only_start_and_a_refusal_on_its_branch() {
+    // Unchanged for people: "no agent" is theirs to pick, and a second start
+    // on a checked-out branch says so rather than attaching to it.
+    let mut f = Fixture::new(&["alpha"]);
+    ok(automation_start_worktree_only(&mut f, "QBL-1"));
+    let again = err(automation_start_worktree_only(&mut f, "QBL-1"));
+    assert!(again.contains("already"), "{again}");
+}

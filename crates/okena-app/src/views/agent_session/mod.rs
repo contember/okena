@@ -21,6 +21,7 @@ mod spec;
 mod testing;
 mod test_env;
 mod test_env_dialog;
+mod wireframe;
 
 pub use detect::{AGENT_COMMANDS, detect_agent};
 pub use test_env_dialog::{TestEnvDialog, TestEnvDialogEvent};

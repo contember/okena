@@ -159,6 +159,9 @@ impl HarnessPane {
             .tasks
             .iter()
             .filter_map(|t| t.group(&GroupAxis::Project))
+            // And the projects you lead or belong to, headed with none of
+            // your tasks in them.
+            .chain(self.tasks.member_groups.iter().map(|g| &g.group))
             .filter(|g| seen.insert(g.id.clone()))
             .cloned()
             .collect();

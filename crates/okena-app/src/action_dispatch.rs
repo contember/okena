@@ -1646,6 +1646,7 @@ fn strip_remote_ids(action: ActionRequest, connection_id: &str) -> ActionRequest
         | ActionRequest::TaskGetMany { .. }
         | ActionRequest::TaskGroupList { .. }
         | ActionRequest::TaskGroupDetail { .. }
+        | ActionRequest::TaskMemberGroups { .. }
         | ActionRequest::SpecChangeLocate { .. }) => passthrough,
         ActionRequest::TasksAuthStatus => ActionRequest::TasksAuthStatus,
         ActionRequest::TasksConnectApiKey {
@@ -2068,6 +2069,58 @@ fn strip_remote_ids(action: ActionRequest, connection_id: &str) -> ActionRequest
         },
         ActionRequest::ToggleProjectPinned { project_id } => ActionRequest::ToggleProjectPinned {
             project_id: s(&project_id),
+        },
+        ActionRequest::WireframeRegister {
+            project_id,
+            wireframe,
+        } => ActionRequest::WireframeRegister {
+            project_id: s(&project_id),
+            wireframe,
+        },
+        ActionRequest::WireframeStatus { project_id } => ActionRequest::WireframeStatus {
+            project_id: s(&project_id),
+        },
+        ActionRequest::WireframeReview {
+            project_id,
+            wireframe_id,
+            verdict,
+            text,
+            screens,
+        } => ActionRequest::WireframeReview {
+            project_id: s(&project_id),
+            wireframe_id,
+            verdict,
+            text,
+            screens,
+        },
+        ActionRequest::WireframeCreate {
+            project_id,
+            mode,
+            note,
+            machine,
+            relay,
+        } => ActionRequest::WireframeCreate {
+            project_id: s(&project_id),
+            mode,
+            note,
+            machine,
+            relay,
+        },
+        ActionRequest::WireframeShare {
+            project_id,
+            wireframe_id,
+        } => ActionRequest::WireframeShare {
+            project_id: s(&project_id),
+            wireframe_id,
+        },
+        ActionRequest::WireframeOpen {
+            project_id,
+            wireframe_id,
+            screen,
+        } => ActionRequest::WireframeOpen {
+            project_id: s(&project_id),
+            wireframe_id,
+            screen,
         },
         ActionRequest::AgentStartInGroup {
             project_id,

@@ -229,6 +229,7 @@ impl NewAgentDialog {
         let workspace = self.workspace.clone();
         let focus_manager = self.focus_manager.clone();
         let window_id = self.window_id;
+        let connection_id = client.connection_id().to_string();
         cx.spawn(async move |this, cx| {
             let result = crate::blocking::unblock(move || {
                 client
@@ -269,16 +270,14 @@ impl NewAgentDialog {
                                 .and_then(|v| v.as_str())
                                 .filter(|_| focus_after)
                             {
-                                let id = id.to_string();
-                                okena_workspace::harness_state::set_active_harness(
-                                    window_id, None, cx,
+                                crate::views::components::project_nav::focus_started(
+                                    &workspace,
+                                    &focus_manager,
+                                    window_id,
+                                    &connection_id,
+                                    id,
+                                    cx,
                                 );
-                                focus_manager.update(cx, |fm, cx| {
-                                    workspace.update(cx, |ws, cx| {
-                                        ws.set_focused_project_individual(fm, Some(id), cx);
-                                    });
-                                    cx.notify();
-                                });
                             }
                             this.close(cx);
                         }

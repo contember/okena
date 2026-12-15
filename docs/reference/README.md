@@ -25,6 +25,7 @@ behaviour.
 - [`services.md`](services.md) — Docker Compose integration and port detection.
 - [`agent-studio.md`](agent-studio.md) — the agent studio: one session on a canvas with its sub-agents, task, spec change and wireframes, PRs, CI, tests, test environments, resources and what needs you; how to open it, the lanes, each card's click, where the data comes from.
 - [`test-environments.md`](test-environments.md) — a dev server or preview deployment of an agent's checkout: `test_env:` in okena.yaml, modes, ports, the panel section, the MCP tools; [`examples/test-env-okena.yaml`](examples/test-env-okena.yaml).
+- [`wireframes.md`](wireframes.md) — wireframes as a session resource: review loop, Create wireframe and detection, the devbox relay, OpenPencil, project-run gating, sharing to Linear.
 - [`worktrees.md`](worktrees.md) — git worktree projects: create, close, parent linkage.
 - [`extensions.md`](extensions.md) — extensions from git: manifest, permissions, dependency check, UI components, actions, agent launch, MCP, building, library layout.
 - [`library.md`](library.md) — the harness Library: origins and their three types (knowledge, spec, freeform), the Library and Origins pages, freeform origins, the `library_*` actions.

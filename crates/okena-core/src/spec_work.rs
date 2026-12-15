@@ -89,6 +89,11 @@ pub struct SpecLink {
     /// agent reported.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source: Option<String>,
+    /// Whether the change wants a wireframe before UI is built: `/build`'s
+    /// "Wireframe?" decision, reported with `okena_report_spec`. `None` when
+    /// nobody said. See `docs/reference/wireframes.md`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wireframe: Option<bool>,
 }
 
 impl SpecLink {
@@ -119,6 +124,7 @@ impl SpecLink {
         take(&mut self.verify_ticket, update.verify_ticket, blank);
         take(&mut self.phase, update.phase, |_| false);
         take(&mut self.source, update.source, blank);
+        take(&mut self.wireframe, update.wireframe, |_| false);
     }
 
     /// What to call it on one line: the change id, else the working title,

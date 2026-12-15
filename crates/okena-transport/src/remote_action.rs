@@ -166,6 +166,12 @@ fn client_kind_for(action: &ActionRequest) -> ActionClientKind {
         ActionRequest::AgentStartSession { .. } | ActionRequest::AgentStartInGroup { .. } => {
             ActionClientKind::LongMutation
         }
+        // A review tells agents and may post to Linear; a create may start
+        // an agent; a share uploads every screen.
+        ActionRequest::WireframeReview { .. }
+        | ActionRequest::WireframeCreate { .. }
+        | ActionRequest::WireframeShare { .. }
+        | ActionRequest::WireframeOpen { .. } => ActionClientKind::LongMutation,
         // Installing clones and may build from source for minutes; an
         // action may start an agent; an agent's destructive call waits for
         // the user for up to ten minutes.
@@ -216,7 +222,8 @@ fn client_kind_for(action: &ActionRequest) -> ActionClientKind {
         | ActionRequest::TaskComment { .. }
         | ActionRequest::TaskGetMany { .. }
         | ActionRequest::TaskGroupList { .. }
-        | ActionRequest::TaskGroupDetail { .. } => ActionClientKind::Search,
+        | ActionRequest::TaskGroupDetail { .. }
+        | ActionRequest::TaskMemberGroups { .. } => ActionClientKind::Search,
         _ => ActionClientKind::Fast,
     }
 }

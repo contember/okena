@@ -415,6 +415,7 @@ an override of your own stays where you put it and simply stops applying.
 | `task-refine` | Rewriting an existing task's title and description in place, after asking what it would otherwise guess | `key`, `title`, `kind`, `url`, `description` |
 | `spec-draft` | Filling in a scaffolded OpenSpec change | `idea`, `change`, `change_dir`, `root_path`, `store_note`, `references`, `context` |
 | `spec-build` | Taking an idea through a repository's own OpenSpec process from the New task form ([spec work](specs.md#spec-work)). `kind` (`Type: …`), `description` and `sources` are blocks; `workflow` is the `spec-build-skill` or `spec-build-cli` partial | `title`, `kind`, `description`, `sources`, `root_path`, `workflow`, `context` |
+| `wireframe-create` | Drawing a [wireframe](wireframes.md) of a session's UI work and getting it reviewed before the UI is built: OpenPencil when its MCP is there, else `.jsx` screens, saved in `design_dir` and registered with `okena_wireframe_register`. `work` lists the tickets, `relay` is the `wireframe-relay` partial when it draws for a session on another machine | `title`, `work`, `note`, `change`, `design_dir`, `relay` |
 | `spec-detect` | Finding which change, Linear project or ticket a session works on ([detection](specs.md#detection)). Run headless with `claude -p` on haiku; its answer is JSON, so it has no reporting partial | `session`, `brief`, `branches`, `files`, `prs`, `screen`, `changes`, `tickets` |
 | `session-to-spec` | Writing the OpenSpec change for work a session already did, its Linear project and tickets, and linking the session. `work` lists its branches, commits, PRs and tickets; `workflow` as for `spec-build` | `session`, `session_id`, `work`, `root_path`, `workflow` |
 | `session-to-task` | Filing one Linear ticket for work a session already did and linking the session | `session`, `session_id`, `work` |
@@ -431,6 +432,7 @@ an override of your own stays where you put it and simply stops applying.
 | `loop-not-done` | A loop answering an agent that reported done before the goal holds | `pr`, `number`, `url`, `goal`, `missing` |
 | `loop-stalled` | A loop nudging an agent idle with its goal unmet | `pr`, `number`, `url`, `goal`, `missing`, `minutes` |
 | `project-verify` | QA at the end of a [project run](automations.md#project-runs): the Verify ticket's agent tests the base branch with a test environment and the `okena_test_*` tools, files a fix ticket under the Verify ticket for each failure, and records a verdict. Sent within `task-start` as its note. `tickets` lists what the run built; `previous` is the last round's failures, else empty | `project`, `url`, `project_id`, `change`, `key`, `title`, `tickets`, `round`, `previous` |
+| `project-run-lead` | The lead of a [project run](automations.md#project-runs): an orchestrator scoped to one run, in the repository's main checkout. It watches the workers the run starts (all nested under it), answers and unblocks them with the orchestrator tools its mode allows, and keeps the person told; it starts no workers itself. Sent within `agent-session` as its goal. `tickets` lists every ticket with its phase; `mode_rule` is the orchestrator mode's rule | `project`, `url`, `change`, `machine`, `repo`, `goal`, `max_parallel`, `tickets`, `mode_rule` |
 | `machine-setup` | The agent that finishes setting up a machine okena [joined over SSH](remote.md) | `machine`, `destination`, `probe`, `repos` |
 | `orchestrator` | This machine's [orchestrator](automations.md#orchestrator), the one session that sees and steers the others. `mode` is `observe`, `nudge` or `act` and `mode_rule` says what it allows; `projects` here is every project on the machine that is not a worktree, one `- name: path` line each, not a block | `machine`, `mode`, `mode_rule`, `projects`, `summary`, `context` |
 
@@ -466,6 +468,12 @@ the partial it picks.
 | `spec-sources` | Heading over a spec's sources (`{list}`) |
 | `spec-build-skill`, `spec-build-cli` | How `spec-build` runs the process: the repository's `/build` (`{cli}`, `{idea_note}`), or OpenSpec by hand (`{cli}`) |
 | `spec-build-idea` | The repository's `/idea` beside its `/build` |
+| `wireframe-approved`, `wireframe-approved-maker` | A [wireframe](wireframes.md) approved: to the waiting session (`{title}`, `{revision}`, `{feedback}`, `{pull}`, `{where}`) and to the agent that drew it |
+| `wireframe-changes-requested` | What the reviewer asked to change (`{title}`, `{revision}`, `{feedback}`, `{id}`, `{next}`) |
+| `wireframe-open` | Render a `.jsx` screen in OpenPencil (`{screen}`, `{title}`, `{source}`) |
+| `wireframe-wait` | A session whose wireframe another agent draws (`{title}`, `{by}`) |
+| `wireframe-pull` | Pull the approved screens from the branch they were pushed to (`{machine}`, `{branch}`) |
+| `wireframe-relay` | Drawing for a session on another machine: check out its branch, push the screens (`{machine}`, `{branch}`, `{design_dir}`, `{title}`) |
 | `knowledge-commit-store`, `knowledge-commit-project` | Who commits knowledge |
 | `fan-out-note` | Each agent of a fan-out (`{parent}`, `{siblings}`) |
 | `group-note` | An agent given several sub-tasks by a coordinator (`{also}`) |
@@ -487,6 +495,8 @@ the partial it picks.
 | `project-run-notes` | Heading over the notes a person added to the run (`{list}`) |
 | `project-verify-previous` | The steps the last QA round failed at, for the next round (`{list}`) |
 | `project-verify-again` | What the QA agent is told when its round's fixes are done: `{fixes}`, `{round}`, `{key}` |
+| `project-run-lead-update` | What a project run's lead is told after a minute in which something happened (`{events}`, one line each) |
+| `project-run-lead-end` | What a project run's lead is told when the run is stopped, done or failed: write the person a summary (`{status}`) |
 | `orchestrator-wake` | What a session gets when the wake it set with `okena_wake_me` comes due ([orchestrator](automations.md#orchestrator)): `{reason}`, `{minutes}` since it was set |
 
 Some variables are still assembled by okena, because they are lists or

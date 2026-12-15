@@ -29,6 +29,7 @@ mod spec_task;
 mod store_git;
 pub(crate) mod task_filter;
 mod task_tree;
+mod task_wireframes;
 mod tasks_view;
 
 use crate::views::components::SimpleInputState;
@@ -89,6 +90,11 @@ pub(crate) struct TasksState {
     pub(crate) whole_projects: std::collections::BTreeSet<String>,
     /// What each of those holds, as last loaded.
     pub(crate) project_issues: std::collections::HashMap<String, Vec<Task>>,
+    /// Open projects you lead or are a member of, whatever is assigned to
+    /// you, as last loaded (`TaskMemberGroups`): listed with an empty heading
+    /// when none of their tasks are yours. Empty against a daemon that
+    /// predates it.
+    pub(crate) member_groups: Vec<okena_core::tasks::MemberGroup>,
     /// Bumped on every ancestor load, so a slow walk for an older list or
     /// another provider cannot replace a newer one.
     pub(crate) ancestors_generation: u64,
@@ -445,6 +451,7 @@ impl HarnessPane {
                 ancestors: std::collections::HashMap::new(),
                 whole_projects: Default::default(),
                 project_issues: Default::default(),
+                member_groups: Vec::new(),
                 ancestors_generation: 0,
                 selected: None,
                 opened: None,

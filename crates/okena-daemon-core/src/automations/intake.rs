@@ -258,12 +258,20 @@ async fn start(
         ]);
         action["note"] = engine.render_text(&trigger.note, &vars).into();
     }
-    if let Some(command) = &trigger.agent_command {
-        action["agent_command"] = command.clone().into();
-    }
-    match engine.action(action).await {
+    // Always an agent: with none, the start cut a worktree, opened no
+    // session, and the entry waited on nothing.
+    action["agent_command"] = engine
+        .agent_command(trigger.agent_command.as_deref())
+        .into();
+    let reply = engine.action(action).await.and_then(|reply| {
+        let reply = reply.unwrap_or_default();
+        match started_session(&reply) {
+            Some(_) => Ok(reply),
+            None => Err("the start opened no agent session, so nothing would build".to_string()),
+        }
+    });
+    match reply {
         Ok(reply) => {
-            let reply = reply.unwrap_or_default();
             entry.session = started_session(&reply);
             entry.branch = reply["branch"].as_str().unwrap_or_default().to_string();
             entry.status = EntryStatus::Running;

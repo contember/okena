@@ -21,6 +21,7 @@
 //! See `docs/reference/agent-studio.md`.
 
 mod collect;
+pub(crate) use collect::{wireframe_detection, wireframe_records};
 mod render;
 
 use crate::views::agent_session::InfoPanelContext;
@@ -87,6 +88,8 @@ enum AnswerTo {
     RunNote,
     /// The agent on a ticket of the run, by key.
     Worker(String),
+    /// What to change in a wireframe, by record id.
+    WireframeChanges(String),
 }
 
 /// A project studio's reading of its run.
@@ -131,7 +134,8 @@ pub struct AgentStudio {
     show_empty: bool,
     /// Cards showing their folded list, by id: "Earlier PRs" opened.
     open: Vec<String>,
-    /// The wireframe shown large, by screen.
+    /// The wireframe shown large, by image key
+    /// (`agent_studio::wireframe_image_key`).
     lightbox: Option<String>,
     /// The answer being typed to the agent, while its box is open.
     answer: Option<Entity<SimpleInputState>>,
@@ -147,7 +151,12 @@ impl AgentStudio {
         show_empty: bool,
         cx: &mut Context<Self>,
     ) -> Self {
-        cx.observe(&ctx.workspace, |_, _, cx| cx.notify()).detach();
+        cx.observe(&ctx.workspace, |this: &mut Self, _, cx| {
+            // A wireframe registered or revised brings new screens to read.
+            this.load_images(cx);
+            cx.notify();
+        })
+        .detach();
         cx.spawn(async move |this: WeakEntity<Self>, cx| {
             loop {
                 smol::Timer::after(POLL).await;
@@ -222,6 +231,32 @@ impl AgentStudio {
 
     pub fn project_id(&self) -> &str {
         &self.project_id
+    }
+
+    /// What the window keeps this studio's hidden worktrees under: the
+    /// session's id, or the project's provider and group.
+    fn centre_key(&self) -> String {
+        match &self.project {
+            Some(p) => format!("project:{}:{}", p.provider, p.group_id),
+            None => self.project_id.clone(),
+        }
+    }
+
+    fn hidden_worktrees(&self, cx: &App) -> Vec<String> {
+        self.ctx
+            .workspace
+            .read(cx)
+            .studio_hidden_worktrees(self.ctx.window_id, &self.centre_key())
+    }
+
+    /// Hide or show again worktrees on this studio's worktrees card; the
+    /// window remembers it in its layout.
+    fn set_worktrees_hidden(&mut self, ids: Vec<String>, hide: bool, cx: &mut Context<Self>) {
+        let (window_id, centre) = (self.ctx.window_id, self.centre_key());
+        self.ctx.workspace.update(cx, |ws, cx| {
+            ws.set_studio_worktrees_hidden(window_id, &centre, &ids, hide, cx)
+        });
+        cx.notify();
     }
 
     /// The machine the studio reads from.
@@ -485,7 +520,7 @@ impl AgentStudio {
     /// The project studio's input, as it stands.
     fn project_input(&self, cx: &App) -> Option<ProjectStudioInput> {
         let centre = self.project.as_ref()?;
-        Some(collect::collect_project(
+        let mut input = collect::collect_project(
             self.ctx.workspace.read(cx),
             &self.ctx.terminals,
             self.ctx.client.connection_id(),
@@ -493,78 +528,139 @@ impl AgentStudio {
             self.run.run.as_ref(),
             &self.run.tickets,
             cx,
-        ))
+        );
+        input.hidden_worktrees = self.hidden_worktrees(cx);
+        Some(input)
+    }
+
+    /// The session's wireframes, its change's `design/` screens no record
+    /// covers as a draft.
+    fn wireframe_records(&self, cx: &App) -> Vec<okena_core::wireframe::WireframeRecord> {
+        let ws = self.ctx.workspace.read(cx);
+        let records = collect::wireframe_records(ws, &self.project_id);
+        let Some(facts) = &self.facts else {
+            return records;
+        };
+        let change = facts.spec.link.as_ref().and_then(|l| l.change.as_deref());
+        okena_core::wireframe::with_discovered(
+            &records,
+            &facts.wireframes,
+            facts.design_root.as_deref(),
+            change,
+        )
+    }
+
+    /// Wireframe `id` and the daemon id of the session keeping it. In a
+    /// project studio the id names its session (`project_studio::wireframe_ref`).
+    fn find_wireframe(
+        &self,
+        id: &str,
+        cx: &App,
+    ) -> Option<(String, okena_core::wireframe::WireframeRecord)> {
+        if self.project.is_some() {
+            let (owner, record_id) = okena_core::project_studio::split_wireframe_ref(id)?;
+            let record = collect::wireframe_records(self.ctx.workspace.read(cx), owner)
+                .into_iter()
+                .find(|r| r.id == record_id)?;
+            return Some((self.daemon_id(owner), record));
+        }
+        let record = self
+            .wireframe_records(cx)
+            .into_iter()
+            .find(|r| r.id == id)?;
+        Some((self.daemon_id(&self.project_id), record))
     }
 
     /// Read every wireframe image not read yet, or changed since.
     fn load_images(&mut self, cx: &mut Context<Self>) {
-        let Some(facts) = &self.facts else {
+        if self.project.is_some() {
             return;
-        };
-        let Some(root) = facts.design_root.clone() else {
-            return;
-        };
-        for w in &facts.wireframes {
-            let Some(png) = w.png.clone() else {
-                continue;
-            };
-            let current = self
-                .images
-                .get(&w.screen)
-                .is_some_and(|i| i.size == w.size && i.modified_ms == w.modified_ms);
-            if current || self.images_loading.contains(&w.screen) {
-                continue;
-            }
-            self.images_loading.insert(w.screen.clone());
-            let client = self.ctx.client.clone();
-            let root = root.clone();
-            let (screen, size, modified_ms) = (w.screen.clone(), w.size, w.modified_ms);
-            cx.spawn(async move |this, cx| {
-                let bytes = crate::blocking::unblock(move || {
-                    use base64::Engine as _;
-                    let v = client
-                        .post_action(ActionRequest::ReadPathFileBytes {
-                            root,
-                            relative_path: png,
-                        })?
-                        .ok_or_else(|| "no image came back".to_string())?;
-                    let encoded = v
-                        .get("content_b64")
-                        .and_then(|c| c.as_str())
-                        .ok_or_else(|| "no image content".to_string())?;
-                    base64::engine::general_purpose::STANDARD
-                        .decode(encoded)
-                        .map_err(|e| e.to_string())
-                })
-                .await;
-                cx.update(|cx| {
-                    let _ = this.update(cx, |this, cx| {
-                        this.images_loading.remove(&screen);
-                        let (image, failed) = match bytes {
-                            Ok(bytes) => (
-                                Some(Arc::new(Image::from_bytes(ImageFormat::Png, bytes))),
-                                false,
-                            ),
-                            Err(e) => {
-                                log::debug!("[studio] wireframe {screen} could not be read: {e}");
-                                (None, true)
-                            }
-                        };
-                        this.images.insert(
-                            screen,
-                            WireframeImage {
-                                size,
-                                modified_ms,
-                                image,
-                                failed,
-                            },
-                        );
-                        cx.notify();
-                    });
-                });
-            })
-            .detach();
         }
+        for r in self.wireframe_records(cx) {
+            for w in &r.screens {
+                let Some(file) = w.image.as_deref() else {
+                    continue;
+                };
+                let Some((root, png)) = crate::views::wireframes::locate(r.root.as_deref(), file)
+                else {
+                    continue;
+                };
+                let key = okena_core::agent_studio::wireframe_image_key(&r.id, &w.name);
+                // A registered screen has no size of its own: its record's
+                // last update stands for it.
+                let (size, modified_ms) = if w.size == 0 && w.modified_ms == 0 {
+                    (u64::from(r.revision), r.updated_at)
+                } else {
+                    (w.size, w.modified_ms)
+                };
+                let current = self
+                    .images
+                    .get(&key)
+                    .is_some_and(|i| i.size == size && i.modified_ms == modified_ms);
+                if current || self.images_loading.contains(&key) {
+                    continue;
+                }
+                self.images_loading.insert(key.clone());
+                self.load_image(key, root, png, size, modified_ms, cx);
+            }
+        }
+    }
+
+    fn load_image(
+        &mut self,
+        screen: String,
+        root: String,
+        png: String,
+        size: u64,
+        modified_ms: u64,
+        cx: &mut Context<Self>,
+    ) {
+        let client = self.ctx.client.clone();
+        cx.spawn(async move |this, cx| {
+            let bytes = crate::blocking::unblock(move || {
+                use base64::Engine as _;
+                let v = client
+                    .post_action(ActionRequest::ReadPathFileBytes {
+                        root,
+                        relative_path: png,
+                    })?
+                    .ok_or_else(|| "no image came back".to_string())?;
+                let encoded = v
+                    .get("content_b64")
+                    .and_then(|c| c.as_str())
+                    .ok_or_else(|| "no image content".to_string())?;
+                base64::engine::general_purpose::STANDARD
+                    .decode(encoded)
+                    .map_err(|e| e.to_string())
+            })
+            .await;
+            cx.update(|cx| {
+                let _ = this.update(cx, |this, cx| {
+                    this.images_loading.remove(&screen);
+                    let (image, failed) = match bytes {
+                        Ok(bytes) => (
+                            Some(Arc::new(Image::from_bytes(ImageFormat::Png, bytes))),
+                            false,
+                        ),
+                        Err(e) => {
+                            log::debug!("[studio] wireframe {screen} could not be read: {e}");
+                            (None, true)
+                        }
+                    };
+                    this.images.insert(
+                        screen,
+                        WireframeImage {
+                            size,
+                            modified_ms,
+                            image,
+                            failed,
+                        },
+                    );
+                    cx.notify();
+                });
+            });
+        })
+        .detach();
     }
 
     /// The graph as it is now, with the filters applied.
@@ -583,19 +679,42 @@ impl AgentStudio {
                 .filtered(&self.hidden, self.show_empty);
             return Some((full, shown));
         }
-        let input = collect::collect(
+        let mut input = collect::collect(
             self.ctx.workspace.read(cx),
             &self.ctx.terminals,
             &self.project_id,
             self.facts.as_ref(),
             &self.tickets,
         )?;
-        let full = okena_core::agent_studio::assemble(&input);
+        input.hidden_worktrees = self.hidden_worktrees(cx);
+        let mut full = okena_core::agent_studio::assemble(&input);
+        self.offer_drawing_here(&mut full);
         let shown = full
             .clone()
             .opened(&self.open)
             .filtered(&self.hidden, self.show_empty);
         Some((full, shown))
+    }
+
+    /// A session on another machine can have its wireframe drawn on this
+    /// desktop, where OpenPencil is (`docs/reference/wireframes.md#devbox`).
+    fn offer_drawing_here(&self, graph: &mut StudioGraph) {
+        if self.ctx.client.connection_id() == okena_transport::client::LOCAL_DAEMON_CONNECTION_ID {
+            return;
+        }
+        let create = StudioAction::CreateWireframe(okena_core::wireframe::CreateMode::Agent);
+        for node in graph
+            .nodes
+            .iter_mut()
+            .filter(|n| n.kind == NodeKind::Wireframe)
+        {
+            if node.buttons.iter().any(|(_, a)| *a == create) {
+                node.buttons.push((
+                    "Draw on this desktop".into(),
+                    StudioAction::CreateWireframe(okena_core::wireframe::CreateMode::Elsewhere),
+                ));
+            }
+        }
     }
 
     /// Every card's origin: dragged, placed by hand, else laid out.
@@ -650,6 +769,52 @@ impl AgentStudio {
             StudioAction::RunMessage(key) => self.open_answer(AnswerTo::Worker(key), window, cx),
             StudioAction::Run(control) => self.control(control, cx),
             StudioAction::Send(text) => self.send(text, cx),
+            StudioAction::ReviewWireframe { id, approve: true } => {
+                self.review_wireframe(&id, true, String::new(), cx)
+            }
+            StudioAction::ReviewWireframe { id, approve: false } => {
+                self.lightbox = None;
+                self.open_answer(AnswerTo::WireframeChanges(id), window, cx)
+            }
+            StudioAction::OpenInPencil { id, screen } => {
+                if let Some((owner, record)) = self.find_wireframe(&id, cx) {
+                    crate::views::wireframes::open_in_pencil(
+                        &self.ctx.client,
+                        owner,
+                        &record,
+                        &screen,
+                        cx,
+                    );
+                }
+            }
+            StudioAction::ShareWireframe(id) => {
+                let owner = self.daemon_id(&self.project_id);
+                let this = cx.entity().downgrade();
+                crate::views::wireframes::share(
+                    &self.ctx.client,
+                    owner,
+                    id,
+                    move |cx| {
+                        let _ = this.update(cx, |this, cx| this.refresh(cx));
+                    },
+                    cx,
+                );
+            }
+            StudioAction::CreateWireframe(mode) => {
+                let session = self.daemon_id(&self.project_id);
+                let this = cx.entity().downgrade();
+                crate::views::wireframes::create(
+                    &self.ctx.client,
+                    session,
+                    mode,
+                    move |cx| {
+                        let _ = this.update(cx, |this, cx| this.refresh(cx));
+                    },
+                    cx,
+                );
+            }
+            StudioAction::HideWorktrees(ids) => self.set_worktrees_hidden(ids, true, cx),
+            StudioAction::ShowWorktrees(ids) => self.set_worktrees_hidden(ids, false, cx),
             StudioAction::Toggle(id) => {
                 if let Some(i) = self.open.iter().position(|o| *o == id) {
                     self.open.remove(i);
@@ -665,6 +830,9 @@ impl AgentStudio {
         let placeholder = match &to {
             AnswerTo::Agent | AnswerTo::Worker(_) => "Type your answer, then Enter",
             AnswerTo::RunNote => "A line every worker started from now on is told",
+            AnswerTo::WireframeChanges(_) => {
+                "What to change, then Enter. A line `screen: …` is about that screen"
+            }
         };
         let input = cx.new(|cx| SimpleInputState::new(cx).placeholder(placeholder));
         input.update(cx, |i, cx| i.focus(window, cx));
@@ -751,6 +919,35 @@ impl AgentStudio {
         .detach();
     }
 
+    /// Approve wireframe `id`, or ask for `typed` changes.
+    fn review_wireframe(&mut self, id: &str, approve: bool, typed: String, cx: &mut Context<Self>) {
+        let Some((owner, record)) = self.find_wireframe(id, cx) else {
+            return;
+        };
+        if self.sending {
+            return;
+        }
+        self.sending = true;
+        cx.notify();
+        let this = cx.entity().downgrade();
+        crate::views::wireframes::review(
+            &self.ctx.client,
+            owner,
+            &record,
+            approve,
+            &typed,
+            move |cx| {
+                let _ = this.update(cx, |this, cx| {
+                    this.sending = false;
+                    this.answer = None;
+                    this.refresh(cx);
+                    cx.notify();
+                });
+            },
+            cx,
+        );
+    }
+
     fn submit_answer(&mut self, cx: &mut Context<Self>) {
         let Some(input) = &self.answer else {
             return;
@@ -763,6 +960,7 @@ impl AgentStudio {
             AnswerTo::Agent => self.send(text, cx),
             AnswerTo::RunNote => self.control(RunControl::Note { text }, cx),
             AnswerTo::Worker(ticket) => self.control(RunControl::Message { ticket, text }, cx),
+            AnswerTo::WireframeChanges(id) => self.review_wireframe(&id, false, text, cx),
         }
     }
 

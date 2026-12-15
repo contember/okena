@@ -587,11 +587,10 @@ impl AgentStudio {
             (12.5, 16.5)
         };
         let height = row_height(node, row) * z;
+        let row_id = SharedString::from(format!("studio-row-{}-{index}", node.id));
         let mut el = h_flex()
-            .id(SharedString::from(format!(
-                "studio-row-{}-{index}",
-                node.id
-            )))
+            .id(row_id.clone())
+            .group(row_id.clone())
             .h(px(height))
             .mx(px(CARD_PADDING * z * 0.5))
             .px(px(CARD_PADDING * z * 0.5))
@@ -634,6 +633,32 @@ impl AgentStudio {
                     .text_size(text(font - 1.5))
                     .text_color(rgb(t.text_muted))
                     .child(d)
+            }))
+            // A worktree's Diff and Hide: shown on the line's hover.
+            .children(row.buttons.iter().enumerate().map(|(i, (label, action))| {
+                let action = action.clone();
+                div()
+                    .id(SharedString::from(format!("{row_id}-btn-{i}")))
+                    .flex_shrink_0()
+                    .px(px(5.0 * z))
+                    .rounded(px(4.0 * z))
+                    .border_1()
+                    .border_color(rgb(t.border))
+                    .bg(rgb(t.bg_primary))
+                    .text_size(text(font - 2.0))
+                    .text_color(rgb(t.text_secondary))
+                    .cursor_pointer()
+                    .opacity(0.0)
+                    .group_hover(row_id.clone(), |s| s.opacity(1.0))
+                    .hover(|s| s.bg(rgb(t.bg_hover)))
+                    .child(label.clone())
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _: &MouseDownEvent, window, cx| {
+                            cx.stop_propagation();
+                            this.act(action.clone(), window, cx);
+                        }),
+                    )
             }));
         if let Some(action) = row.action.clone() {
             el = el
@@ -894,6 +919,9 @@ impl AgentStudio {
                                     super::AnswerTo::Worker(key) => {
                                         format!("MESSAGE THE AGENT ON {key}")
                                     }
+                                    super::AnswerTo::WireframeChanges(_) => {
+                                        "WHAT TO CHANGE IN THE WIREFRAME".to_string()
+                                    }
                                 }),
                         )
                         .children(question.map(|q| {
@@ -943,13 +971,92 @@ impl AgentStudio {
 
     /// A wireframe shown large over the canvas; a click anywhere closes it.
     fn render_lightbox(&self, t: &ThemeColors, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let screen = self.lightbox.clone()?;
-        let image = self.images.get(&screen).and_then(|i| i.image.clone());
-        let jsx = self
-            .facts
-            .as_ref()
-            .and_then(|f| f.wireframes.iter().find(|w| w.screen == screen))
-            .and_then(|w| w.jsx.clone());
+        let key = self.lightbox.clone()?;
+        let image = self.images.get(&key).and_then(|i| i.image.clone());
+        let records = self.wireframe_records(cx);
+        let (record, screen) = records.iter().find_map(|r| {
+            r.screens
+                .iter()
+                .find(|s| okena_core::agent_studio::wireframe_image_key(&r.id, &s.name) == key)
+                .map(|s| (r, s))
+        })?;
+        let jsx = screen.source.clone();
+        // Every screen of the wireframe, to page through.
+        let keys: Vec<String> = record
+            .screens
+            .iter()
+            .filter(|s| s.image.is_some())
+            .map(|s| okena_core::agent_studio::wireframe_image_key(&record.id, &s.name))
+            .collect();
+        let at = keys.iter().position(|k| *k == key).unwrap_or(0);
+        let neighbour = |step: isize| {
+            let n = keys.len() as isize;
+            (n > 1).then(|| keys[((at as isize + step).rem_euclid(n)) as usize].clone())
+        };
+        use okena_core::agent_studio::StudioAction;
+        let mut actions: Vec<(String, StudioAction)> = Vec::new();
+        if let Some(prev) = neighbour(-1) {
+            actions.push(("‹ Previous".into(), StudioAction::OpenWireframe(prev)));
+        }
+        if let Some(next) = neighbour(1) {
+            actions.push(("Next ›".into(), StudioAction::OpenWireframe(next)));
+        }
+        if record.status != okena_core::wireframe::WireframeStatus::Approved {
+            actions.push((
+                "Approve".into(),
+                StudioAction::ReviewWireframe {
+                    id: record.id.clone(),
+                    approve: true,
+                },
+            ));
+        }
+        actions.push((
+            "Request changes".into(),
+            StudioAction::ReviewWireframe {
+                id: record.id.clone(),
+                approve: false,
+            },
+        ));
+        if screen.pen.is_some() || screen.source.is_some() {
+            actions.push((
+                "Open in OpenPencil".into(),
+                StudioAction::OpenInPencil {
+                    id: record.id.clone(),
+                    screen: screen.name.clone(),
+                },
+            ));
+        }
+        let title = format!(
+            "{} · {} · rev {} · {}",
+            record.title,
+            screen.title.clone().unwrap_or_else(|| screen.name.clone()),
+            record.revision,
+            record.status.label()
+        );
+        let buttons = h_flex()
+            .gap(px(6.0))
+            .children(actions.into_iter().enumerate().map(|(i, (label, action))| {
+                div()
+                    .id(SharedString::from(format!("studio-lightbox-btn-{i}")))
+                    .px(px(10.0))
+                    .py(px(4.0))
+                    .rounded(px(5.0))
+                    .bg(rgb(t.bg_secondary))
+                    .border_1()
+                    .border_color(rgb(t.border))
+                    .text_color(rgb(t.text_primary))
+                    .hover(|s| s.bg(rgb(t.bg_hover)))
+                    .text_size(ui_text_sm(cx))
+                    .cursor_pointer()
+                    .child(label)
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _: &MouseDownEvent, window, cx| {
+                            cx.stop_propagation();
+                            this.act(action.clone(), window, cx);
+                        }),
+                    )
+            }));
         Some(
             v_flex()
                 .id("studio-lightbox")
@@ -976,14 +1083,16 @@ impl AgentStudio {
                                 .text_size(ui_text_md(cx))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(rgb(0xffffff))
-                                .child(format!("Wireframe · {screen}")),
+                                .child(title),
                         )
                         .children(jsx.map(|j| {
                             div()
                                 .text_size(ui_text_sm(cx))
                                 .text_color(rgb(0xcccccc))
-                                .child(format!("drawn from design/{j}"))
+                                .child(format!("drawn from {j}"))
                         }))
+                        .child(div().flex_1())
+                        .child(buttons)
                         .child(
                             div()
                                 .text_size(ui_text_sm(cx))
@@ -1019,7 +1128,7 @@ impl AgentStudio {
 fn collect_question(studio: &AgentStudio, cx: &App) -> Option<String> {
     match &studio.answer_to {
         super::AnswerTo::Agent => {}
-        super::AnswerTo::RunNote => return None,
+        super::AnswerTo::RunNote | super::AnswerTo::WireframeChanges(_) => return None,
         super::AnswerTo::Worker(key) => {
             let session = studio.run.run.as_ref()?.ticket(key)?.session.clone()?;
             let input = studio.project_input(cx)?;

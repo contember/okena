@@ -33,3 +33,4 @@ pub mod projects_overview;
 pub mod sidebar_controller;
 pub mod tips;
 pub mod window;
+pub(crate) mod wireframes;

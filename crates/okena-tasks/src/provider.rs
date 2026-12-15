@@ -203,6 +203,17 @@ pub trait TaskProvider: Send + Sync {
     /// Closed tasks are excluded — the harness is a work queue, not an archive.
     fn list_assigned(&self) -> Result<Vec<Task>, TaskError>;
 
+    /// Open groups the authenticated user leads or is a member of — a
+    /// Linear project — whether or not any of their tasks are assigned to
+    /// them, in any order (the caller sorts). One request, so it can run
+    /// beside [`Self::list_assigned`] on every refresh.
+    ///
+    /// Empty by default: a provider without the notion has nothing to add to
+    /// the groups a user's tasks already bring.
+    fn list_member_groups(&self) -> Result<Vec<okena_core::tasks::MemberGroup>, TaskError> {
+        Ok(Vec::new())
+    }
+
     /// Move a task to a new state. Providers map the normalized category back
     /// onto one of their own workflow states; when a team has several states in
     /// the same category the provider picks its canonical one.
@@ -265,6 +276,20 @@ pub trait TaskProvider: Send + Sync {
         Err(TaskError::Unsupported {
             provider: self.id(),
             what: "commenting on tasks",
+        })
+    }
+
+    /// Upload a file the provider can show in a comment (a wireframe's PNG),
+    /// and return the address to link it by.
+    fn upload_file(
+        &self,
+        _filename: &str,
+        _content_type: &str,
+        _bytes: Vec<u8>,
+    ) -> Result<String, TaskError> {
+        Err(TaskError::Unsupported {
+            provider: self.id(),
+            what: "uploading files",
         })
     }
 

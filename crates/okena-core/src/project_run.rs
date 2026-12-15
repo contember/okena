@@ -60,6 +60,11 @@ pub struct ProjectRunSpec {
     pub verify: Option<String>,
     #[serde(default = "default_qa_rounds")]
     pub max_qa_rounds: u32,
+    /// Hold build tickets until a wireframe of the change is approved, even
+    /// when no session on the change said one is wanted
+    /// (`docs/reference/wireframes.md`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub wireframe: bool,
 }
 
 impl ProjectRunSpec {
@@ -77,6 +82,7 @@ impl ProjectRunSpec {
             model: None,
             verify: None,
             max_qa_rounds: DEFAULT_QA_ROUNDS,
+            wireframe: false,
         }
     }
 }
@@ -392,9 +398,16 @@ pub struct ProjectRun {
     #[serde(default)]
     pub qa: QaState,
     /// The session every agent of the run is nested under (`started_by`):
-    /// the first it started that is still open.
+    /// the run's own lead (see [`ProjectRun::lead_opened`]). A run from
+    /// before leads used the first worker it started that was still open.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lead: Option<String>,
+    /// The run opened its own lead session, an orchestrator scoped to this
+    /// run in the repository's main checkout. Stays set once it was opened:
+    /// a lead a person closed is not opened again, and the run goes on
+    /// without one.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub lead_opened: bool,
     /// The repository's project on the daemon, and its path.
     #[serde(default)]
     pub repo_id: String,
@@ -412,6 +425,11 @@ pub struct ProjectRun {
     /// Newest first, at most [`EVENTS_KEPT`].
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub events: Vec<RunEvent>,
+    /// What the run's build tickets wait on while the change wants a
+    /// wireframe no person approved yet ("waiting on wireframe review").
+    /// `None`: nothing; refreshed every minute.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wireframe_gate: Option<String>,
 }
 
 impl ProjectRun {
@@ -424,6 +442,7 @@ impl ProjectRun {
             notes: Vec::new(),
             qa: QaState::default(),
             lead: None,
+            lead_opened: false,
             repo_id: String::new(),
             repo_path: String::new(),
             host: String::new(),
@@ -431,6 +450,7 @@ impl ProjectRun {
             updated_at: now,
             last_error: None,
             events: Vec::new(),
+            wireframe_gate: None,
         }
     }
 
@@ -533,6 +553,12 @@ pub fn shown(runs: Vec<ProjectRun>) -> Option<ProjectRun> {
         Some(i) => runs.into_iter().nth(i),
         None => runs.into_iter().max_by_key(|r| r.updated_at),
     }
+}
+
+/// The `AgentPurpose::Automation` job a run's lead session carries:
+/// `project-run:<run id>`.
+pub fn lead_job(run_id: &str) -> String {
+    format!("project-run:{run_id}")
 }
 
 /// What a person does to a run.

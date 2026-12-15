@@ -111,6 +111,15 @@ pub enum Flow {
     /// whole on its Verify ticket, and file a fix ticket for each failure.
     /// Rendered into `task-start`'s note, like [`Flow::TaskVerify`].
     ProjectVerify,
+    /// The lead of a project run: an orchestrator scoped to one run, opened
+    /// in the repository's main checkout, that watches the workers the run
+    /// starts, answers and unblocks them and keeps the person told. Rendered
+    /// into `agent-session`'s goal.
+    ProjectRunLead,
+    /// Drawing a wireframe of a UI change and getting it reviewed in okena
+    /// before the UI is built (`docs/reference/wireframes.md`): sent to the
+    /// session's own agent, or the brief of a wireframe agent started for it.
+    WireframeCreate,
 }
 
 impl Flow {
@@ -150,6 +159,8 @@ impl Flow {
             Flow::SessionToSpec => "session-to-spec",
             Flow::SessionToTask => "session-to-task",
             Flow::ProjectVerify => "project-verify",
+            Flow::ProjectRunLead => "project-run-lead",
+            Flow::WireframeCreate => "wireframe-create",
         }
     }
 
@@ -186,6 +197,8 @@ impl Flow {
             Flow::SessionToSpec => "Turn a session into a spec",
             Flow::SessionToTask => "Turn a session into a task",
             Flow::ProjectVerify => "Project run: QA",
+            Flow::ProjectRunLead => "Project run: lead",
+            Flow::WireframeCreate => "Draw a wireframe",
         }
     }
 
@@ -414,6 +427,39 @@ impl Flow {
                 "round",
                 "previous",
             ],
+            Flow::ProjectRunLead => &[
+                // The Linear project, its page, and the OpenSpec change it
+                // carries (the `project-run-change` partial, or empty).
+                "project",
+                "url",
+                "change",
+                // This machine, the repository the run builds in.
+                "machine",
+                "repo",
+                // The PR goal each worker's loop carries it to, and how many
+                // work at once.
+                "goal",
+                "max_parallel",
+                // Every ticket of the run with its phase, one line each.
+                "tickets",
+                // What the lead may do with the orchestrator tools, in words.
+                "mode_rule",
+            ],
+            Flow::WireframeCreate => &[
+                // What to draw: the change's title, the ticket, or the goal.
+                "title",
+                // The work it is for — change, tickets, goal — as lines.
+                "work",
+                // What the person asked for, as a block, or empty.
+                "note",
+                // The change id, or empty.
+                "change",
+                // Where the screens go, relative to the checkout.
+                "design_dir",
+                // The `wireframe-relay` partial when the session is on another
+                // machine, else empty.
+                "relay",
+            ],
         }
     }
 
@@ -449,6 +495,8 @@ impl Flow {
             Flow::SessionToSpec,
             Flow::SessionToTask,
             Flow::ProjectVerify,
+            Flow::ProjectRunLead,
+            Flow::WireframeCreate,
         ]
     }
 
@@ -458,6 +506,7 @@ impl Flow {
     pub const fn sent_within(self) -> Option<Flow> {
         match self {
             Flow::TaskVerify | Flow::ProjectVerify => Some(Flow::TaskStart),
+            Flow::ProjectRunLead => Some(Flow::AgentSession),
             _ => None,
         }
     }

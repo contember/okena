@@ -456,6 +456,110 @@ pub struct GroupMilestone {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target_date: Option<String>,
 }
+/// How the authenticated user stands in a group they lead or belong to.
+///
+/// Absent from a group reached only through an assigned task: that one is
+/// "has your tasks", not "yours".
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GroupRole {
+    /// The user leads it (a Linear project's lead).
+    Lead,
+    /// The user is one of its members. Also what a role this build does not
+    /// know reads as, so a newer daemon's answer still parses.
+    #[serde(other)]
+    Member,
+}
+
+impl GroupRole {
+    pub fn label(self) -> &'static str {
+        match self {
+            GroupRole::Lead => "Lead",
+            GroupRole::Member => "Member",
+        }
+    }
+}
+
+/// Where a group stands, normalized: what "active first" sorts by. A Linear
+/// project's status type, which is a closed set.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GroupStage {
+    /// Work is under way.
+    Started,
+    /// Planned, not started.
+    Planned,
+    /// In the backlog.
+    Backlog,
+    /// Paused.
+    Paused,
+    /// Unknown, or a stage this build has never heard of.
+    #[default]
+    #[serde(other)]
+    Other,
+}
+
+/// A group the authenticated user leads or is a member of, whether or not
+/// any of its tasks are theirs: how a project with nothing assigned to you
+/// still reaches the Tasks view, so it can be specced, opened and run.
+///
+/// Open groups only: a completed or cancelled project is not listed.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MemberGroup {
+    /// Its id, name, status, progress and page, as a task's `groups` carry
+    /// it, so a heading drawn from either reads the same.
+    pub group: TaskGroup,
+    pub role: GroupRole,
+    #[serde(default)]
+    pub stage: GroupStage,
+    /// Last modification time, RFC 3339.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub updated_at: String,
+    /// The teams it belongs to, as [`GroupAxis::Team`] groups: what a scope
+    /// or filter on teams is matched against.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub teams: Vec<TaskGroup>,
+}
+
+/// Order member groups the way a list shows them: started first, then
+/// planned, backlog and paused; inside a stage the most recently updated
+/// first; then by name, so equal entries keep a stable place.
+pub fn sort_member_groups(groups: &mut [MemberGroup]) {
+    groups.sort_by(|a, b| {
+        a.stage
+            .cmp(&b.stage)
+            // RFC 3339 in one zone sorts as text; newest first.
+            .then_with(|| b.updated_at.cmp(&a.updated_at))
+            .then_with(|| a.group.name.to_lowercase().cmp(&b.group.name.to_lowercase()))
+    });
+}
+
+/// Whether `group` passes a selection of group ids per axis, where
+/// `narrows_tasks` says whether anything else (labels, statuses) is also
+/// selected.
+///
+/// A group with none of your tasks is matched on what it is — its own id on
+/// [`GroupAxis::Project`], its teams on [`GroupAxis::Team`]. Labels,
+/// statuses and the other axes describe tasks, so a selection of any of them
+/// leaves the group out rather than guessing: a scope or filter must never
+/// widen what is shown.
+pub fn group_selection_admits(
+    selected: &BTreeMap<GroupAxis, BTreeSet<String>>,
+    narrows_tasks: bool,
+    group: &MemberGroup,
+) -> bool {
+    if narrows_tasks {
+        return false;
+    }
+    selected.iter().all(|(axis, wanted)| {
+        wanted.is_empty()
+            || match axis {
+                GroupAxis::Project => wanted.contains(&group.group.id),
+                GroupAxis::Team => group.teams.iter().any(|t| wanted.contains(&t.id)),
+                _ => false,
+            }
+    })
+}
 
 /// How many tasks share one status.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -586,6 +690,16 @@ impl TaskScope {
             return false;
         }
         true
+    }
+
+    /// Whether a group you lead or belong to is inside the scope — see
+    /// [`group_selection_admits`].
+    pub fn admits_group(&self, group: &MemberGroup) -> bool {
+        group_selection_admits(
+            &self.groups,
+            !self.labels.is_empty() || !self.statuses.is_empty(),
+            group,
+        )
     }
 
     /// Keep only the tasks inside the scope. The one place a scope is applied,
@@ -1350,5 +1464,106 @@ mod group_detail_tests {
         assert_eq!(detail.group.name, "Export");
         assert!(detail.tasks.is_empty() && detail.milestones.is_empty());
         assert!(!detail.truncated);
+    }
+}
+
+#[cfg(test)]
+mod member_group_tests {
+    use super::*;
+
+    fn group(id: &str, name: &str, stage: GroupStage, updated_at: &str) -> MemberGroup {
+        MemberGroup {
+            group: TaskGroup::new(GroupAxis::Project, id, name),
+            role: GroupRole::Member,
+            stage,
+            updated_at: updated_at.into(),
+            teams: vec![TaskGroup::new(GroupAxis::Team, "t-eng", "Engineering")],
+        }
+    }
+
+    fn ids(groups: &[MemberGroup]) -> Vec<&str> {
+        groups.iter().map(|g| g.group.id.as_str()).collect()
+    }
+
+    #[test]
+    fn started_projects_come_first_then_the_most_recently_updated() {
+        let mut groups = vec![
+            group("backlog", "B", GroupStage::Backlog, "2026-12-10T00:00:00Z"),
+            group("old", "O", GroupStage::Started, "2026-11-01T00:00:00Z"),
+            group("paused", "P", GroupStage::Paused, "2026-12-12T00:00:00Z"),
+            group("new", "N", GroupStage::Started, "2026-12-01T00:00:00Z"),
+            group("planned", "L", GroupStage::Planned, "2026-01-01T00:00:00Z"),
+            group("odd", "X", GroupStage::Other, "2026-12-14T00:00:00Z"),
+        ];
+        sort_member_groups(&mut groups);
+        assert_eq!(ids(&groups), ["new", "old", "planned", "backlog", "paused", "odd"]);
+    }
+
+    #[test]
+    fn an_empty_scope_admits_every_group() {
+        assert!(TaskScope::default().admits_group(&group("p1", "A", GroupStage::Started, "")));
+    }
+
+    #[test]
+    fn a_scope_on_projects_admits_only_those_projects() {
+        let mut scope = TaskScope::default();
+        scope.toggle_group(GroupAxis::Project, "p1");
+        assert!(scope.admits_group(&group("p1", "A", GroupStage::Started, "")));
+        assert!(!scope.admits_group(&group("p2", "B", GroupStage::Started, "")));
+    }
+
+    #[test]
+    fn a_scope_on_teams_admits_a_project_of_one_of_them() {
+        let mut scope = TaskScope::default();
+        scope.toggle_group(GroupAxis::Team, "t-eng");
+        assert!(scope.admits_group(&group("p1", "A", GroupStage::Started, "")));
+        let mut scope = TaskScope::default();
+        scope.toggle_group(GroupAxis::Team, "t-ops");
+        assert!(!scope.admits_group(&group("p1", "A", GroupStage::Started, "")));
+    }
+
+    #[test]
+    fn a_scope_on_what_only_tasks_have_never_widens_to_a_project() {
+        let g = group("p1", "A", GroupStage::Started, "");
+        let mut by_label = TaskScope::default();
+        by_label.toggle_label("infra");
+        assert!(!by_label.admits_group(&g));
+        let mut by_status = TaskScope::default();
+        by_status.toggle_status("In Review");
+        assert!(!by_status.admits_group(&g));
+        let mut by_cycle = TaskScope::default();
+        by_cycle.toggle_group(GroupAxis::Iteration, "c7");
+        assert!(!by_cycle.admits_group(&g));
+    }
+
+    #[test]
+    fn member_groups_are_asked_for_by_their_own_action_and_the_scope_is_optional() {
+        let action = crate::api::ActionRequest::TaskMemberGroups {
+            provider: "linear".into(),
+            scope: TaskScope::default(),
+        };
+        let v = serde_json::to_value(&action).expect("serializes");
+        assert_eq!(v["action"], "task_member_groups");
+        let parsed: crate::api::ActionRequest = serde_json::from_value(serde_json::json!({
+            "action": "task_member_groups", "provider": "linear",
+        }))
+        .expect("parses without a scope");
+        assert!(matches!(
+            parsed,
+            crate::api::ActionRequest::TaskMemberGroups { scope, .. } if scope.is_empty()
+        ));
+    }
+
+    #[test]
+    fn an_unknown_role_or_stage_still_parses() {
+        let g: MemberGroup = serde_json::from_value(serde_json::json!({
+            "group": { "axis": "project", "id": "p1", "name": "Export" },
+            "role": "owner",
+            "stage": "someday",
+        }))
+        .expect("parses");
+        assert_eq!(g.role, GroupRole::Member);
+        assert_eq!(g.stage, GroupStage::Other);
+        assert!(g.teams.is_empty());
     }
 }

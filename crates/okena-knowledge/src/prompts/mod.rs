@@ -497,13 +497,14 @@ mod tests {
             }
             // Building an extension is implementation work, not a helper;
             // shaping a spec decides the work of every agent after it.
-            ExtensionBuild | SpecBuild | SessionToSpec => Some("opus"),
+            ExtensionBuild | SpecBuild | SessionToSpec | WireframeCreate => Some("opus"),
             SessionToTask => Some("sonnet"),
             // Classifying a session is a lookup, run headless on every
             // unlinked session once: the cheapest model.
             SpecDetect => Some("haiku"),
             // The orchestrator runs the model its settings name, else the CLI's.
-            AgentSession | Orchestrator => None,
+            // A run's lead too: it is sent within `agent-session`.
+            AgentSession | Orchestrator | ProjectRunLead => None,
             // Sent into a session already running on its own model.
             LoopCiFailed | LoopReview | LoopConflict | LoopBehind | LoopNotDone | LoopStalled => {
                 None
@@ -1014,6 +1015,39 @@ mod tests {
     }
 
     #[test]
+    fn a_run_lead_is_told_the_run_its_tickets_and_not_to_start_workers() {
+        let b = brief(
+            Flow::ProjectRunLead,
+            &[],
+            &vars(&[
+                ("project", "Search"),
+                ("url", "https://linear.app/acme/project/search"),
+                ("change", ""),
+                ("machine", "devbox"),
+                ("repo", "acme-web"),
+                ("goal", "merged"),
+                ("max_parallel", "3"),
+                ("tickets", "- ENG-1 Data model: queued"),
+                ("mode_rule", "you may look at sessions."),
+            ]),
+        );
+        assert!(b.rendered.is_complete(), "{:?}", b.rendered.unknown);
+        for needle in [
+            "`devbox`",
+            "`acme-web`",
+            "up to 3 at a time",
+            "- ENG-1 Data model: queued",
+            "Do not start workers yourself",
+            "okena_answer_question",
+            "okena_wake_me",
+            "you may look at sessions.",
+        ] {
+            assert!(b.text().contains(needle), "missing {needle}: {}", b.text());
+        }
+        assert_eq!(Flow::ProjectRunLead.sent_within(), Some(Flow::AgentSession));
+    }
+
+    #[test]
     fn the_test_env_detect_brief_keeps_template_braces_and_names_the_tools() {
         let b = brief(
             Flow::TestEnvDetect,
@@ -1040,6 +1074,67 @@ mod tests {
         ] {
             assert!(b.text().contains(needle), "missing {needle}: {}", b.text());
         }
+    }
+
+    #[test]
+    fn the_wireframe_brief_names_the_tools_and_the_folder() {
+        let b = brief(
+            Flow::WireframeCreate,
+            &[],
+            &vars(&[
+                ("title", "Add login"),
+                ("work", "OpenSpec change `add-login`."),
+                ("note", ""),
+                ("change", "add-login"),
+                ("design_dir", "openspec/changes/add-login/design"),
+                ("relay", ""),
+            ]),
+        );
+        assert!(b.rendered.is_complete(), "{:?}", b.rendered.unknown);
+        for needle in [
+            "okena_wireframe_register",
+            "okena_wireframe_status",
+            "`openspec/changes/add-login/design/`",
+            "openpencil",
+            "do not build the UI meanwhile",
+        ] {
+            assert!(b.text().contains(needle), "missing {needle}: {}", b.text());
+        }
+    }
+
+    #[test]
+    fn every_wireframe_partial_renders_complete() {
+        let all = vars(&[
+            ("title", "Login"),
+            ("revision", "2"),
+            ("next", "3"),
+            ("id", "wf-1"),
+            ("feedback", "- login: drop the logo"),
+            ("pull", ""),
+            ("where", "/r/design"),
+            ("screen", "login"),
+            ("source", "login.jsx"),
+            ("by", "by Login #2"),
+            ("machine", "this Mac"),
+            ("branch", "feat/login"),
+            ("design_dir", "design"),
+        ]);
+        for name in [
+            "wireframe-approved",
+            "wireframe-approved-maker",
+            "wireframe-changes-requested",
+            "wireframe-open",
+            "wireframe-wait",
+            "wireframe-pull",
+            "wireframe-relay",
+        ] {
+            let out = super::fragment(name, &[], &all);
+            assert!(out.is_complete(), "{name}: {:?}", out.unknown);
+            assert!(!out.text.trim().is_empty(), "{name} is empty");
+        }
+        let changes = super::fragment("wireframe-changes-requested", &[], &all);
+        assert!(changes.text.contains("- login: drop the logo"));
+        assert!(changes.text.contains("`id: wf-1`"));
     }
 
     #[test]

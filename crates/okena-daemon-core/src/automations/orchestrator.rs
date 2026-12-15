@@ -36,7 +36,12 @@ impl Engine {
         let tool = Tool::from_name(tool).ok_or_else(|| format!("unknown tool `{tool}`"))?;
         let caller_session = self.session_of_terminal(terminal_id);
         let caller = match &caller_session {
-            Some(id) if config.orchestrator.enabled && self.is_orchestrator(id) => {
+            // A project run's lead is an orchestrator of its own run, held
+            // to the same mode.
+            Some(id)
+                if config.orchestrator.enabled
+                    && (self.is_orchestrator(id) || self.is_run_lead(id)) =>
+            {
                 Caller::Orchestrator(config.orchestrator.mode)
             }
             _ => Caller::Session,
@@ -325,6 +330,14 @@ impl Engine {
 
     fn is_orchestrator(&self, session: &str) -> bool {
         self.state.orchestrator.session.as_deref() == Some(session)
+    }
+
+    /// Whether `session` is the lead an active project run opened.
+    fn is_run_lead(&self, session: &str) -> bool {
+        self.state
+            .runs
+            .iter()
+            .any(|r| r.status.is_active() && r.lead_opened && r.lead.as_deref() == Some(session))
     }
 
     /// The session whose layout holds `terminal_id`.

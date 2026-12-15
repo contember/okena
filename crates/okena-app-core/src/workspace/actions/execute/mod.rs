@@ -197,6 +197,9 @@ pub fn execute_task_provider_action(action: &ActionRequest) -> Option<ActionResu
             axis,
             group_id,
         } => tasks::group_detail(provider.clone(), axis.clone(), group_id.clone()),
+        ActionRequest::TaskMemberGroups { provider, scope } => {
+            tasks::member_groups(provider.clone(), scope)
+        }
         _ => return None,
     })
 }
@@ -1379,7 +1382,8 @@ pub fn execute_action(
         | ActionRequest::TaskComment { .. }
         | ActionRequest::TaskGetMany { .. }
         | ActionRequest::TaskGroupList { .. }
-        | ActionRequest::TaskGroupDetail { .. }) => execute_task_provider_action(&action)
+        | ActionRequest::TaskGroupDetail { .. }
+        | ActionRequest::TaskMemberGroups { .. }) => execute_task_provider_action(&action)
             .unwrap_or_else(|| ActionResult::Err("not a task provider action".into())),
         ActionRequest::TaskStartWork {
             provider,
@@ -1551,6 +1555,14 @@ pub fn execute_action(
         | ActionRequest::TestEnvPropose { .. }
         | ActionRequest::TestEnvSave { .. } => {
             ActionResult::Err("test environments are handled by the daemon".to_string())
+        }
+        ActionRequest::WireframeRegister { .. }
+        | ActionRequest::WireframeStatus { .. }
+        | ActionRequest::WireframeReview { .. }
+        | ActionRequest::WireframeCreate { .. }
+        | ActionRequest::WireframeShare { .. }
+        | ActionRequest::WireframeOpen { .. } => {
+            ActionResult::Err("wireframes are handled by the daemon".to_string())
         }
         ActionRequest::AgentHandoverAttach {
             bundle,

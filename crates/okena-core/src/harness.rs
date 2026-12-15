@@ -353,6 +353,10 @@ pub struct AgentSessionState {
     /// by the daemon; whether one's services run is read from the checkout.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub test_envs: Vec<crate::test_env::TestEnvRecord>,
+    /// The wireframes this session waits on, whoever draws them
+    /// (`docs/reference/wireframes.md`). Written by the daemon.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub wireframes: Vec<crate::wireframe::WireframeRecord>,
     /// How okena is finding this session's spec work, while it has no link
     /// or has a suggestion waiting: running, a suggestion, nothing found, or
     /// an automatic link that can still be undone. See `crate::spec_detect`.

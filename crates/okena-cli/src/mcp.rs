@@ -255,6 +255,13 @@ fn tool_definitions() -> Value {
                             "shaping: interview and change; building: tickets dispatched; \
                              testing: built, the Verify ticket waits for a person; done: archived."
                     },
+                    "wireframe": {
+                        "type": "boolean",
+                        "description":
+                            "Whether the change wants a wireframe reviewed before its UI is built \
+                             (the /build interview's \"Wireframe?\" decision). While true and no \
+                             wireframe is approved, okena holds the change's project run back."
+                    },
                     "session": {
                         "type": "string",
                         "description":
@@ -735,7 +742,75 @@ fn tool_definitions() -> Value {
     if let (Some(all), Value::Array(more)) = (tools.as_array_mut(), test_env_tool_definitions()) {
         all.extend(more);
     }
+    if let (Some(all), Value::Array(more)) = (tools.as_array_mut(), wireframe_tool_definitions()) {
+        all.extend(more);
+    }
     tools
+}
+
+/// Wireframes: screens drawn for a UI change and reviewed by a person in
+/// okena before the UI is built. `docs/reference/wireframes.md`.
+fn wireframe_tool_definitions() -> Value {
+    json!([
+        {
+            "name": "okena_wireframe_register",
+            "description":
+                "Register a wireframe you drew — one or more screens, each a PNG and the \
+                 `.jsx` (or OpenPencil `.pen`) it came from — so a person reviews it in \
+                 okena. It shows on the session's panel and studio with Approve and \
+                 Request changes, and okena tells you the verdict. Without `id` it is a \
+                 new wireframe (or the one okena asked you to draw for this change); with \
+                 `id` it is the next revision of that one. Do not build the UI until it \
+                 is approved.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "id": { "type": "string", "description": "The wireframe to revise, as okena returned it." },
+                    "title": { "type": "string", "description": "What it shows, e.g. \"Login and password reset\"." },
+                    "root": {
+                        "type": "string",
+                        "description": "Absolute folder the screens' paths are relative to: the change's design/ folder."
+                    },
+                    "change": { "type": "string", "description": "The OpenSpec change it belongs to." },
+                    "tasks": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "Ticket keys it belongs to (shared there with Add to Linear)."
+                    },
+                    "screens": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "name": { "type": "string", "description": "File-name-like: login, settings-billing." },
+                                "title": { "type": "string" },
+                                "image": { "type": "string", "description": "The PNG, relative to root." },
+                                "source": { "type": "string", "description": "The .jsx it was rendered from." },
+                                "pen": { "type": "string", "description": "An OpenPencil document (.pen)." }
+                            },
+                            "required": ["name"],
+                            "additionalProperties": false
+                        }
+                    },
+                    "notes": { "type": "string", "description": "Anything the reviewer should know." },
+                    "submit": {
+                        "type": "boolean",
+                        "description": "Ask for a review now (default true). false keeps it a draft."
+                    }
+                },
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "okena_wireframe_status",
+            "description":
+                "The wireframes this session waits on or draws: status (draft, in_review, \
+                 changes_requested, approved), revision, screens and every review's \
+                 feedback. Read it after okena tells you about a review, or to check \
+                 whether you may build the UI.",
+            "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false }
+        }
+    ])
 }
 
 /// Test environments: a dev server (or preview deployment) of this session's
@@ -1115,6 +1190,8 @@ fn call_tool(params: &Value) -> Result<Value, Value> {
         "okena_test_env_status" => test_env_tool("test_env_status", &args),
         "okena_test_env_stop" => test_env_tool("test_env_stop", &args),
         "okena_test_env_propose" => test_env_tool("test_env_propose", &args),
+        "okena_wireframe_register" => wireframe_register(&args),
+        "okena_wireframe_status" => wireframe_status(),
         "okena_extension_tools" => extension_tools(),
         "okena_extension_query" => extension_query(&args),
         "okena_extension_action" => extension_action(&args),
@@ -1313,6 +1390,10 @@ fn spec_args(args: &Value) -> Result<Value, String> {
     if let Some(g) = args.get("group") {
         let g = g.as_u64().ok_or("`group` must be a positive number")?;
         spec.insert("group".into(), json!(g));
+    }
+    if let Some(w) = args.get("wireframe") {
+        let w = w.as_bool().ok_or("`wireframe` must be true or false")?;
+        spec.insert("wireframe".into(), json!(w));
     }
     if let Some(p) = args.get("phase") {
         let phase = p
@@ -2454,6 +2535,90 @@ fn test_env_body(action: &str, args: &Value, project_id: &str) -> Result<Value, 
     Ok(body)
 }
 
+// ─── Wireframes ──────────────────────────────────────────────────────────────
+
+/// The `wireframe_register` action for session `project_id`, checked first
+/// so a malformed call is told what is wrong without a round trip.
+fn wireframe_register_body(args: &Value, project_id: &str) -> Result<Value, String> {
+    let mut update: okena_core::wireframe::WireframeUpdate =
+        serde_json::from_value(args.clone()).map_err(|e| format!("bad arguments: {e}"))?;
+    if update.id.is_none() && update.screens.is_empty() {
+        return Err("give the `screens` you drew (name and image/source/pen each)".into());
+    }
+    if let Some(root) = &update.root
+        && !std::path::Path::new(root).is_absolute()
+    {
+        return Err("`root` must be an absolute path".into());
+    }
+    update.title = update.title.map(|t| t.trim().to_string());
+    Ok(json!({
+        "action": "wireframe_register",
+        "project_id": project_id,
+        "wireframe": update,
+    }))
+}
+
+fn wireframe_register(args: &Value) -> Result<Value, String> {
+    let session = current_session()?;
+    action(&wireframe_register_body(args, &session.project.id)?)
+}
+
+fn wireframe_status() -> Result<Value, String> {
+    let session = current_session()?;
+    action(&json!({ "action": "wireframe_status", "project_id": session.project.id }))
+}
+
+#[cfg(test)]
+mod wireframe_tests {
+    use super::*;
+
+    #[test]
+    fn a_registration_becomes_the_daemon_action() {
+        let body = wireframe_register_body(
+            &json!({
+                "title": "Login",
+                "root": "/r/openspec/changes/add-login/design",
+                "change": "add-login",
+                "screens": [{ "name": "login", "image": "login.png", "source": "login.jsx" }]
+            }),
+            "s1",
+        )
+        .unwrap();
+        let action: okena_core::api::ActionRequest = serde_json::from_value(body).unwrap();
+        let okena_core::api::ActionRequest::WireframeRegister {
+            project_id,
+            wireframe,
+        } = action
+        else {
+            panic!("not a register");
+        };
+        assert_eq!(project_id, "s1");
+        assert!(wireframe.submit, "submitting is the default");
+        assert_eq!(wireframe.screens[0].source.as_deref(), Some("login.jsx"));
+    }
+
+    #[test]
+    fn a_registration_is_checked_before_it_is_sent() {
+        assert!(wireframe_register_body(&json!({}), "s1").is_err());
+        assert!(
+            wireframe_register_body(
+                &json!({ "root": "design", "screens": [{ "name": "a", "image": "a.png" }] }),
+                "s1"
+            )
+            .is_err()
+        );
+        assert!(wireframe_register_body(&json!({ "screens": "x" }), "s1").is_err());
+        assert!(wireframe_register_body(&json!({ "id": "wf-1", "submit": true }), "s1").is_ok());
+    }
+
+    #[test]
+    fn report_spec_carries_the_wireframe_decision() {
+        let spec = spec_args(&json!({ "wireframe": true })).unwrap();
+        assert_eq!(spec["wireframe"], true);
+        assert!(spec_args(&json!({ "wireframe": "yes" })).is_err());
+    }
+}
+
 fn test_env_tool(action_name: &str, args: &Value) -> Result<Value, String> {
     let session = current_session()?;
     let body = test_env_body(action_name, args, &session.project.id)?;
@@ -3027,6 +3192,8 @@ mod tests {
                 "okena_update_task",
                 "okena_wake_me",
                 "okena_whoami",
+                "okena_wireframe_register",
+                "okena_wireframe_status",
             ]
         );
         for t in tools {

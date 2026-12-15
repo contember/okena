@@ -109,6 +109,18 @@ impl ProjectData {
     /// Order matters: a breakdown carries both `custom_session` and
     /// `task_ref`, and a work session carries `task_ref` alone, so the
     /// narrower markers have to be checked first.
+    /// The agent command an agent session was launched with (its shell's
+    /// program, e.g. `claude`), or `None` for a plain project or a session
+    /// that runs only a shell. What another agent on the same work starts
+    /// when nobody picked one.
+    pub fn agent_command(&self) -> Option<&str> {
+        self.agent_role()?;
+        match &self.default_shell {
+            Some(ShellType::Custom { path, .. }) if !path.trim().is_empty() => Some(path.as_str()),
+            _ => None,
+        }
+    }
+
     pub fn agent_role(&self) -> Option<AgentRole> {
         use okena_core::harness::AgentPurpose;
         // A session refining a document carries only a goal, which on its own

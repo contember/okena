@@ -107,6 +107,7 @@ left as written and logged. Write `{{` and `}}` for literal braces.
 3. **Starting work.** Oldest change first, while fewer than `max_concurrent` are working, the round does the following:
    - It writes the ledger row.
    - It starts work as the Tasks pane does (`task_start_work`: branch, worktree, agent with the task brief), as an automation's start (`claim: "automation"`). The start [claims](#ticket-claims) the ticket first: `okena:running` and a comment naming this machine, the session and the branch, with the trigger label and the model. A ticket claimed meanwhile on another machine, or one whose claim loses a race, is not started; its ledger row reads `gone` with the reason, and nothing is written to the ticket.
+   - The agent is the trigger's `agent_command`, else `harness.agent_command`, else `claude`: an automation's start always launches one, and one whose reply has no agent session fails the ledger row at once with the reason (see [project runs](#project-runs) for what an automation's start reuses).
    - The trigger's `note` is added to the brief, and a `model:<name>` label on the ticket picks the model. `<name>` goes through `intake.model_aliases` first (`{"fable-5.1": "claude-fable-5-1"}`); a name that is a family and a version (`opus-5`, `sonnet-5`) otherwise runs the family alias (`opus`, `sonnet`), as cmd-twr did.
    - It moves the ticket to In Progress.
 4. **Following the agent.** Later rounds check each agent session and the branch's PR through `gh`, by the claims' [release rule](#ticket-claims).
@@ -493,19 +494,48 @@ or steer it there or in the project studio
   "repo": "",                    // the repository's project; empty: intake.projects by the tickets' team
   "max_parallel": 3,             // 1..12
   "goal": "merged",              // or "reviewed"
-  "agent_command": null, "model": null,
+  "agent_command": "claude",     // null: this machine's default; neither refuses the start
+  "model": null,
   "verify": null,                // the Verify ticket's key; null: told apart by title or label
-  "max_qa_rounds": 3
+  "max_qa_rounds": 3,
+  "wireframe": false             // hold build tickets until a wireframe of the change is approved
 }
 ```
 
-Starting needs `automations.enabled` and `automations.loops.enabled`, and no
-other active run on the same project. A run is kept in
+Starting needs `automations.enabled` and `automations.loops.enabled`, no
+other active run on the same project, and an agent: the spec's
+`agent_command`, else `settings.harness.agent_command`. With neither the start
+is refused ("pick an agent for the run, or set a default agent in Settings ›
+Harness"); a run never starts workers with no agent. The agent it resolved is
+kept on the run (`spec.agent_command`), so a later change to the default does
+not change who builds it. A run kept from before this rule resolves its agent
+the same way at its next start of anything, and fails that ticket with the
+same message when there is none. A run is kept in
 `automations_state.json` (`runs`, the last ten finished ones too) and goes on
 after a restart. With `automations.enabled: false` every run waits.
 
 Each minute, and right after any control, an active run:
 
+0. **Keeps its lead.** A run opens one lead session of its own before it
+   starts anything: an orchestrator scoped to this run, in the repository's
+   main checkout (no worktree), named `Run: <project>`, with the run's agent
+   and model, `AgentPurpose::Automation { job: "project-run:<run id>" }` (not
+   the machine's orchestrator, which stays its own) and the
+   `project-run-lead` flow as its brief. It is told the run, its tickets and
+   their order, and that okena dispatches: its job is to watch the workers,
+   answer and unblock them, steer them and keep the person told, and to start
+   no worker itself. With `automations.orchestrator.enabled` its tool calls
+   are held to the orchestrator's mode, as the orchestrator's are; otherwise
+   it has the read tools and messages and answers the agents nested under it.
+   After any minute in which events were logged it is sent them
+   (`project-run-lead-update`); when the run is stopped, done or failed it is
+   told to write the person a summary (`project-run-lead-end`) and is left
+   open. Opening it nests the run's sessions still open under it, so a run
+   kept from before leads gets one too (`ProjectRun::lead_opened`). A lead
+   that cannot be opened is retried each minute (`last_error`), and workers
+   meanwhile nest under the first of them, as before. A lead a person closed
+   is not opened again: the run goes on, driven by the daemon, and agents it
+   starts after that nest under nothing.
 1. **Reads the project** — its tickets (`task_group_detail`), their blocked-by
    relations (`group_blockers`: Linear's `inverseRelations` of type `blocks`,
    one request) and the Verify ticket's sub-issues.
@@ -527,6 +557,12 @@ Each minute, and right after any control, an active run:
      skipped, and every blocker outside the run is closed.
    - Tickets marked **Start now** go first and ignore both the blockers and
      the cap; the rest go in key order, up to `max_parallel` working at once.
+   - While the run's change wants a [wireframe](wireframes.md#spec-work-and-project-runs)
+     nobody approved yet — a session on the change reported
+     `wireframe: true`, or the run's spec sets `"wireframe": true` — no
+     queued ticket starts but those marked **Start now**. The reason is on
+     the run (`wireframe_gate`, "waiting on wireframe review: …") and in
+     its events, checked each minute.
    - A ticket the label intake is working on is left to it. The intake, in
      turn, skips every ticket an active run owns.
    - A ticket carrying `<prefix>:running` that the run did not start is
@@ -539,11 +575,23 @@ Each minute, and right after any control, an active run:
      `project-run-note` partial as the note (the project, its change, the
      goal, every note added so far). The start claims the ticket (label and
      a comment naming the run); a start refused for a claim leaves the
-     ticket `elsewhere` rather than failed. The ticket's loop is then set on
+     ticket `elsewhere` rather than failed. An automation's start (the run's
+     and the label intake's, `claim: "automation"` or `"keep"`) is all or
+     nothing: it always launches an agent (the one asked for, else the
+     default; none refuses it before anything is cut), a start that cannot
+     bring its agent up takes back the worktree and branch it made, and a
+     reply with no agent session fails the ticket at once with the reason.
+     It works in the worktree an earlier start of the same ticket left —
+     okena's worktree of the repository on the ticket's branch, such as one a
+     failed attempt or a person's agentless start cut — unless a session is
+     open in it, which refuses the start; a branch kept from a removed
+     worktree is checked out again. A person's start is unchanged: "no
+     agent" cuts the worktree only, and a branch already checked out is an
+     error. The ticket's loop is then set on
      the goal, and the ticket moves to In Progress.
-   - Every worker is nested under the run's **lead**, the first worker still
-     open (`agent_set_started_by`), so the run is one group in the Agents
-     list.
+   - Every worker, QA agent and fix is nested under the run's **lead**
+     (`agent_set_started_by`), so the run is one group in the Agents list:
+     the lead with its workers.
 4. **Runs QA last.** When every build ticket is done or skipped, the Verify
    ticket's agent starts with the `project-verify` flow as its brief. The
    Verify ticket is the run's own: its start neither checks nor claims it
@@ -566,9 +614,9 @@ Controls (`ActionRequest::ProjectRunControl { run_id, control }`):
 | Control | Effect |
 |---|---|
 | `pause` / `resume` | Stop or go on starting tickets. Running agents carry on. Resume also reopens a stopped or failed run. |
-| `stop` | End the run. Its agents and loops are left as they are. |
+| `stop` | End the run. Its agents and loops are left as they are; its lead is told to summarise and stays open. |
 | `set_parallel` | Change how many work at once (1–12). |
-| `retry` / `skip` / `start_now` | Per ticket: start a failed one again with a new agent, leave one out (it unblocks what it blocks), or start one now. |
+| `retry` / `skip` / `start_now` | Per ticket: start a failed one again with a new agent (no limit on attempts; it works in the worktree a failed attempt left), leave one out (it unblocks what it blocks), or start one now. |
 | `note` | A line every worker started from now on is told. |
 | `message` | Send text to the agent on a ticket (`agent_send_instruction`). |
 | `retry_qa` | Run QA again after it stopped or gave up, with one more round when the limit was reached. |

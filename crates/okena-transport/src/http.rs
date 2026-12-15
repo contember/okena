@@ -157,6 +157,24 @@ impl HttpRequest {
         self
     }
 
+    /// Raw bytes body with an explicit content type (an image upload).
+    pub fn bytes(mut self, content_type: impl Into<String>, bytes: Vec<u8>) -> Self {
+        self.body = Body::Raw {
+            content_type: content_type.into(),
+            bytes,
+        };
+        self
+    }
+
+    /// The length of a raw body, so a test mock can check an upload without
+    /// it being text.
+    pub fn raw_len(&self) -> Option<usize> {
+        match &self.body {
+            Body::Raw { bytes, .. } => Some(bytes.len()),
+            _ => None,
+        }
+    }
+
     /// Total-request timeout (defaults to [`DEFAULT_TIMEOUT`]).
     pub fn timeout(mut self, timeout: Duration) -> Self {
         self.timeout = Some(timeout);

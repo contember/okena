@@ -366,6 +366,11 @@ pub struct WindowState {
     /// project, or the flat Active view.
     #[serde(default, skip_serializing_if = "is_default_agent_list_view")]
     pub agent_list_view: AgentListView,
+    /// Worktrees hidden on a studio's compact worktrees card, by the studio's
+    /// centre (a session's project id, or `project:<provider>:<group>`), as
+    /// project ids. Presentation only: hiding one removes nothing.
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub studio_hidden_worktrees: HashMap<String, Vec<String>>,
 }
 
 fn is_default_agent_list_view(view: &AgentListView) -> bool {
@@ -419,6 +424,7 @@ impl Default for WindowState {
             canvas_viewport: None,
             harness_section: None,
             agent_list_view: AgentListView::default(),
+            studio_hidden_worktrees: HashMap::new(),
         }
     }
 }
@@ -593,6 +599,7 @@ mod tests {
             canvas_viewport: None,
             harness_section: None,
             agent_list_view: AgentListView::Active,
+            studio_hidden_worktrees: HashMap::from([("s1".into(), vec!["w1".into()])]),
         };
 
         let json = serde_json::to_string(&original).unwrap();
@@ -621,6 +628,10 @@ mod tests {
         assert_eq!(reloaded.sidebar_tree, original.sidebar_tree);
         assert_eq!(reloaded.os_bounds, original.os_bounds);
         assert_eq!(reloaded.sidebar_open, original.sidebar_open);
+        assert_eq!(
+            reloaded.studio_hidden_worktrees,
+            original.studio_hidden_worktrees
+        );
     }
 
     #[test]

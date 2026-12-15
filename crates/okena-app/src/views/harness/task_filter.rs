@@ -17,7 +17,7 @@
 //! task has exactly one status where it may have many labels, which changes
 //! nothing: "either of these two statuses" is still what picking two means.
 
-use okena_core::tasks::{GroupAxis, Task};
+use okena_core::tasks::{GroupAxis, MemberGroup, Task};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// The heading labels are filed under. Not a [`GroupAxis`]: a label is not a
@@ -161,6 +161,19 @@ impl TaskFilter {
             return false;
         }
         true
+    }
+
+    /// Whether a project you lead or belong to, with none of your tasks,
+    /// is still listed: matched on its own id and teams, and on its name by
+    /// the search. Labels and statuses belong to tasks, so selecting any
+    /// hides it — see [`okena_core::tasks::group_selection_admits`].
+    pub(super) fn admits_group(&self, group: &MemberGroup) -> bool {
+        let needle = self.search.trim().to_lowercase();
+        okena_core::tasks::group_selection_admits(
+            &self.groups,
+            !self.labels.is_empty() || !self.statuses.is_empty(),
+            group,
+        ) && (needle.is_empty() || group.group.name.to_lowercase().contains(&needle))
     }
 
     /// Drop selections that nothing on offer can satisfy any more.
@@ -744,5 +757,37 @@ mod tests {
         f.toggle_status("Started");
         f.prune(&collect_facets(&[task("A", vec![], &[])]));
         assert!(f.is_empty(), "{f:?}");
+    }
+
+    fn member(id: &str, name: &str) -> okena_core::tasks::MemberGroup {
+        okena_core::tasks::MemberGroup {
+            group: TaskGroup::new(GroupAxis::Project, id, name),
+            role: okena_core::tasks::GroupRole::Member,
+            stage: Default::default(),
+            updated_at: String::new(),
+            teams: vec![TaskGroup::new(GroupAxis::Team, "t-eng", "Engineering")],
+        }
+    }
+
+    #[test]
+    fn your_project_shows_unless_the_filter_rules_it_out() {
+        let g = member("p1", "Export pipeline");
+        let mut f = TaskFilter::default();
+        assert!(f.admits_group(&g));
+
+        f.set_search("export");
+        assert!(f.admits_group(&g), "the search matches the project's name");
+        f.set_search("billing");
+        assert!(!f.admits_group(&g));
+        f.set_search("");
+
+        f.toggle_group(GroupAxis::Team, "t-eng");
+        assert!(f.admits_group(&g), "its team is selected");
+        f.toggle_group(GroupAxis::Project, "p2");
+        assert!(!f.admits_group(&g), "another project is selected");
+        f.clear();
+
+        f.toggle_label("infra");
+        assert!(!f.admits_group(&g), "a label says nothing about an empty project");
     }
 }

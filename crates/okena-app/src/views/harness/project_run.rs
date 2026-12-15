@@ -51,8 +51,35 @@ pub(crate) struct RunForm {
     repo: Option<String>,
     max_parallel: usize,
     goal: LoopGoal,
-    agent: Entity<SimpleInputState>,
+    /// The agent every session of the run launches. Starts on this machine's
+    /// default; with none set, the person picks one: a run never starts with
+    /// no agent.
+    agent: Option<String>,
     model: Entity<SimpleInputState>,
+}
+
+/// The agents the form offers, the default first: the default agent (which
+/// may be a path), then each one okena knows.
+fn agent_choices(default: Option<&str>) -> Vec<String> {
+    let default = default.map(str::trim).filter(|d| !d.is_empty());
+    let mut out: Vec<String> = default.map(str::to_string).into_iter().collect();
+    for known in okena_core::agents::AGENT_COMMANDS {
+        let same = default.is_some_and(|d| okena_core::agents::command_name(d) == *known);
+        if !same {
+            out.push((*known).to_string());
+        }
+    }
+    out
+}
+
+/// The agent after `current` in `choices`, wrapping; the first when none is
+/// picked yet.
+fn next_agent(choices: &[String], current: Option<&str>) -> Option<String> {
+    let at = current.and_then(|c| choices.iter().position(|a| a == c));
+    match at {
+        Some(i) => choices.get((i + 1) % choices.len()).cloned(),
+        None => choices.first().cloned(),
+    }
 }
 
 /// The run a project's section shows: the active one, else the newest.
@@ -219,8 +246,12 @@ impl HarnessPane {
 
     fn open_run_form(&mut self, cx: &mut Context<Self>) {
         let machine = self.client.connection_id().to_string();
-        let agent =
-            cx.new(|cx| SimpleInputState::new(cx).placeholder("claude (empty: the default)"));
+        let agent = crate::settings::settings(cx)
+            .harness
+            .agent_command
+            .clone()
+            .map(|a| a.trim().to_string())
+            .filter(|a| !a.is_empty());
         let model = cx.new(|cx| SimpleInputState::new(cx).placeholder("opus (empty: the brief's)"));
         let repo = self.default_run_repo(&machine, cx);
         self.tasks.projects.run.form = Some(RunForm {
@@ -261,7 +292,11 @@ impl HarnessPane {
             .unwrap_or_default();
         spec.max_parallel = form.max_parallel;
         spec.goal = form.goal;
-        spec.agent_command = text(&form.agent, cx);
+        let Some(agent) = form.agent.clone() else {
+            self.report_error(NO_AGENT, cx);
+            return;
+        };
+        spec.agent_command = Some(agent);
         spec.model = text(&form.model, cx);
         self.tasks.projects.run.busy = true;
         cx.notify();
@@ -543,6 +578,16 @@ impl HarnessPane {
                 ),
             );
         }
+        // The run's lead, the orchestrator its workers are nested under.
+        if let Some(lead) = &run.lead {
+            let ws = self.workspace.read(cx);
+            let prefixed = okena_transport::client::make_prefixed_id(machine, lead);
+            let found = ws.project(&prefixed).or_else(|| ws.project(lead));
+            if let Some(p) = found {
+                let state = if p.is_closed() { " (closed)" } else { "" };
+                card = card.child(muted(format!("Lead: {}{state}", p.name)));
+            }
+        }
         for line in run.attention() {
             card = card.child(
                 div()
@@ -768,7 +813,18 @@ impl HarnessPane {
             ))
             .child(row(
                 label("Agent").into_any_element(),
-                input(&form.agent).into_any_element(),
+                match &form.agent {
+                    Some(agent) => value_button("run-form-agent", agent.clone(), cx, cycle_agent),
+                    None => value_button(
+                        "run-form-agent",
+                        "Pick an agent".to_string(),
+                        cx,
+                        cycle_agent,
+                    )
+                    .border_color(rgb(t.warning))
+                    .text_color(rgb(t.warning)),
+                }
+                .into_any_element(),
             ))
             .child(row(
                 label("Model").into_any_element(),
@@ -814,6 +870,18 @@ impl HarnessPane {
                     ),
             )
             .into_any_element()
+    }
+}
+
+/// What a run with no agent is refused with, worded as the daemon words it.
+const NO_AGENT: &str = "Pick an agent for the run, or set a default agent in Settings › Harness";
+
+/// The next agent the form offers.
+fn cycle_agent(this: &mut HarnessPane, cx: &mut Context<HarnessPane>) {
+    let default = crate::settings::settings(cx).harness.agent_command.clone();
+    let choices = agent_choices(default.as_deref());
+    if let Some(form) = this.tasks.projects.run.form.as_mut() {
+        form.agent = next_agent(&choices, form.agent.as_deref());
     }
 }
 
@@ -878,7 +946,26 @@ fn cycle_repo(this: &mut HarnessPane, cx: &mut Context<HarnessPane>) {
 
 #[cfg(test)]
 mod tests {
-    use super::{current, pick_repo, summary};
+    use super::{agent_choices, current, next_agent, pick_repo, summary};
+
+    #[test]
+    fn the_agent_picker_starts_on_the_default_and_offers_every_known_agent() {
+        let choices = agent_choices(Some("/opt/bin/codex"));
+        assert_eq!(choices, ["/opt/bin/codex", "claude", "copilot", "opencode"]);
+        let choices = agent_choices(None);
+        assert_eq!(choices.first().map(String::as_str), Some("claude"));
+        // Nothing picked yet: the first click picks the first.
+        assert_eq!(next_agent(&choices, None).as_deref(), Some("claude"));
+        assert_eq!(
+            next_agent(&choices, Some("claude")).as_deref(),
+            Some("copilot")
+        );
+        let last = choices.last().cloned();
+        assert_eq!(
+            next_agent(&choices, last.as_deref()).as_deref(),
+            Some("claude")
+        );
+    }
 
     fn repos() -> Vec<(String, String)> {
         vec![

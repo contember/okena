@@ -59,6 +59,7 @@ pub mod worktree_close_watchdog;
 pub mod worktree_discovery;
 pub mod secret_files;
 mod test_env;
+mod wireframe;
 mod worktree_setup;
 pub mod worktree_stale_sweep;
 

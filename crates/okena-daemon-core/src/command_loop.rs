@@ -3338,7 +3338,8 @@ pub async fn daemon_command_loop(
                 | ActionRequest::TaskComment { .. }
                 | ActionRequest::TaskGetMany { .. }
                 | ActionRequest::TaskGroupList { .. }
-                | ActionRequest::TaskGroupDetail { .. }),
+                | ActionRequest::TaskGroupDetail { .. }
+                | ActionRequest::TaskMemberGroups { .. }),
             ) => {
                 let workspace = workspace.clone();
                 let workspace_tick = workspace_tick.clone();
@@ -3607,6 +3608,35 @@ pub async fn daemon_command_loop(
                         &projects, &change,
                     )
                     .into_command_result()
+                });
+                continue;
+            }
+            // ── Wireframes (docs/reference/wireframes.md) ──
+            // Registering and reviewing change the session under a brief
+            // lock; telling agents, starting a wireframe agent and posting to
+            // Linear go back through this loop or to the blocking pool.
+            RemoteCommand::Action(
+                action @ (ActionRequest::WireframeRegister { .. }
+                | ActionRequest::WireframeStatus { .. }
+                | ActionRequest::WireframeReview { .. }
+                | ActionRequest::WireframeCreate { .. }
+                | ActionRequest::WireframeShare { .. }
+                | ActionRequest::WireframeOpen { .. }),
+            ) => {
+                let ctx = crate::wireframe::Ctx {
+                    workspace: workspace.clone(),
+                    settings: settings.clone(),
+                    workspace_tick: workspace_tick.clone(),
+                    hook_runner: hook_runner.clone(),
+                    hook_monitor: hook_monitor.clone(),
+                    bridge: self_bridge.clone(),
+                    runtime: runtime.clone(),
+                };
+                let _task = runtime.spawn(async move {
+                    let result = crate::wireframe::handle(action, ctx).await;
+                    if let Some(reply) = reply {
+                        let _ = reply.send(result);
+                    }
                 });
                 continue;
             }

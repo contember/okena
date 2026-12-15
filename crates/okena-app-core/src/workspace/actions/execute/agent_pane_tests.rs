@@ -663,6 +663,18 @@ fn another_agent_in_the_group_runs_beside_it_on_the_same_change() {
     assert_eq!(link.change.as_deref(), Some("add-search"));
     assert_eq!(link.ticket, None, "the other agent's part is not");
     assert_eq!(started.spec_key(), Some("add-search"));
+    // No default agent is set: it runs the group's agent, not a bare shell.
+    assert!(settings().harness.agent_command.is_none());
+    match &started.default_shell {
+        Some(ShellType::Custom { path, args }) => {
+            assert_eq!(path, "/usr/local/bin/claude");
+            assert!(
+                !args.iter().any(|a| a == "abc"),
+                "its own conversation, not the source's: {args:?}"
+            );
+        }
+        other => panic!("started without an agent: {other:?}"),
+    }
 
     // A third, started from the second, joins the same group.
     let result = super::tasks::start_in_group(

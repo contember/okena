@@ -661,9 +661,9 @@ impl AgentLauncher {
             claim,
             claim_note: None,
         };
-        // Its session shows up under the task; the work is not one session to
-        // jump into the way a bare agent is.
-        self.post(client, request, false, cx);
+        // Started from the launcher, so there is no place to keep: land in
+        // its session, as for a bare agent.
+        self.post(client, request, true, cx);
     }
 
     /// The New agent dialog, filled in with `target`.
@@ -691,6 +691,7 @@ impl AgentLauncher {
         let workspace = self.workspace.clone();
         let focus_manager = self.focus_manager.clone();
         let window_id = self.window_id;
+        let connection_id = client.connection_id().to_string();
         cx.spawn(async move |this, cx| {
             let result = crate::blocking::unblock(move || {
                 client
@@ -701,19 +702,22 @@ impl AgentLauncher {
             cx.update(|cx| {
                 let _ = this.update(cx, |this, cx| match result {
                     Ok(value) => {
+                        // A bare agent answers `project_id`; work on a task
+                        // answers its session under `agent_session`.
                         if focus
-                            && let Some(id) = value.get("project_id").and_then(|v| v.as_str())
+                            && let Some(id) = value
+                                .get("project_id")
+                                .or_else(|| value.get("agent_session").and_then(|s| s.get("project_id")))
+                                .and_then(|v| v.as_str())
                         {
-                            let id = id.to_string();
-                            okena_workspace::harness_state::set_active_harness(
-                                window_id, None, cx,
+                            crate::views::components::project_nav::focus_started(
+                                &workspace,
+                                &focus_manager,
+                                window_id,
+                                &connection_id,
+                                id,
+                                cx,
                             );
-                            focus_manager.update(cx, |fm, cx| {
-                                workspace.update(cx, |ws, cx| {
-                                    ws.set_focused_project_individual(fm, Some(id), cx);
-                                });
-                                cx.notify();
-                            });
                         }
                         this.starting = false;
                         this.close(cx);

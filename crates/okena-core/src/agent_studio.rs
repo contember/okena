@@ -44,6 +44,10 @@ pub struct StudioFacts {
     pub design_root: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub wireframes: Vec<Wireframe>,
+    /// Files the session changed in its checkout, uncommitted and on its
+    /// branch: one of the signals that it is UI work. At most 200.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub changed: Vec<String>,
 }
 
 /// One screen `/build` designed: `design/<screen>.png`, and its `.jsx` when
@@ -182,13 +186,7 @@ pub struct ProjectFacts {
     pub path: String,
 }
 
-#[derive(Clone, Debug, PartialEq)]
-pub struct WorktreeFacts {
-    pub project_id: String,
-    pub name: String,
-    pub repo: Option<String>,
-    pub branch: Option<String>,
-}
+pub use crate::studio_worktrees::WorktreeFacts;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct TaskFacts {
@@ -228,9 +226,20 @@ pub struct StudioInput {
     pub related: Vec<RelatedSession>,
     pub project: Option<ProjectFacts>,
     pub worktrees: Vec<WorktreeFacts>,
+    /// Worktrees the person hid on this studio, by client project id
+    /// ([`crate::studio_worktrees`]).
+    pub hidden_worktrees: Vec<String>,
     pub tasks: Vec<TaskFacts>,
     pub spec: Option<SpecFacts>,
+    /// The screens found in the change's `design/` folder.
     pub wireframes: Vec<Wireframe>,
+    /// Where they are, on the session's daemon.
+    pub design_root: Option<String>,
+    /// The wireframes the session waits on or draws
+    /// (`AgentSessionState::wireframes`), `made_by` as client ids.
+    pub wireframe_records: Vec<crate::wireframe::WireframeRecord>,
+    /// Whether its work looks like it needs a wireframe.
+    pub wireframe_detection: crate::wireframe::Detection,
     /// What it produced: PRs, branches, registered documents.
     pub assets: Vec<SessionAsset>,
     pub looped: Option<AgentLoop>,
@@ -414,12 +423,32 @@ pub enum StudioAction {
     Send(String),
     /// Open or shut a card's folded list, by card id.
     Toggle(String),
+    /// Hide these worktrees on this studio (client project ids).
+    HideWorktrees(Vec<String>),
+    /// Show these hidden worktrees again.
+    ShowWorktrees(Vec<String>),
     /// Steer the project run the studio is on.
     Run(crate::project_run::RunControl),
     /// Let the person type a note every later worker of the run is told.
     RunNote,
     /// Let the person type a message to the agent on this ticket (by key).
     RunMessage(String),
+    /// Approve a wireframe (by record id), or let the person type what to
+    /// change.
+    ReviewWireframe {
+        id: String,
+        approve: bool,
+    },
+    /// Open a wireframe's screen in OpenPencil: its `.pen`, else ask its
+    /// agent to render the `.jsx` there.
+    OpenInPencil {
+        id: String,
+        screen: String,
+    },
+    /// Post a wireframe on its tickets.
+    ShareWireframe(String),
+    /// Start a wireframe for the session.
+    CreateWireframe(crate::wireframe::CreateMode),
 }
 
 /// One line on a card.
@@ -434,6 +463,9 @@ pub struct NodeRow {
     /// Two lines instead of one.
     pub tall: bool,
     pub action: Option<StudioAction>,
+    /// Small buttons at the end of the line, shown on its hover: a
+    /// worktree's **Diff** and **Hide**.
+    pub buttons: Vec<(String, StudioAction)>,
 }
 
 impl NodeRow {
@@ -445,6 +477,7 @@ impl NodeRow {
             highlight: false,
             tall: false,
             action: None,
+            buttons: Vec::new(),
         }
     }
 
@@ -681,6 +714,229 @@ struct Ask {
     action: Option<StudioAction>,
 }
 
+/// The image key of a wireframe's screen: what `StudioNode::image` and
+/// `StudioAction::OpenWireframe` carry.
+pub fn wireframe_image_key(record_id: &str, screen: &str) -> String {
+    format!("{record_id}/{screen}")
+}
+
+/// One card per wireframe the session waits on or draws, the change's
+/// `design/` screens no record covers as a draft, or what to do when there is
+/// none.
+fn wireframe_cards(
+    input: &StudioInput,
+    nodes: &mut Vec<StudioNode>,
+    edges: &mut Vec<StudioEdge>,
+    asks: &mut Vec<Ask>,
+    first_task: Option<&str>,
+) {
+    use crate::wireframe::{CreateMode, CreateOffer, WireframeStatus, offer, with_discovered};
+    let change = input
+        .spec
+        .as_ref()
+        .and_then(|s| s.status.link.as_ref())
+        .and_then(|l| l.change.as_deref());
+    let records = with_discovered(
+        &input.wireframe_records,
+        &input.wireframes,
+        input.design_root.as_deref(),
+        change,
+    );
+    let has_spec = nodes.iter().any(|n| n.id == "spec");
+    let from = if has_spec {
+        "spec"
+    } else {
+        first_task.unwrap_or(AGENT)
+    };
+    let edge = |from: &str, to: &str, kind: EdgeKind| StudioEdge {
+        from: from.to_string(),
+        to: to.to_string(),
+        kind,
+        tone: Tone::Muted,
+    };
+    for r in &records {
+        let id = format!("wireframe:{}", r.id);
+        let mut node = StudioNode::new(&id, NodeKind::Wireframe, r.title.clone());
+        let mut sub = vec![format!("rev {}", r.revision)];
+        sub.push(match r.screens.len() {
+            0 => "no screens yet".to_string(),
+            1 => "1 screen".to_string(),
+            n => format!("{n} screens"),
+        });
+        if r.discovered {
+            sub.push("found in design/".into());
+        } else if let Some(on) = &r.made_on {
+            sub.push(format!("drawn on {on}"));
+        }
+        node.subtitle = Some(sub.join(" · "));
+        node.status = Some(r.status.label().to_string());
+        node.tone = match r.status {
+            WireframeStatus::Draft => Tone::Muted,
+            WireframeStatus::InReview => Tone::Warn,
+            WireframeStatus::ChangesRequested => Tone::Live,
+            WireframeStatus::Approved => Tone::Good,
+        };
+        let first_image = r.screens.iter().find(|s| s.image.is_some());
+        if let Some(s) = first_image {
+            let key = wireframe_image_key(&r.id, &s.name);
+            node.image = Some(key.clone());
+            node.action = Some(StudioAction::OpenWireframe(key));
+        }
+        for s in &r.screens {
+            let files: Vec<&str> = [
+                s.image.as_ref().map(|_| "png"),
+                s.source.as_ref().map(|_| "jsx"),
+                s.pen.as_ref().map(|_| "pen"),
+            ]
+            .into_iter()
+            .flatten()
+            .collect();
+            let mut row = NodeRow::new(s.title.clone().unwrap_or_else(|| s.name.clone()))
+                .detail(files.join(" · "));
+            if s.image.is_some() {
+                row.action = Some(StudioAction::OpenWireframe(wireframe_image_key(
+                    &r.id, &s.name,
+                )));
+            }
+            node.rows.push(row);
+        }
+        if r.screens.is_empty() {
+            node.rows.push(
+                NodeRow::new(match &r.made_on {
+                    Some(on) => format!("Being drawn on {on}; its screens come with the branch."),
+                    None => "Being drawn: no screens registered yet.".to_string(),
+                })
+                .tall(),
+            );
+        }
+        cap_rows(&mut node.rows);
+        if let Some(f) = r.open_feedback() {
+            node.rows.push(
+                NodeRow::new(format!("Asked: {}", crate::wireframe::feedback_text(f)))
+                    .tone(Tone::Accent)
+                    .tall(),
+            );
+        }
+        let shared = r.shared_now();
+        if !shared.is_empty() {
+            node.rows
+                .push(NodeRow::new(format!("On {}", shared.join(", "))).detail("Linear"));
+        }
+        let reviewable = !r.screens.is_empty() || r.made_on.is_some();
+        if reviewable && r.status != WireframeStatus::Approved {
+            node.buttons.push((
+                "Approve".into(),
+                StudioAction::ReviewWireframe {
+                    id: r.id.clone(),
+                    approve: true,
+                },
+            ));
+        }
+        if !r.screens.is_empty() {
+            node.buttons.push((
+                "Request changes".into(),
+                StudioAction::ReviewWireframe {
+                    id: r.id.clone(),
+                    approve: false,
+                },
+            ));
+        }
+        if let Some(s) = r
+            .screens
+            .iter()
+            .find(|s| s.pen.is_some())
+            .or_else(|| r.screens.iter().find(|s| s.source.is_some()))
+        {
+            node.buttons.push((
+                "Open in OpenPencil".into(),
+                StudioAction::OpenInPencil {
+                    id: r.id.clone(),
+                    screen: s.name.clone(),
+                },
+            ));
+        }
+        if first_image.is_some() && !r.discovered {
+            node.buttons.push((
+                "Add to Linear".into(),
+                StudioAction::ShareWireframe(r.id.clone()),
+            ));
+        }
+        if r.status.wants_review() {
+            node.attention = Some(Urgency::Review);
+            asks.push(Ask {
+                from: id.clone(),
+                urgency: Urgency::Review,
+                title: format!("Wireframe to review: {} (rev {})", r.title, r.revision),
+                rows: Vec::new(),
+                buttons: vec![
+                    (
+                        "Approve".into(),
+                        StudioAction::ReviewWireframe {
+                            id: r.id.clone(),
+                            approve: true,
+                        },
+                    ),
+                    (
+                        "Request changes".into(),
+                        StudioAction::ReviewWireframe {
+                            id: r.id.clone(),
+                            approve: false,
+                        },
+                    ),
+                ],
+                action: node.action.clone(),
+            });
+        }
+        nodes.push(node);
+        edges.push(edge(from, &id, EdgeKind::Structure));
+        if let Some(maker) = &r.made_by {
+            let to = format!("session:{maker}");
+            if nodes.iter().any(|n| n.id == to) {
+                edges.push(edge(&id, &to, EdgeKind::Session));
+            }
+        }
+    }
+    if !records.is_empty() {
+        return;
+    }
+    let create = vec![
+        (
+            "Ask this agent".into(),
+            StudioAction::CreateWireframe(CreateMode::Agent),
+        ),
+        (
+            "New wireframe agent".into(),
+            StudioAction::CreateWireframe(CreateMode::NewAgent),
+        ),
+    ];
+    match offer(&records, &input.wireframe_detection, input.agent.closed) {
+        CreateOffer::Suggested(reasons) => {
+            let mut node = StudioNode::new("wireframe:suggested", NodeKind::Wireframe, "Wireframe suggested");
+            node.subtitle = Some("This looks like a UI change".into());
+            node.status = Some("none yet".into());
+            node.tone = Tone::Accent;
+            for r in reasons {
+                node.rows.push(NodeRow::new(r));
+            }
+            node.buttons = create;
+            nodes.push(node);
+            edges.push(edge(from, "wireframe:suggested", EdgeKind::Structure));
+        }
+        CreateOffer::Manual => {
+            let mut node = StudioNode::placeholder(
+                NodeKind::Wireframe,
+                "No wireframes. One an agent registers, or /build's designs in the change's design/ folder, show here.",
+            );
+            node.buttons = create;
+            nodes.push(node);
+        }
+        CreateOffer::None => nodes.push(StudioNode::placeholder(
+            NodeKind::Wireframe,
+            "No wireframes. One an agent registers, or /build's designs in the change's design/ folder, show here.",
+        )),
+    }
+}
+
 /// Build the studio for `input`.
 pub fn assemble(input: &StudioInput) -> StudioGraph {
     let mut nodes: Vec<StudioNode> = Vec::new();
@@ -901,23 +1157,15 @@ pub fn assemble(input: &StudioInput) -> StudioGraph {
         nodes.push(node);
         edges.push(edge(AGENT, "project", EdgeKind::Structure, Tone::Muted));
     }
-    for w in &input.worktrees {
-        let id = format!("worktree:{}", w.project_id);
-        let mut node = StudioNode::new(&id, NodeKind::Worktree, w.name.clone());
-        node.subtitle = w.repo.clone();
-        if let Some(b) = &w.branch {
-            node.rows.push(NodeRow::new(b.clone()).detail("branch"));
-        }
-        node.action = Some(StudioAction::FocusProject(w.project_id.clone()));
-        node.buttons
-            .push(("Diff".into(), StudioAction::OpenDiff(w.project_id.clone())));
-        nodes.push(node);
+    // One compact card per repository, a row per worktree.
+    for node in crate::studio_worktrees::cards(&input.worktrees, &input.hidden_worktrees) {
         let from = if input.project.is_some() {
             "project"
         } else {
             AGENT
         };
-        edges.push(edge(from, &id, EdgeKind::Structure, Tone::Muted));
+        edges.push(edge(from, &node.id, EdgeKind::Structure, Tone::Muted));
+        nodes.push(node);
     }
 
     // ── Task ──
@@ -1043,37 +1291,21 @@ pub fn assemble(input: &StudioInput) -> StudioGraph {
             nodes.push(node);
             let from = first_task.as_deref().unwrap_or(AGENT);
             edges.push(edge(from, "spec", EdgeKind::Structure, Tone::Muted));
-
-            for w in &input.wireframes {
-                let id = format!("wireframe:{}", w.screen);
-                let mut node = StudioNode::new(&id, NodeKind::Wireframe, w.screen.clone());
-                node.subtitle = Some(match (&w.png, &w.jsx) {
-                    (Some(_), Some(_)) => "png · jsx".to_string(),
-                    (Some(_), None) => "png".to_string(),
-                    (None, _) => "jsx only".to_string(),
-                });
-                if w.png.is_some() {
-                    node.image = Some(w.screen.clone());
-                    node.action = Some(StudioAction::OpenWireframe(w.screen.clone()));
-                } else {
-                    node.rows
-                        .push(NodeRow::new("No image: only its component.").tall());
-                }
-                nodes.push(node);
-                edges.push(edge("spec", &id, EdgeKind::Structure, Tone::Muted));
-            }
-            if input.wireframes.is_empty() {
-                nodes.push(StudioNode::placeholder(
-                    NodeKind::Wireframe,
-                    "No wireframes. /build's designs in the change's design/ folder show here.",
-                ));
-            }
         }
         None => nodes.push(StudioNode::placeholder(
             NodeKind::Spec,
             "Not on an OpenSpec change. A change's phase and task groups show here.",
         )),
     }
+
+    // ── Wireframes ──
+    wireframe_cards(
+        input,
+        &mut nodes,
+        &mut edges,
+        &mut asks,
+        first_task.as_deref(),
+    );
 
     // ── Pull requests, CI, loop ──
     // Only what is still in play gets a card: open and draft PRs, and the PR
@@ -2343,6 +2575,7 @@ mod tests {
             name: "web (export)".into(),
             repo: Some("web".into()),
             branch: Some("feat/export".into()),
+            ..Default::default()
         }];
         i.tasks = vec![TaskFacts {
             key: "ENG-2".into(),
@@ -2356,6 +2589,7 @@ mod tests {
             ("login.png".to_string(), 10, 1),
             ("login.jsx".to_string(), 5, 1),
         ]);
+        i.design_root = Some("/r/openspec/changes/add-export/design".into());
         i.assets = vec![pr(
             12,
             None,
@@ -2408,10 +2642,10 @@ mod tests {
         let g = assemble(&i);
 
         assert!(has_edge(&g, AGENT, "project"));
-        assert!(has_edge(&g, "project", "worktree:w1"));
+        assert!(has_edge(&g, "project", "worktrees"));
         assert!(has_edge(&g, AGENT, "task:ENG-2"));
         assert!(has_edge(&g, "task:ENG-2", "spec"), "task → spec");
-        assert!(has_edge(&g, "spec", "wireframe:login"));
+        assert!(has_edge(&g, "spec", "wireframe:change:add-export"));
         assert!(has_edge(&g, AGENT, "pr:1"));
         assert!(has_edge(&g, "pr:1", "checks:1"), "PR → CI");
         assert!(has_edge(&g, "pr:1", "tests"), "PR → tests");
@@ -2423,12 +2657,15 @@ mod tests {
         let own: Vec<&NodeRow> = spec.rows.iter().filter(|r| r.highlight).collect();
         assert_eq!(own.len(), 1);
         assert!(own[0].text.starts_with("2."));
-        let wireframe = g.node("wireframe:login").unwrap();
-        assert_eq!(wireframe.image.as_deref(), Some("login"));
+        let wireframe = g.node("wireframe:change:add-export").unwrap();
+        assert_eq!(wireframe.image.as_deref(), Some("change:add-export/login"));
         assert_eq!(
             wireframe.action,
-            Some(StudioAction::OpenWireframe("login".into()))
+            Some(StudioAction::OpenWireframe(
+                "change:add-export/login".into()
+            ))
         );
+        assert_eq!(wireframe.status.as_deref(), Some("draft"));
         let env = g.node("env:0").unwrap();
         assert_eq!(env.subtitle.as_deref(), Some("web (export)"));
         assert_eq!(
@@ -2666,6 +2903,7 @@ mod tests {
         i.spec = Some(spec(vec![group(1, 0, 2), group(2, 1, 1)], Some(1)));
         i.wireframes =
             wireframes_from_listing([("a.png".to_string(), 1, 1), ("b.png".to_string(), 1, 1)]);
+        i.design_root = Some("/r/design".into());
         i.assets = vec![pr(1, None, None), pr(2, None, None)];
         i.related = (0..3)
             .map(|n| RelatedSession {
@@ -2744,6 +2982,110 @@ mod tests {
         );
     }
 
+    fn registered(
+        status: crate::wireframe::WireframeStatus,
+        made_by: Option<&str>,
+    ) -> crate::wireframe::WireframeRecord {
+        crate::wireframe::WireframeRecord {
+            id: "wf-1".into(),
+            title: "Login".into(),
+            status,
+            revision: 2,
+            screens: vec![crate::wireframe::WireframeScreen {
+                name: "login".into(),
+                image: Some("login.png".into()),
+                source: Some("login.jsx".into()),
+                ..Default::default()
+            }],
+            root: Some("/r/design".into()),
+            made_by: made_by.map(str::to_string),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn a_wireframe_in_review_is_a_card_that_needs_you() {
+        use crate::wireframe::WireframeStatus;
+        let mut i = input(AgentActivity::Working);
+        i.related = vec![RelatedSession {
+            project_id: "s9".into(),
+            name: "Login #2".into(),
+            key: None,
+            activity: AgentActivity::Working,
+            relation: Relation::Child,
+            group: None,
+            status: None,
+        }];
+        i.wireframe_records = vec![registered(WireframeStatus::InReview, Some("s9"))];
+        let g = assemble(&i);
+        let card = g.node("wireframe:wf-1").unwrap();
+        assert_eq!(card.status.as_deref(), Some("in review"));
+        assert_eq!(card.subtitle.as_deref(), Some("rev 2 · 1 screen"));
+        assert_eq!(card.image.as_deref(), Some("wf-1/login"));
+        let labels: Vec<&str> = card.buttons.iter().map(|(l, _)| l.as_str()).collect();
+        assert_eq!(
+            labels,
+            [
+                "Approve",
+                "Request changes",
+                "Open in OpenPencil",
+                "Add to Linear"
+            ]
+        );
+        assert_eq!(card.attention, Some(Urgency::Review));
+        assert!(
+            has_edge(&g, AGENT, "wireframe:wf-1"),
+            "agent → wireframe without a spec"
+        );
+        assert!(
+            has_edge(&g, "wireframe:wf-1", "session:s9"),
+            "wireframe → the agent drawing it"
+        );
+        assert!(
+            g.attention()
+                .iter()
+                .any(|n| n.title.starts_with("Wireframe to review: Login (rev 2)")),
+            "it needs you"
+        );
+
+        i.wireframe_records = vec![registered(WireframeStatus::Approved, None)];
+        let g = assemble(&i);
+        let card = g.node("wireframe:wf-1").unwrap();
+        assert!(card.attention.is_none());
+        assert!(!card.buttons.iter().any(|(l, _)| l == "Approve"));
+        assert!(g.attention().is_empty());
+    }
+
+    #[test]
+    fn a_detected_ui_change_without_a_wireframe_suggests_one() {
+        let mut i = input(AgentActivity::Working);
+        i.wireframe_detection = crate::wireframe::Detection {
+            needed: true,
+            score: 3,
+            reasons: vec!["labelled `frontend`".into()],
+        };
+        let g = assemble(&i);
+        let card = g.node("wireframe:suggested").unwrap();
+        assert!(!card.empty);
+        assert_eq!(
+            card.buttons[1].1,
+            StudioAction::CreateWireframe(crate::wireframe::CreateMode::NewAgent)
+        );
+        i.wireframe_detection = Default::default();
+        let g = assemble(&i);
+        assert!(g.node("wireframe:suggested").is_none());
+        let empty = g
+            .nodes
+            .iter()
+            .find(|n| n.kind == NodeKind::Wireframe)
+            .unwrap();
+        assert!(
+            empty.empty,
+            "not detected: only the faded card, with its buttons"
+        );
+        assert_eq!(empty.buttons.len(), 2);
+    }
+
     #[test]
     fn hiding_a_kind_takes_its_edges_with_it() {
         let g = full_graph();
@@ -2751,7 +3093,7 @@ mod tests {
         assert!(f.node("spec").is_none());
         assert!(f.node(AGENT).is_some(), "the agent cannot be hidden");
         assert!(!f.edges.iter().any(|e| e.from == "spec" || e.to == "spec"));
-        assert!(f.node("wireframe:a").is_some());
+        assert!(f.node("wireframe:change:add-export").is_some());
     }
 
     #[test]

@@ -1905,6 +1905,51 @@ impl Workspace {
         }
     }
 
+    /// The worktrees hidden on the studio centred on `centre` in this window.
+    pub fn studio_hidden_worktrees(&self, window_id: WindowId, centre: &str) -> Vec<String> {
+        self.data
+            .window(window_id)
+            .and_then(|w| w.studio_hidden_worktrees.get(centre).cloned())
+            .unwrap_or_default()
+    }
+
+    /// Hide (`hide`) or show again the worktrees `ids` on the studio centred
+    /// on `centre` in this window. Persisted via `notify_data`, with the
+    /// window's layout.
+    pub fn set_studio_worktrees_hidden(
+        &mut self,
+        window_id: WindowId,
+        centre: &str,
+        ids: &[String],
+        hide: bool,
+        cx: &mut impl WorkspaceCx,
+    ) {
+        let Some(window) = self.data.window_mut(window_id) else {
+            return;
+        };
+        let list = window
+            .studio_hidden_worktrees
+            .entry(centre.to_string())
+            .or_default();
+        let before = list.len();
+        if hide {
+            for id in ids {
+                if !list.contains(id) {
+                    list.push(id.clone());
+                }
+            }
+        } else {
+            list.retain(|id| !ids.contains(id));
+        }
+        let changed = list.len() != before;
+        if list.is_empty() {
+            window.studio_hidden_worktrees.remove(centre);
+        }
+        if changed {
+            self.notify_data(cx);
+        }
+    }
+
     /// Set the info switch of whichever grid the window is showing. Persisted
     /// via `notify_data`.
     pub fn set_grid_show_info(&mut self, window_id: WindowId, on: bool, cx: &mut impl WorkspaceCx) {

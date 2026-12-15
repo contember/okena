@@ -116,6 +116,37 @@ fn is_open(engine: &Engine, session: &str) -> bool {
     view(engine, session).is_some_and(|v| !v.closed)
 }
 
+/// A start's reply, held to having opened an agent session: one without is
+/// an error now, with the reason, rather than a ticket that later reads
+/// "the start never finished".
+fn with_session(
+    reply: Result<Option<serde_json::Value>, String>,
+) -> Result<serde_json::Value, String> {
+    let reply = reply?.unwrap_or_default();
+    match super::intake::started_session(&reply) {
+        Some(_) => Ok(reply),
+        None => Err(no_session_reason(&reply)),
+    }
+}
+
+/// Why a start that answered opened no agent session, from its reply.
+fn no_session_reason(reply: &serde_json::Value) -> String {
+    let failed: Vec<String> = reply["failed"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|f| {
+            let what = f["project"].as_str().unwrap_or("?");
+            Some(format!("{what}: {}", f["error"].as_str()?))
+        })
+        .collect();
+    if failed.is_empty() {
+        "the start opened no agent session, so nothing would build".to_string()
+    } else {
+        format!("the start opened no agent session — {}", failed.join("; "))
+    }
+}
+
 impl Engine {
     /// Start a run: refused while automations or loops are off here, or
     /// while the project has an active run.
@@ -153,6 +184,13 @@ impl Engine {
         spec.max_parallel = spec
             .max_parallel
             .clamp(1, okena_core::project_run::MAX_PARALLEL);
+        // A run always runs an agent, and keeps the one it resolved: a later
+        // change to the default does not change who builds this run.
+        let default = self.settings.lock().harness.agent_command.clone();
+        spec.agent_command = Some(decide::resolve_agent(
+            spec.agent_command.as_deref(),
+            default.as_deref(),
+        )?);
         let (tasks, blockers) = read_project(&spec, None).await?;
         if tasks.is_empty() {
             return Err("the project has no tickets".into());
@@ -188,10 +226,11 @@ impl Engine {
         run.log(
             now,
             format!(
-                "Started on {}: {total} tickets, up to {} at a time, to {}",
+                "Started on {}: {total} tickets, up to {} at a time, to {}, with {}",
                 run.host,
                 run.spec.max_parallel,
-                run.spec.goal.label()
+                run.spec.goal.label(),
+                run.spec.agent_command.as_deref().unwrap_or_default()
             ),
         );
         self.state.runs.push(run);
@@ -211,9 +250,13 @@ impl Engine {
             .iter_mut()
             .find(|r| r.id == run_id)
             .ok_or_else(|| format!("no run `{run_id}`"))?;
+        let was_active = run.status.is_active();
         let effect = decide::control(run, control, now_secs())?;
         let run = run.clone();
         self.save();
+        if was_active && !run.status.is_active() {
+            self.tell_lead_the_end(&run).await;
+        }
         if let ControlEffect::Message { session, text } = effect {
             self.action(serde_json::json!({
                 "action": "agent_send_instruction", "project_id": session, "text": text,
@@ -252,6 +295,8 @@ impl Engine {
             return;
         }
         let now = now_secs();
+        // What the lead is told after this minute: the events from here on.
+        let before = run.events.first().cloned();
         let verify = (run.qa.rounds > 0)
             .then(|| run.verify().map(|v| v.issue_id.clone()))
             .flatten();
@@ -293,14 +338,8 @@ impl Engine {
         let qa_view = run.qa.session.as_deref().and_then(|s| view(self, s));
         decide::follow_qa(&mut run, qa_view.as_ref(), now);
 
-        // The group's lead: the first of its sessions still open.
-        if run.lead.as_deref().is_none_or(|l| !is_open(self, l)) {
-            run.lead = run
-                .tickets
-                .iter()
-                .filter_map(|t| t.session.clone())
-                .find(|s| is_open(self, s));
-        }
+        // The run's lead, before anything new starts, so it nests under it.
+        let lead_opened_now = self.lead_minute(config, &mut run, now).await;
 
         self.write_back(config, &mut run).await;
 
@@ -311,6 +350,36 @@ impl Engine {
             .filter(|e| e.status.is_active())
             .map(|e| e.issue_id.clone())
             .collect();
+        // A change that wants a wireframe holds its build tickets until a
+        // person approves one (docs/reference/wireframes.md).
+        let gate = match run.spec.change.as_deref() {
+            Some(change) => {
+                crate::wireframe::change_gate(&self.workspace.lock(), change, run.spec.wireframe)
+            }
+            None if run.spec.wireframe => okena_core::wireframe::Gate::Waiting(
+                "waiting on a wireframe (the run names no change to find it on)".into(),
+            ),
+            None => okena_core::wireframe::Gate::Open,
+        };
+        let waiting = match gate {
+            okena_core::wireframe::Gate::Open => None,
+            okena_core::wireframe::Gate::Waiting(why) => Some(why),
+        };
+        if waiting != run.wireframe_gate {
+            let text = match &waiting {
+                Some(why) => format!("Build tickets wait: {why}"),
+                None if run.wireframe_gate.is_some() => {
+                    "The wireframe is approved: build tickets start".into()
+                }
+                None => String::new(),
+            };
+            if !text.is_empty() {
+                run.events
+                    .insert(0, okena_core::project_run::RunEvent { at: now, text });
+                run.events.truncate(okena_core::project_run::EVENTS_KEPT);
+            }
+            run.wireframe_gate = waiting;
+        }
         let plan = decide::plan(&mut run, &owned, &claimed);
         for issue in &plan.start {
             self.start_ticket(config, &mut run, issue).await;
@@ -335,9 +404,170 @@ impl Engine {
                 RunStatus::Done => Toast::success(text),
                 _ => Toast::error(text),
             });
+            self.tell_lead_the_end(&run).await;
+        } else if !lead_opened_now {
+            // Not the minute it opened: its agent is still coming up.
+            let events = decide::fresh_events(&run, before.as_ref());
+            if !events.is_empty() {
+                let vars = okena_knowledge::prompts::Vars::from([("events", events.join("\n"))]);
+                let text = self.render_text("{>project-run-lead-update}", &vars);
+                self.tell_lead(&run, text).await;
+            }
         }
         run.updated_at = now;
         self.store(&run);
+    }
+
+    /// The run's lead this minute: open it when the run has none of its own
+    /// yet, notice when it was closed. Whether it was opened now.
+    async fn lead_minute(
+        &mut self,
+        config: &AutomationsConfig,
+        run: &mut ProjectRun,
+        now: i64,
+    ) -> bool {
+        let open = run.lead.as_deref().is_some_and(|l| is_open(self, l));
+        match decide::lead_step(run, open) {
+            decide::LeadStep::Open => match self.open_lead(config, run, now).await {
+                Ok(()) => return true,
+                Err(e) => {
+                    log::warn!("[automations] run {}: opening its lead: {e}", run.id);
+                    run.last_error = Some(format!("could not open the run's lead: {e}"));
+                }
+            },
+            decide::LeadStep::Gone => {
+                run.lead = None;
+                run.log(
+                    now,
+                    "The run's lead was closed: the run carries on without one",
+                );
+            }
+            decide::LeadStep::Keep | decide::LeadStep::Nothing => {}
+        }
+        false
+    }
+
+    /// Open the run's lead: an orchestrator scoped to this run, in the
+    /// repository's main checkout, briefed by `project-run-lead`. The run's
+    /// sessions still open are nested under it.
+    async fn open_lead(
+        &mut self,
+        config: &AutomationsConfig,
+        run: &mut ProjectRun,
+        now: i64,
+    ) -> Result<(), String> {
+        let agent = self.run_agent(run)?;
+        let brief = self.lead_brief(config, run);
+        let name = if run.spec.group_name.trim().is_empty() {
+            run.spec.group_id.clone()
+        } else {
+            run.spec.group_name.clone()
+        };
+        let mut start = serde_json::json!({
+            "action": "agent_start_session",
+            "goal": brief,
+            "name": format!("Run: {name}"),
+            "root": run.repo_path,
+            "project_ids": [run.repo_id],
+            // An automation's session, not the machine's orchestrator: that
+            // one stays the machine's, and its placeholder stays offered.
+            "purpose": { "kind": "automation", "job": okena_core::project_run::lead_job(&run.id) },
+            "agent_command": agent,
+        });
+        if let Some(model) = run.spec.model.as_deref().filter(|m| !m.trim().is_empty()) {
+            start["model"] = model.into();
+        }
+        let lead = self
+            .action(start)
+            .await?
+            .and_then(|v| v["project_id"].as_str().map(str::to_string))
+            .ok_or("the lead's session started without an id")?;
+        run.lead = Some(lead.clone());
+        run.lead_opened = true;
+        run.log(now, "Opened the run's lead");
+        let mut sessions: Vec<String> = run
+            .tickets
+            .iter()
+            .filter_map(|t| t.session.clone())
+            .chain(run.qa.session.clone())
+            .filter(|s| s != &lead && is_open(self, s))
+            .collect();
+        sessions.dedup();
+        for session in sessions {
+            self.set_started_by(run, &session, &lead).await;
+        }
+        Ok(())
+    }
+
+    fn lead_brief(&self, config: &AutomationsConfig, run: &ProjectRun) -> String {
+        let repo = self
+            .workspace
+            .lock()
+            .project(&run.repo_id)
+            .map(|p| p.name.clone())
+            .unwrap_or_else(|| run.repo_path.clone());
+        let oc = &config.orchestrator;
+        let mode_rule = if oc.enabled {
+            format!(
+                "{} (the orchestrator's mode, {}).",
+                oc.mode.rule(),
+                oc.mode.id()
+            )
+        } else {
+            "you may look at sessions, and message and answer the agents nested under you; \
+             nothing more while the orchestrator is turned off."
+                .to_string()
+        };
+        let vars = okena_knowledge::prompts::Vars::from([
+            ("project", run.spec.group_name.clone()),
+            ("url", run.spec.group_url.clone().unwrap_or_default()),
+            ("change", self.change_clause(run)),
+            ("machine", self.host()),
+            ("repo", repo),
+            ("goal", run.spec.goal.label().to_string()),
+            ("max_parallel", run.spec.max_parallel.to_string()),
+            ("tickets", decide::ticket_lines(run)),
+            ("mode_rule", mode_rule),
+        ]);
+        self.render_flow(okena_knowledge::prompts::Flow::ProjectRunLead, &vars)
+    }
+
+    /// Send `text` to the run's lead, when it is open.
+    async fn tell_lead(&mut self, run: &ProjectRun, text: String) {
+        let Some(lead) = run
+            .lead
+            .clone()
+            .filter(|l| run.lead_opened && is_open(self, l))
+        else {
+            return;
+        };
+        if let Err(e) = self
+            .action(serde_json::json!({
+                "action": "agent_send_instruction", "project_id": lead, "text": text,
+            }))
+            .await
+        {
+            log::info!("[automations] run {}: telling its lead: {e}", run.id);
+        }
+    }
+
+    /// The run ended (stopped, done, failed): its lead stays open and writes
+    /// the person a summary.
+    async fn tell_lead_the_end(&mut self, run: &ProjectRun) {
+        let vars =
+            okena_knowledge::prompts::Vars::from([("status", run.status.label().to_string())]);
+        let text = self.render_text("{>project-run-lead-end}", &vars);
+        self.tell_lead(run, text).await;
+    }
+
+    /// The agent the run's sessions launch: the run's own, else this
+    /// machine's default, kept on the run once resolved. A run from before
+    /// runs resolved theirs at the start may have none.
+    fn run_agent(&self, run: &mut ProjectRun) -> Result<String, String> {
+        let default = self.settings.lock().harness.agent_command.clone();
+        let agent = decide::resolve_agent(run.spec.agent_command.as_deref(), default.as_deref())?;
+        run.spec.agent_command = Some(agent.clone());
+        Ok(agent)
     }
 
     /// Put `run` back in the state and save it.
@@ -352,6 +582,7 @@ impl Engine {
     /// on the run's goal, the `running` label, nested under the run's lead.
     async fn start_ticket(&mut self, config: &AutomationsConfig, run: &mut ProjectRun, issue: &str) {
         let now = now_secs();
+        let agent = self.run_agent(run);
         let note = self.worker_note(run);
         let Some(t) = run.tickets.iter_mut().find(|t| t.issue_id == issue) else {
             return;
@@ -376,16 +607,18 @@ impl Engine {
         if let Some(model) = &run.spec.model {
             action["model"] = model.clone().into();
         }
-        if let Some(command) = &run.spec.agent_command {
-            action["agent_command"] = command.clone().into();
-        }
-        let reply = self.action(action).await;
+        let reply = match agent {
+            Ok(agent) => {
+                action["agent_command"] = agent.into();
+                with_session(self.action(action).await)
+            }
+            Err(e) => Err(e),
+        };
         let Some(t) = run.tickets.iter_mut().find(|t| t.issue_id == issue) else {
             return;
         };
         match reply {
             Ok(reply) => {
-                let reply = reply.unwrap_or_default();
                 t.session = super::intake::started_session(&reply);
                 t.branch = reply["branch"].as_str().unwrap_or_default().to_string();
                 t.phase = TicketPhase::Building;
@@ -427,23 +660,26 @@ impl Engine {
         }
     }
 
-    /// Nest `session` under the run's lead, or make it the lead.
+    /// Nest `session` under the run's lead (or, while the run has none of
+    /// its own yet, make it the lead).
     async fn nest(&mut self, run: &mut ProjectRun, session: &str) {
-        match run.lead.clone() {
-            Some(lead) if lead != session => {
-                if let Err(e) = self
-                    .action(serde_json::json!({
-                        "action": "agent_set_started_by",
-                        "project_id": session,
-                        "started_by": lead,
-                    }))
-                    .await
-                {
-                    log::warn!("[automations] run {}: nesting {session}: {e}", run.id);
-                }
-            }
-            Some(_) => {}
-            None => run.lead = Some(session.to_string()),
+        match decide::nest_under(run, session) {
+            Ok(Some(lead)) => self.set_started_by(run, session, &lead).await,
+            Ok(None) => {}
+            Err(first) => run.lead = Some(first),
+        }
+    }
+
+    async fn set_started_by(&mut self, run: &ProjectRun, session: &str, lead: &str) {
+        if let Err(e) = self
+            .action(serde_json::json!({
+                "action": "agent_set_started_by",
+                "project_id": session,
+                "started_by": lead,
+            }))
+            .await
+        {
+            log::warn!("[automations] run {}: nesting {session}: {e}", run.id);
         }
     }
 
@@ -535,6 +771,7 @@ impl Engine {
             return;
         };
         let round = run.qa.rounds + 1;
+        let agent = self.run_agent(run);
         let brief = self.qa_brief(run, &verify.key, &verify.title, round);
         let mut action = serde_json::json!({
             "action": "task_start_work",
@@ -549,12 +786,15 @@ impl Engine {
         if let Some(model) = &run.spec.model {
             action["model"] = model.clone().into();
         }
-        if let Some(command) = &run.spec.agent_command {
-            action["agent_command"] = command.clone().into();
-        }
-        match self.action(action).await {
+        let reply = match agent {
+            Ok(agent) => {
+                action["agent_command"] = agent.into();
+                with_session(self.action(action).await)
+            }
+            Err(e) => Err(e),
+        };
+        match reply {
             Ok(reply) => {
-                let reply = reply.unwrap_or_default();
                 let session = super::intake::started_session(&reply);
                 run.qa.session = session.clone();
                 run.qa.phase = QaPhase::Testing;
