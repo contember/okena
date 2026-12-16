@@ -496,6 +496,7 @@ the partial it picks.
 | `project-verify-previous` | The steps the last QA round failed at, for the next round (`{list}`) |
 | `project-verify-again` | What the QA agent is told when its round's fixes are done: `{fixes}`, `{round}`, `{key}` |
 | `project-run-lead-update` | What a project run's lead is told after a minute in which something happened (`{events}`, one line each) |
+| `project-run-lead-empty` | The tickets part of a project run lead's brief when the project has none yet: break it down into tickets in the project (`{project}`, `{description}`) |
 | `project-run-lead-end` | What a project run's lead is told when the run is stopped, done or failed: write the person a summary (`{status}`) |
 | `orchestrator-wake` | What a session gets when the wake it set with `okena_wake_me` comes due ([orchestrator](automations.md#orchestrator)): `{reason}`, `{minutes}` since it was set |
 

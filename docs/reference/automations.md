@@ -481,7 +481,7 @@ enforced at once but only learned by the agent when a tool is refused.
 A project run builds a whole Linear project with agents: each ticket in
 blocked-by order, up to N at a time, each carried by a [loop](#loops) to its
 PR goal, then QA on the Verify ticket. Code dispatches; agents only build,
-test and file fixes. Start one with **Run project** on a project in the Tasks
+test and file fixes. Start one from the **Run** tab of a project in the Tasks
 view (`docs/reference/specs.md#a-linear-project-in-the-tasks-view`) and watch
 or steer it there or in the project studio
 (`docs/reference/agent-studio.md#project-studio`).
@@ -491,7 +491,7 @@ or steer it there or in the project studio
 {
   "provider": "linear",          // the task connection; a name this machine lacks falls back to its Linear one
   "group_id": "<project id>",
-  "repo": "",                    // the repository's project; empty: intake.projects by the tickets' team
+  "repo": "",                    // the repository's project; empty: intake.projects by the tickets' team (refused when the project has no tickets yet)
   "max_parallel": 3,             // 1..12
   "goal": "merged",              // or "reviewed"
   "agent_command": "claude",     // null: this machine's default; neither refuses the start
@@ -501,6 +501,12 @@ or steer it there or in the project studio
   "wireframe": false             // hold build tickets until a wireframe of the change is approved
 }
 ```
+
+A project with no tickets runs too: its lead is briefed to break the project
+down (`project-run-lead-empty`, with the project's write-up) and files the
+tickets in the project with `okena_create_task`; the run reads them the next
+minute and builds them like any others. Until then the run has nothing to
+start and does not end.
 
 Starting needs `automations.enabled` and `automations.loops.enabled`, no
 other active run on the same project, and an agent: the spec's

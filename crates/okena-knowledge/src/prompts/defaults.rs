@@ -226,6 +226,10 @@ pub const PARTIALS: &[(&str, &str)] = &[
         include_str!("templates/partials/project-run-lead-end.md"),
     ),
     (
+        "project-run-lead-empty",
+        include_str!("templates/partials/project-run-lead-empty.md"),
+    ),
+    (
         "spec-sources",
         include_str!("templates/partials/spec-sources.md"),
     ),

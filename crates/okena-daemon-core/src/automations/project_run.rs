@@ -82,6 +82,24 @@ async fn read_project(
     .map_err(|e| format!("the read panicked: {e}"))?
 }
 
+/// The project's write-up, for a lead that has to break it down; empty when
+/// it cannot be read.
+async fn read_description(spec: &ProjectRunSpec) -> String {
+    let provider = spec.provider.clone();
+    let group = spec.group_id.clone();
+    tokio::task::spawn_blocking(move || {
+        let p = okena_tasks::provider_for(&provider)?;
+        p.group_detail(&GroupAxis::Project, &group)
+            .map_err(|e| log::info!("[automations] reading project {group}: {e}"))
+            .ok()?
+            .description
+    })
+    .await
+    .ok()
+    .flatten()
+    .unwrap_or_default()
+}
+
 /// What the workspace says of `session`; `None` once it is gone.
 fn view(engine: &Engine, session: &str) -> Option<SessionView> {
     let ws = engine.workspace.lock();
@@ -191,16 +209,22 @@ impl Engine {
             spec.agent_command.as_deref(),
             default.as_deref(),
         )?);
+        // A project with no tickets yet still runs: its lead breaks it down
+        // into tickets (`project-run-lead-empty`), which the run picks up
+        // the next minute.
         let (tasks, blockers) = read_project(&spec, None).await?;
-        if tasks.is_empty() {
-            return Err("the project has no tickets".into());
-        }
         let repo = if spec.repo.trim().is_empty() {
-            let team = tasks
+            let Some(team) = tasks
                 .iter()
                 .map(|t| intake::team_of(&t.display_key).to_string())
                 .next()
-                .unwrap_or_default();
+            else {
+                return Err(
+                    "pick the repository to build in: the project has no tickets yet to tell \
+                     its team by"
+                        .into(),
+                );
+            };
             config
                 .intake
                 .project_for(&team)
@@ -223,10 +247,15 @@ impl Engine {
         run.host = self.host();
         decide::merge_tickets(&mut run, &tasks, &blockers, now);
         let (_, total) = run.progress();
+        let tickets = if total == 0 {
+            "no tickets yet (its lead breaks the project down)".to_string()
+        } else {
+            format!("{total} tickets")
+        };
         run.log(
             now,
             format!(
-                "Started on {}: {total} tickets, up to {} at a time, to {}, with {}",
+                "Started on {}: {tickets}, up to {} at a time, to {}, with {}",
                 run.host,
                 run.spec.max_parallel,
                 run.spec.goal.label(),
@@ -457,7 +486,13 @@ impl Engine {
         now: i64,
     ) -> Result<(), String> {
         let agent = self.run_agent(run)?;
-        let brief = self.lead_brief(config, run);
+        // With no tickets the lead files them, from the project's write-up.
+        let description = if run.tickets.is_empty() {
+            read_description(&run.spec).await
+        } else {
+            String::new()
+        };
+        let brief = self.lead_brief(config, run, &description);
         let name = if run.spec.group_name.trim().is_empty() {
             run.spec.group_id.clone()
         } else {
@@ -499,7 +534,7 @@ impl Engine {
         Ok(())
     }
 
-    fn lead_brief(&self, config: &AutomationsConfig, run: &ProjectRun) -> String {
+    fn lead_brief(&self, config: &AutomationsConfig, run: &ProjectRun, description: &str) -> String {
         let repo = self
             .workspace
             .lock()
@@ -526,10 +561,32 @@ impl Engine {
             ("repo", repo),
             ("goal", run.spec.goal.label().to_string()),
             ("max_parallel", run.spec.max_parallel.to_string()),
-            ("tickets", decide::ticket_lines(run)),
+            ("tickets", self.lead_tickets(run, description)),
             ("mode_rule", mode_rule),
         ]);
         self.render_flow(okena_knowledge::prompts::Flow::ProjectRunLead, &vars)
+    }
+
+    /// The run's tickets for its lead's brief; with none yet, what the lead
+    /// does about that (`project-run-lead-empty`).
+    fn lead_tickets(&self, run: &ProjectRun, description: &str) -> String {
+        if !run.tickets.is_empty() {
+            return decide::ticket_lines(run);
+        }
+        let description = description.trim();
+        let vars = okena_knowledge::prompts::Vars::from([
+            ("project", run.spec.group_name.clone()),
+            (
+                "description",
+                if description.is_empty() {
+                    "(The project has no write-up: read its page, and ask the person what it is for.)"
+                        .to_string()
+                } else {
+                    description.to_string()
+                },
+            ),
+        ]);
+        self.render_text("{>project-run-lead-empty}", &vars)
     }
 
     /// Send `text` to the run's lead, when it is open.
