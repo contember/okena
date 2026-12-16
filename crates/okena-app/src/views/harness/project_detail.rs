@@ -31,7 +31,7 @@ use std::collections::{HashMap, HashSet};
 #[derive(Default)]
 pub(crate) struct ProjectsState {
     /// The selected project, read in full.
-    detail: Option<TaskGroupDetail>,
+    pub(super) detail: Option<TaskGroupDetail>,
     loading: bool,
     error: Option<String>,
     /// The daemon cannot read a project in full: it is older than that.
@@ -45,7 +45,8 @@ pub(crate) struct ProjectsState {
     locate_unsupported: bool,
     /// The selected project's write-up, parsed as Markdown.
     description: MarkdownCache,
-    /// The RUN section: the project's runs and the form that starts one.
+    /// The START section: the project's runs, and the launcher that starts an
+    /// agent, a spec or a run on it.
     pub(super) run: super::project_run::RunPane,
 }
 
@@ -85,6 +86,7 @@ impl HarnessPane {
             self.tasks.projects.error = None;
         }
         self.tasks.selected_project = Some(group.clone());
+        self.ensure_launcher(&group, cx);
         self.load_project_detail(group.id.clone(), cx);
         self.request_project_change(&group, cx);
         self.load_runs(cx);
@@ -422,8 +424,9 @@ impl HarnessPane {
 
     // ─── Detail pane ─────────────────────────────────────────────────────────
 
-    /// The selected project: where it stands, its change, its agents, its
-    /// tasks by status, its milestones, its tasks and its write-up.
+    /// The selected project: where it stands, how to start work on it, its
+    /// agents, its change, its tasks by status, its milestones and its
+    /// write-up.
     pub(super) fn render_project_detail(&self, share: f32, cx: &mut Context<Self>) -> AnyElement {
         let t = theme(cx);
         let Some(heading) = self.tasks.selected_project.clone() else {
@@ -531,32 +534,31 @@ impl HarnessPane {
         }
 
         let change = spec.as_ref().map(|s| s.found.change.clone());
-        body = body.child(self.detail_label("SPEC", cx));
-        body = body.child(match spec {
-            Some(spec) => self.render_project_spec(&group, spec, cx),
-            None => muted("No OpenSpec change linked to this project.".into()).into_any_element(),
-        });
+        body = body.child(self.detail_label("START", cx));
+        body = body.child(self.render_project_start(&group, change, &tasks, cx));
 
-        body = body.child(self.detail_label("RUN", cx));
-        body = body.child(self.render_project_run(
-            &group,
-            change,
-            cx,
-        ));
-
-        body = body.child(self.detail_label_with_count("AGENTS", Some(sessions.len()), cx));
-        if sessions.is_empty() {
-            body = body.child(muted("No agent is working on this project.".into()));
-        }
-        for session in &sessions {
-            body = body.child(self.render_project_session(session, cx));
+        if !sessions.is_empty() {
+            body = body.child(self.detail_label_with_count("AGENTS", Some(sessions.len()), cx));
+            for session in &sessions {
+                body = body.child(self.render_project_session(session, cx));
+            }
         }
 
-        // Where the work stands, by status.
+        // With no change the launcher offers to shape one: no empty section.
+        if let Some(spec) = spec {
+            body = body.child(self.detail_label("SPEC", cx));
+            body = body.child(self.render_project_spec(&group, spec, cx));
+        }
+
+        // The tickets, with where they stand by status above them.
         let counts = state_counts(&tasks);
-        body = body.child(self.detail_label_with_count("STATUS", Some(tasks.len()), cx));
+        body = body.child(self.detail_label_with_count("TASKS", Some(tasks.len()), cx));
         if counts.is_empty() {
-            body = body.child(muted("No tasks in this project.".into()));
+            body = body.child(muted(
+                "No tickets yet. Start an agent or a spec above, or a run, whose lead breaks \
+                 the project down."
+                    .into(),
+            ));
         } else {
             let mut row = h_flex().gap(px(4.0)).flex_wrap().children(
                 counts
@@ -570,6 +572,11 @@ impl HarnessPane {
                 row = row.child(muted("of the tasks listed here".into()));
             }
             body = body.child(row);
+        }
+        let mut ordered = tasks.clone();
+        ordered.sort_by_key(|t| t.state.sort_rank());
+        for task in &ordered {
+            body = body.child(self.render_related_task(task, cx));
         }
 
         if let Some(detail) = detail.as_ref().filter(|d| !d.milestones.is_empty()) {
@@ -603,13 +610,6 @@ impl HarnessPane {
                         .child(div().w(px(80.0)).child(bar(done, total, t.success, cx))),
                 );
             }
-        }
-
-        body = body.child(self.detail_label_with_count("TASKS", Some(tasks.len()), cx));
-        let mut ordered = tasks.clone();
-        ordered.sort_by_key(|t| t.state.sort_rank());
-        for task in &ordered {
-            body = body.child(self.render_related_task(task, cx));
         }
 
         if let Some(description) = detail

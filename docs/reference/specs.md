@@ -304,37 +304,52 @@ of a task:
 
 - **Where it stands:** its status, progress (with a bar), lead, start and
   target dates, and **Copy link** / **Open in Linear**.
-- **SPEC:** the change as one card: its id, phase, the proposal's title and
-  tasks done/total with a bar. A click opens its `proposal.md` in the Library,
-  as the session panel's change chip does; nothing opens while the change is
-  only on `origin/spec/<id>` or not found on this machine. The tooltip says how
-  the change was found.
-- **RUN:** the project's [run](automations.md#project-runs), read from this
-  machine and every connected one: its status and machine, tickets built,
-  tickets by phase, what failed, the last events, and **Pause** / **Resume**,
-  **Stop**, **−** / **+** workers and **Retry QA**. With no run, **Run
-  project** opens a small form — machine (this one or a connected remote),
-  repository (it starts on the one the project's change or agents live in,
-  else the machine's first; a click cycles through the machine's
-  repositories and "by team", which uses `intake.projects`), workers,
-  goal (merged or reviewed), agent and model — and starts it there. The
-  agent starts on this machine's default agent (Settings › Harness); with
-  none set it reads **Pick an agent** and the run does not start until one
-  is picked (a click cycles through the default and every agent okena
-  knows). The card names the run's **lead**, the session its workers are
-  nested under. **Open
-  the project studio** opens the
+- **START:** the project's [run](automations.md#project-runs) when it has
+  one, read from this machine and every connected one: its status and
+  machine, tickets built (or, with none yet, that its lead is breaking the
+  project down), tickets by phase, what failed, the last events, the run's
+  **lead**, and **Pause** / **Resume**, **Stop**, **−** / **+** workers and
+  **Retry QA**. Under it, one launcher (`project_start`) with three tabs:
+  - **Agent** starts one agent session in the project's repository
+    (`AgentStartSession`), briefed with the project's name, page, write-up
+    and open tickets, and told to file any ticket in the project.
+  - **Spec**, offered while the project carries no change, starts a
+    [spec-work](#spec-work) session (`SpecBuildStart`) titled after the
+    project, told that the project already exists so the change's tickets
+    go in it. It shapes the change in the repository's own spec origin when
+    there is one at its path, else the machine's default origin.
+  - **Run**, offered while no run is active, starts a project run. A project
+    with no tickets runs too: its lead breaks it down first.
+
+  Agent and Spec take an optional note ("what should it focus on?") that
+  leads the brief. Both sessions are linked to the project as they start
+  (`AgentReportSpec` with `linear_project`), so they are listed under
+  **AGENTS** at once; the pane stays where it is. The choices read as one
+  line — *in* repository *with* agent, model, *on* machine (shown only with
+  a remote connected), and for a run the workers and *until* merged or
+  reviewed — and a click on one picks the next. The repository defaults to
+  the one the project's change or agents live in, else the machine's first;
+  the agent to Settings › Harness, and with none set it reads **pick an
+  agent** and nothing starts; the model to the brief's. Agent and Spec need
+  a repository; a run without one uses `intake.projects` by the tickets'
+  team. **Open the project studio** opens the
   [project studio](agent-studio.md#project-studio). A machine whose okena
   predates project runs is named, with a note to update it.
-- **AGENTS:** every open agent session started on one of the project's tasks,
-  linked to the project or one of its tickets, or on its change
-  (`project_sessions`), with who waits on you. A click focuses the session.
-- **STATUS:** the project's tasks counted by status in workflow order
-  (`3 Todo · 2 In Progress · 1 In Review · 5 Done`, `state_counts`).
+- **AGENTS** (only when there are some): every open agent session started on
+  one of the project's tasks, linked to the project or one of its tickets,
+  or on its change (`project_sessions`), with who waits on you. A click
+  focuses the session.
+- **SPEC** (only when the project carries a change): the change as one card:
+  its id, phase, the proposal's title and tasks done/total with a bar. A
+  click opens its `proposal.md` in the Library, as the session panel's
+  change chip does; nothing opens while the change is only on
+  `origin/spec/<id>` or not found on this machine. The tooltip says how the
+  change was found.
+- **TASKS:** the project's tasks counted by status in workflow order
+  (`3 Todo · 2 In Progress · 1 In Review · 5 Done`, `state_counts`), then
+  every task, open or closed, by status; a click selects the task.
 - **MILESTONES:** each with its target date and tasks done/total, counted from
   the tasks in it (`milestone_progress`).
-- **TASKS:** every task in the project, open or closed, by status; a click
-  selects the task.
 - **DESCRIPTION:** the project's document as Markdown, else its one-line
   summary.
 
