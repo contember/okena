@@ -581,6 +581,8 @@ fn cached_token(
     } else {
         (None, config)
     };
+    // A token another command refreshed meanwhile is validated in parallel.
+    let _lock = _lock.filter(|_| refresh_due(&config, now));
     match check_cli_token(server, &config, now) {
         CliTokenStatus::Keep => Some(config.token),
         CliTokenStatus::Refreshed(token) => {
@@ -602,6 +604,10 @@ fn cached_token(
     }
 }
 
+/// How long a command waits for another one's refresh: its request times out
+/// after 5 s. A holder stuck longer (a suspended command) is ignored.
+const REFRESH_LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+
 /// Take the exclusive lock that serializes refreshes of the token in
 /// `config_path`. A separate file, because `cli.json` is replaced by rename.
 fn lock_refresh(config_path: &Path) -> std::io::Result<std::fs::File> {
@@ -613,8 +619,22 @@ fn lock_refresh(config_path: &Path) -> std::io::Result<std::fs::File> {
         options.mode(0o600);
     }
     let file = options.open(config_path.with_extension("json.lock"))?;
-    file.lock()?;
-    Ok(file)
+    let deadline = std::time::Instant::now() + REFRESH_LOCK_WAIT;
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Ok(file),
+            Err(std::fs::TryLockError::WouldBlock) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            Err(std::fs::TryLockError::WouldBlock) => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "another command still holds it",
+                ));
+            }
+            Err(std::fs::TryLockError::Error(error)) => return Err(error),
+        }
+    }
 }
 
 fn refresh_due(config: &CliConfig, now: u64) -> bool {
@@ -1029,18 +1049,37 @@ mod token_tests {
 
     /// Answers `count` requests one by one: a refresh with `new-token` after
     /// a delay that lets the other commands pile up, anything else with `[]`.
-    /// Returns the request heads.
+    /// Returns the request heads; panics when they do not arrive in 10 s.
     fn serve_refresh(count: usize) -> (u16, std::thread::JoinHandle<Vec<String>>) {
         let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
         let port = listener.local_addr().unwrap().port();
+        listener.set_nonblocking(true).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         let server = std::thread::spawn(move || {
             (0..count)
-                .map(|_| {
-                    let (mut stream, _) = listener.accept().unwrap();
+                .map(|served| {
+                    let mut stream = loop {
+                        match listener.accept() {
+                            Ok((stream, _)) => break stream,
+                            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                                assert!(
+                                    std::time::Instant::now() < deadline,
+                                    "only {served} of {count} requests arrived"
+                                );
+                                std::thread::sleep(std::time::Duration::from_millis(10));
+                            }
+                            Err(error) => panic!("accept: {error}"),
+                        }
+                    };
+                    stream.set_nonblocking(false).unwrap();
+                    stream
+                        .set_read_timeout(Some(std::time::Duration::from_secs(10)))
+                        .unwrap();
                     let mut request = Vec::new();
                     let mut buffer = [0_u8; 1024];
                     let head = loop {
                         let read = stream.read(&mut buffer).unwrap();
+                        assert_ne!(read, 0, "connection closed before the request head");
                         request.extend_from_slice(&buffer[..read]);
                         if let Some(end) = request.windows(4).position(|w| w == b"\r\n\r\n") {
                             break String::from_utf8(request[..end].to_vec())
@@ -1069,13 +1108,19 @@ mod token_tests {
     #[test]
     fn concurrent_commands_refresh_a_due_token_once() {
         const COMMANDS: usize = 4;
-        let dir = std::env::temp_dir().join(format!(
+        struct RemoveOnDrop(PathBuf);
+        impl Drop for RemoveOnDrop {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let dir = RemoveOnDrop(std::env::temp_dir().join(format!(
             "okena-cli-refresh-lock-{}-{:?}",
             std::process::id(),
             std::thread::current().id()
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        let path = dir.join("cli.json");
+        )));
+        let _ = std::fs::remove_dir_all(&dir.0);
+        let path = dir.0.join("cli.json");
         save_cli_config_to(&path, &config(OLD)).unwrap();
         let (port, requests) = serve_refresh(COMMANDS);
 
@@ -1111,7 +1156,6 @@ mod token_tests {
         let saved = load_cli_config_from(&path).unwrap();
         assert_eq!(saved.token, "new-token");
         assert_eq!(saved.registered_at, NOW);
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
