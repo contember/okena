@@ -277,13 +277,13 @@ pub(crate) fn send_to_daemon(
 
     let token = match load_cli_config() {
         Some(config) => config.token,
-        None => register::register()?,
+        None => register::register_replacing(None)?,
     };
     let response = send(build(&client, &url).bearer_auth(&token))?;
     if response.status() != reqwest::StatusCode::UNAUTHORIZED {
         return Ok(response);
     }
-    let token = register::register()?;
+    let token = register::register_replacing(Some(&token))?;
     send(build(&client, &url).bearer_auth(&token))
 }
 
