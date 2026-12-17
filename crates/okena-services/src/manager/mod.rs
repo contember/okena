@@ -21,7 +21,6 @@ use okena_terminal::terminal::{Terminal, TerminalSize};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
 
 fn take_generation(next_generation: &mut u64) -> u64 {
     let generation = (*next_generation).max(1);
@@ -46,8 +45,8 @@ pub struct ServiceManager {
     next_okena_restart_generation: u64,
     pub(super) backend: Arc<dyn TerminalBackend>,
     pub(super) terminals: TerminalsRegistry,
-    /// Cancel tokens for Docker status pollers (project_id -> cancel flag)
-    pub(super) docker_pollers: HashMap<String, Arc<AtomicBool>>,
+    /// Running Docker status pollers (project_id -> cancel flag + wake-up)
+    docker_pollers: HashMap<String, docker::DockerPoller>,
     docker_mutations: DockerMutationQueue,
     docker_mutation_runner: Arc<dyn commands::DockerMutationRunner>,
     /// Services currently undergoing port detection.

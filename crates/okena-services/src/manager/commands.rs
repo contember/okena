@@ -43,6 +43,8 @@ impl ServiceManager {
         cx: &mut impl ServiceCx,
     ) {
         let project_incarnation = self.project_incarnation(&key.0, &project_path);
+        // Switch the status poller to its short cadence right away.
+        self.wake_docker_poller(&key.0);
         let Some(first) = self.docker_mutations.enqueue(
             key.clone(),
             project_incarnation,
@@ -109,6 +111,10 @@ impl ServiceManager {
                                 });
                         let next = this.docker_mutations.finish(&scope, mutation.generation);
                         if is_current {
+                            // The status snapshot was just invalidated: poll
+                            // now so the UI shows the result without waiting
+                            // out the poll interval.
+                            this.wake_docker_poller(&mutation.project_id);
                             if failed
                                 && !this.docker_mutations.has_service_mutation(&key.0, &key.1)
                                 && let Some(instance) = this.instances.get_mut(&key)

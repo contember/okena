@@ -83,11 +83,22 @@ Docker Compose integration works even without an `okena.yaml` file -- Okena will
 
 ### Status Polling
 
-Okena polls Docker service statuses every 5 seconds using `docker compose ps`. This updates each service's status and detected ports in the sidebar without manual refresh.
+Okena polls the status and published ports of each project's Docker services and updates the sidebar without manual refresh. All projects share one `docker ps -a` snapshot (reused for 4 s), filtered by the `com.docker.compose.project.working_dir` label, so the host is queried at most once per snapshot however many projects poll.
+
+How often a project polls depends on what its last poll showed:
+
+| State | Next poll |
+|-------|-----------|
+| A compose service of the project is running, starting or restarting | 5 s |
+| An Okena start/stop/restart of one of its services is queued or running, or finished less than 30 s ago | 5 s |
+| None of its services is running | 60 s |
+| The poll failed | 10 s, 20 s, 40 s, then every 60 s until one succeeds |
+
+An Okena start, stop or restart wakes the poller when it is queued and again when `docker compose` returns, so the result shows at once. Containers started or stopped outside Okena (`docker compose up` in a terminal) show up within 60 s while the project is idle, within 5 s otherwise.
 
 ### Docker Actions
 
-- **Start/Stop/Restart** -- Runs `docker compose start|stop|restart <service>`.
+- **Start/Stop/Restart** -- Runs `docker compose up -d|stop|restart <service>`, one at a time per compose file.
 - **View Logs** -- Opens a PTY running `docker compose logs -f --tail 200 <service>`. This log viewer is ephemeral and does not persist across restarts.
 
 ## Service Lifecycle
