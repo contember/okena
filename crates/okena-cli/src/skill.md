@@ -121,6 +121,11 @@ For terminals running `claude` with Claude Remote on (Settings → Terminal).
   `status lanes on|off [project]` stacks the family's columns by status in a
   desktop window, `status lanes on|off --overview` does it for the overview.
 - Services: `okena services [project]`, `okena service start|stop|restart <name> [project]`
+- Orphaned processes (detached, no terminal, parent gone, deleted cwd in a project or
+  worktree dir, 60 s+ old; never Okena, agents, Docker, multiplexers, editors, browsers or
+  `process_sweep.protected_names`): `okena processes orphans` lists them
+  (`pid<TAB>name<TAB>cwd<TAB>argv`), `--kill` stops them (SIGTERM, SIGKILL after 3 s),
+  `--json` for the raw reply. `worktree rm` already stops what runs inside the checkout.
 - Settings: `okena settings show [key] | schema | set <key> <value>` (dotted keys, e.g. `sidebar.width`).
 - Theme: `okena theme list | show [id] | set <id> | save <id> <json>`. To recolor
   ("make it lighter"): `theme show` the active theme, edit the colors, pipe the
@@ -152,6 +157,9 @@ Commands that create things (`term new/split/tab`, `project add`, `project clone
 - **Exit 75 = retry**: `worktree rm` (and `action`) exits 75 when a terminal's
   processes could not be verified as stopped. The checkout is kept; retry after
   a few seconds.
+- **`worktree rm` runs the `before_worktree_remove` hook first** (headless, up to
+  5 min). If it fails, `rm` exits 1 with the hook's output tail and the worktree
+  stays. The CLI waits up to 17 min for a removal (three 5-min hooks + teardown).
 - **`worktree add` and `project clone` are optimistic**: they print the id + path
   and return before the checkout exists on disk (the reply carries `pending: true`).
   Use `worktree add --wait`: it returns once the checkout and its terminal exist,

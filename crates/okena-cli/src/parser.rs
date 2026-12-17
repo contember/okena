@@ -98,6 +98,11 @@ pub enum Command {
         #[command(subcommand)]
         cmd: AiCmd,
     },
+    /// Processes the daemon looks after (orphaned dev servers and the like)
+    Processes {
+        #[command(subcommand)]
+        cmd: ProcessesCmd,
+    },
     /// Identify the current terminal and project (uses $OKENA_TERMINAL_ID)
     Whoami {
         /// Output JSON instead of the default plain text
@@ -572,6 +577,28 @@ pub enum AiCmd {
     /// or `rejected` (the provider no longer accepts the login).
     Accounts {
         /// Output a JSON array instead
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Subcommand)]
+pub enum ProcessesCmd {
+    /// Orphaned processes whose deleted working directory lay in a project,
+    /// a worktree directory or a removed checkout (dry run by default)
+    ///
+    /// One tab-separated line per process: pid, name, cwd, argv. With
+    /// `--kill`: pid, outcome (`terminated`, `killed`, `survived`, `gone`,
+    /// `skipped`), name, cwd, argv. Only detached processes whose parent is
+    /// gone qualify; never listed: processes younger than 60 s, ones attached
+    /// to a live terminal, apps from an `.app` bundle, and protected programs
+    /// (Okena, Claude, Codex, Docker, terminal multiplexers, editors,
+    /// browsers, and `process_sweep.protected_names`).
+    Orphans {
+        /// Stop them: SIGTERM, then SIGKILL after 3 s
+        #[arg(long)]
+        kill: bool,
+        /// Output the daemon's JSON reply instead
         #[arg(long)]
         json: bool,
     },

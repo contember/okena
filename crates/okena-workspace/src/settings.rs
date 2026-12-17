@@ -122,6 +122,61 @@ impl Default for WorktreeConfig {
     }
 }
 
+/// The daemon's periodic orphaned-process sweep, and the programs it and
+/// worktree removal never stop.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProcessSweepSettings {
+    /// Run the sweep. Default: true.
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    /// Seconds between passes, clamped to
+    /// `MIN_PROCESS_SWEEP_INTERVAL_SECS..=MAX_PROCESS_SWEEP_INTERVAL_SECS`.
+    #[serde(
+        default = "default_process_sweep_interval_secs",
+        deserialize_with = "deserialize_process_sweep_interval_secs"
+    )]
+    pub interval_secs: u32,
+    /// Program names protected on top of the built-in ones (Okena, Claude,
+    /// Codex, Docker, terminal multiplexers, editors, browsers), matched case-insensitively as whole words (see
+    /// `okena_terminal::process_sweep::ProtectedNames`). Applies to the sweep
+    /// and to the process stop of every worktree removal. Default: empty.
+    #[serde(default)]
+    pub protected_names: Vec<String>,
+}
+
+impl Default for ProcessSweepSettings {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            interval_secs: default_process_sweep_interval_secs(),
+            protected_names: Vec::new(),
+        }
+    }
+}
+
+impl ProcessSweepSettings {
+    /// The built-in protected names plus [`Self::protected_names`].
+    pub fn protection(&self) -> okena_terminal::process_sweep::ProtectedNames {
+        okena_terminal::process_sweep::ProtectedNames::with_extra(&self.protected_names)
+    }
+}
+
+pub const MIN_PROCESS_SWEEP_INTERVAL_SECS: u32 = 60;
+pub const MAX_PROCESS_SWEEP_INTERVAL_SECS: u32 = 3600;
+
+fn default_process_sweep_interval_secs() -> u32 {
+    300
+}
+
+fn deserialize_process_sweep_interval_secs<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<u32, D::Error> {
+    Ok(u32::deserialize(deserializer)?.clamp(
+        MIN_PROCESS_SWEEP_INTERVAL_SECS,
+        MAX_PROCESS_SWEEP_INTERVAL_SECS,
+    ))
+}
+
 /// Claude Code's subagent worktrees: one per isolated subagent, many per
 /// session, and removed by Claude itself when the subagent leaves no changes.
 /// Its session worktrees (`claude -w <name>`) live next to them and are kept.
@@ -823,6 +878,11 @@ pub struct AppSettings {
     #[serde(default)]
     pub worktree: WorktreeConfig,
 
+    /// The daemon's periodic sweep of orphaned processes whose working
+    /// directory was deleted (see `docs/reference/process-sweep.md`).
+    #[serde(default)]
+    pub process_sweep: ProcessSweepSettings,
+
     /// Saved remote connections for the client feature
     #[serde(default)]
     pub remote_connections: Vec<RemoteConnectionConfig>,
@@ -959,6 +1019,7 @@ impl Default for AppSettings {
             codex_integration: false,
             idle_timeout_secs: default_idle_timeout_secs(),
             worktree: WorktreeConfig::default(),
+            process_sweep: ProcessSweepSettings::default(),
             remote_connections: Vec::new(),
             terminal_ctrl_c_copies_selection: false,
             terminal_right_click_opens_menu: true,
@@ -1908,6 +1969,10 @@ mod tests {
         let mut expected = fixture.as_object().unwrap().clone();
         expected.insert("diff_wrap_lines".into(), false.into());
         expected.insert("expand_terminal_list_on_open".into(), false.into());
+        expected.insert(
+            "process_sweep".into(),
+            serde_json::json!({ "enabled": true, "interval_secs": 300, "protected_names": [] }),
+        );
         // Same encoder as `write_settings_locked`.
         let saved: serde_json::Value =
             serde_json::from_str(&serde_json::to_string_pretty(&loaded).unwrap()).unwrap();
@@ -2025,6 +2090,42 @@ mod tests {
         assert_eq!(parsed.scrollback_lines, MAX_SCROLLBACK_LINES);
         let parsed: AppSettings = serde_json::from_str(r#"{"scrollback_lines": 10}"#).unwrap();
         assert_eq!(parsed.scrollback_lines, MIN_SCROLLBACK_LINES);
+    }
+
+    #[test]
+    fn process_sweep_defaults_and_clamps() {
+        let empty: AppSettings = serde_json::from_str("{}").unwrap();
+        assert_eq!(empty.process_sweep, ProcessSweepSettings::default());
+        assert!(empty.process_sweep.enabled);
+        assert_eq!(empty.process_sweep.interval_secs, 300);
+        assert!(empty.process_sweep.protected_names.is_empty());
+
+        let named: AppSettings =
+            serde_json::from_str(r#"{"process_sweep": {"protected_names": ["Vault"]}}"#).unwrap();
+        assert_eq!(
+            named.process_sweep.protected_names,
+            vec!["Vault".to_string()]
+        );
+        assert!(named.process_sweep.enabled);
+        assert_eq!(named.process_sweep.interval_secs, 300);
+
+        let partial: AppSettings =
+            serde_json::from_str(r#"{"process_sweep": {"enabled": false}}"#).unwrap();
+        assert!(!partial.process_sweep.enabled);
+        assert_eq!(partial.process_sweep.interval_secs, 300);
+
+        let low: AppSettings =
+            serde_json::from_str(r#"{"process_sweep": {"interval_secs": 5}}"#).unwrap();
+        assert_eq!(
+            low.process_sweep.interval_secs,
+            MIN_PROCESS_SWEEP_INTERVAL_SECS
+        );
+        let high: AppSettings =
+            serde_json::from_str(r#"{"process_sweep": {"interval_secs": 86400}}"#).unwrap();
+        assert_eq!(
+            high.process_sweep.interval_secs,
+            MAX_PROCESS_SWEEP_INTERVAL_SECS
+        );
     }
 
     #[test]

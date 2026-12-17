@@ -21,7 +21,13 @@ use okena_terminal::terminal::{Terminal, TerminalSize};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
+
+/// `(project_path, compose_file)` → the project's container statuses.
+type DockerStatusSource = Arc<
+    dyn Fn(&str, &str) -> crate::ServiceResult<Vec<crate::docker_compose::DockerServiceStatus>>
+        + Send
+        + Sync,
+>;
 
 fn take_generation(next_generation: &mut u64) -> u64 {
     let generation = (*next_generation).max(1);
@@ -46,10 +52,13 @@ pub struct ServiceManager {
     next_okena_restart_generation: u64,
     pub(super) backend: Arc<dyn TerminalBackend>,
     pub(super) terminals: TerminalsRegistry,
-    /// Cancel tokens for Docker status pollers (project_id -> cancel flag)
-    pub(super) docker_pollers: HashMap<String, Arc<AtomicBool>>,
+    /// Running Docker status pollers (project_id -> cancel flag + wake-up)
+    docker_pollers: HashMap<String, docker::DockerPoller>,
     docker_mutations: DockerMutationQueue,
     docker_mutation_runner: Arc<dyn commands::DockerMutationRunner>,
+    /// Reads a compose project's container statuses for the status poller
+    /// (`docker_compose::poll_status`; replaced in tests).
+    docker_status_source: DockerStatusSource,
     /// Services currently undergoing port detection.
     pub(super) port_detection_active: HashMap<(String, String), PortDetectionState>,
     /// Whether the centralized port detection poller task is running.
@@ -502,6 +511,7 @@ impl ServiceManager {
             docker_pollers: HashMap::new(),
             docker_mutations: DockerMutationQueue::default(),
             docker_mutation_runner: Arc::new(commands::CommandDockerMutationRunner),
+            docker_status_source: Arc::new(crate::docker_compose::poll_status),
             port_detection_active: HashMap::new(),
             port_detection_running: false,
         }

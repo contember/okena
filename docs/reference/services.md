@@ -83,11 +83,23 @@ Docker Compose integration works even without an `okena.yaml` file -- Okena will
 
 ### Status Polling
 
-Okena polls Docker service statuses every 5 seconds using `docker compose ps`. This updates each service's status and detected ports in the sidebar without manual refresh.
+Okena polls the status and published ports of each project's Docker services and updates the sidebar without manual refresh. All projects share one `docker ps -a` snapshot (reused for 4 s), filtered by the `com.docker.compose.project.working_dir` label, so the host is queried at most once per snapshot however many projects poll.
+
+How often a project polls depends on what its last poll showed:
+
+| State | Next poll |
+|-------|-----------|
+| The poller started less than 24 polls (about 2 min) ago | 5 s |
+| A compose service of the project is running, starting or restarting | 5 s |
+| An Okena start/stop/restart of one of its services is queued or running, or finished less than 30 s ago | 5 s |
+| None of its services is running | 60 s |
+| The poll failed | 10 s, 20 s, 40 s, then every 60 s until one succeeds |
+
+An Okena start, stop or restart from the service panel or the CLI wakes the poller when it is queued and again when `docker compose` returns, so the result shows at once. The poller starts when the project's services load (the project opens, a worktree is created, the daemon starts), and its first two minutes on the short cadence cover a stack that a hook such as `on_project_open` or `after_worktree_create` brings up with `docker compose up -d` at that moment. Containers started or stopped any other way (`docker compose up` in a terminal, a hook run later) show up within 60 s while the project is idle, within 5 s otherwise.
 
 ### Docker Actions
 
-- **Start/Stop/Restart** -- Runs `docker compose start|stop|restart <service>`.
+- **Start/Stop/Restart** -- Runs `docker compose up -d|stop|restart <service>`, one at a time per compose file.
 - **View Logs** -- Opens a PTY running `docker compose logs -f --tail 200 <service>`. This log viewer is ephemeral and does not persist across restarts.
 
 ## Service Lifecycle

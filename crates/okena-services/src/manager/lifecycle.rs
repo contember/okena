@@ -6,7 +6,6 @@ use super::{
 };
 use crate::config::{PreparedProjectConfig, load_project_config, prepare_project_config};
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::Ordering;
 
 /// What a load brings up besides the service definitions.
 enum LoadStart<'a> {
@@ -336,8 +335,8 @@ impl ServiceManager {
         let mut terminal_ids = self.drain_okena_restarts_for_project(project_id, kill_unpreserved);
 
         // Stop Docker status poller
-        if let Some(cancel) = self.docker_pollers.remove(project_id) {
-            cancel.store(true, Ordering::Relaxed);
+        if let Some(poller) = self.docker_pollers.remove(project_id) {
+            poller.cancel();
         }
 
         let keys: Vec<(String, String)> = self

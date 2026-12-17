@@ -72,7 +72,11 @@ async fn sweep_once(
             // Only a confirmed "not found" counts: an unreadable or briefly
             // unmounted checkout must not cost the terminals running in it.
             .filter(|(_, path)| matches!(path.try_exists(), Ok(false)))
-            .map(|(id, _)| id)
+            .map(|(id, path)| {
+                // Its leftover processes are the orphan sweep's to find.
+                okena_terminal::process_sweep::remember_removed_root(&path);
+                id
+            })
             .collect::<Vec<_>>()
     })
     .await

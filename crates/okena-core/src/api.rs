@@ -897,6 +897,11 @@ pub struct StartPage {
     pub cwd: String,
 }
 
+/// How long a synchronous (blocking) lifecycle hook may run before it is
+/// killed and counted as failed. Clients that wait for an action running such
+/// hooks size their timeout from it.
+pub const SYNC_HOOK_TIMEOUT_SECS: u64 = 300;
+
 /// POST /v1/actions request body (tagged enum)
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
@@ -1660,12 +1665,25 @@ pub enum ActionRequest {
         window: Option<String>,
     },
 
+    // ── Processes (app-scoped; handled at the remote bridge) ──────────
+    /// Run one orphaned-process sweep now: processes whose deleted working
+    /// directory lay under a development root. `dry_run` (the default) only
+    /// lists them. Replies with `{dry_run, dev_roots, candidates, killed}`.
+    SweepProcesses {
+        #[serde(default = "default_sweep_dry_run")]
+        dry_run: bool,
+    },
+
     // ── AI proxy (app-scoped; handled at the remote bridge) ───────────
     /// Manage the host's AI proxy account pool. Replies with
     /// [`crate::ai_proxy::AiProxyState`].
     AiProxy {
         request: crate::ai_proxy::AiProxyCommand,
     },
+}
+
+fn default_sweep_dry_run() -> bool {
+    true
 }
 
 impl ActionRequest {

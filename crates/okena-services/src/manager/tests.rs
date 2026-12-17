@@ -138,8 +138,31 @@ impl ServiceAsyncCx for ExecutingAsyncCx {
     }
 
     async fn timer(&self, duration: Duration) {
-        smol::Timer::after(duration).await;
+        let fake = FAKE_TIMER.with(|fake| fake.borrow().clone());
+        match fake {
+            None => {
+                smol::Timer::after(duration).await;
+            }
+            Some(log) => {
+                log.borrow_mut().push(duration);
+                if duration >= FAKE_TIMER_NEVER {
+                    std::future::pending::<()>().await;
+                } else {
+                    smol::Timer::after(Duration::from_millis(1)).await;
+                }
+            }
+        }
     }
+}
+
+/// Waits at least this long never end under a fake timer.
+const FAKE_TIMER_NEVER: Duration = Duration::from_secs(60);
+
+thread_local! {
+    /// When set, `ExecutingAsyncCx::timer` records every requested delay here
+    /// and, instead of sleeping, ends after 1 ms, or never for a delay of
+    /// [`FAKE_TIMER_NEVER`] or more. Per test thread.
+    static FAKE_TIMER: RefCell<Option<Rc<RefCell<Vec<Duration>>>>> = const { RefCell::new(None) };
 }
 
 struct BarrierDockerRunner {
@@ -1844,5 +1867,195 @@ fn a_stale_launch_keeps_the_model_of_the_launch_that_replaced_it() {
             registered.is_some_and(|registered| Arc::ptr_eq(&registered, &replacement)),
             "the stale launch must not release the replacement's model"
         );
+    }));
+}
+
+// ── Docker status poller ─────────────────────────────────────────────────
+
+struct PollerFixture {
+    manager: Rc<RefCell<ServiceManager>>,
+    executor: Rc<smol::LocalExecutor<'static>>,
+    handle: ExecutingHandle,
+    polls: Arc<AtomicUsize>,
+    delays: Rc<RefCell<Vec<Duration>>>,
+}
+
+const POLLER_PROJECT: &str = "project";
+const POLLER_PATH: &str = "/project";
+
+/// A manager with one stopped compose service whose status source reports
+/// nothing running, under the fake timer.
+fn poller_fixture(runner: Arc<dyn commands::DockerMutationRunner>) -> PollerFixture {
+    let polls = Arc::new(AtomicUsize::new(0));
+    let mut service_manager = manager();
+    service_manager.docker_mutation_runner = runner;
+    let counted = polls.clone();
+    service_manager.docker_status_source = Arc::new(move |_, _| {
+        counted.fetch_add(1, Ordering::SeqCst);
+        Ok(Vec::new())
+    });
+    service_manager
+        .project_paths
+        .insert(POLLER_PROJECT.into(), POLLER_PATH.into());
+    service_manager.begin_project_incarnation(POLLER_PROJECT, POLLER_PATH);
+    let (key, instance) = make_docker_instance(POLLER_PROJECT, "web", ServiceStatus::Stopped);
+    service_manager.instances.insert(key, instance);
+    let delays = Rc::new(RefCell::new(Vec::new()));
+    FAKE_TIMER.with(|fake| *fake.borrow_mut() = Some(delays.clone()));
+    let executor = Rc::new(smol::LocalExecutor::new());
+    let manager = Rc::new(RefCell::new(service_manager));
+    let handle = ExecutingHandle {
+        manager: Rc::downgrade(&manager),
+        executor: executor.clone(),
+        notifications: Arc::new(AtomicUsize::new(0)),
+    };
+    PollerFixture {
+        manager,
+        executor,
+        handle,
+        polls,
+        delays,
+    }
+}
+
+impl PollerFixture {
+    fn start_poller(&self, cx: &mut ExecutingCx) {
+        let mut manager = self.manager.borrow_mut();
+        let incarnation = manager
+            .project_incarnation(POLLER_PROJECT, POLLER_PATH)
+            .expect("incarnation");
+        manager.start_docker_status_poller(
+            POLLER_PROJECT,
+            POLLER_PATH,
+            "docker-compose.yml",
+            incarnation,
+            cx,
+        );
+    }
+
+    fn polls(&self) -> usize {
+        self.polls.load(Ordering::SeqCst)
+    }
+
+    /// Waits until `done` holds, failing after 5 s.
+    async fn until(&self, what: &str, done: impl Fn(&Self) -> bool) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !done(self) {
+            assert!(std::time::Instant::now() < deadline, "timed out: {what}");
+            smol::Timer::after(Duration::from_millis(1)).await;
+        }
+    }
+
+    /// Waits until the poller sits in its idle wait (which the fake timer
+    /// never ends) and returns the polls made so far.
+    async fn until_idle(&self) -> usize {
+        self.until("idle wait", |f| {
+            f.delays.borrow().last() == Some(&Duration::from_secs(60))
+        })
+        .await;
+        self.polls()
+    }
+}
+
+impl Drop for PollerFixture {
+    fn drop(&mut self) {
+        FAKE_TIMER.with(|fake| *fake.borrow_mut() = None);
+    }
+}
+
+#[test]
+fn docker_poller_goes_idle_after_startup_and_an_okena_mutation_wakes_it() {
+    let (events_tx, events_rx) = async_channel::unbounded();
+    let (release_tx, release_rx) = async_channel::unbounded();
+    let fixture = poller_fixture(Arc::new(ProjectBarrierDockerRunner {
+        events: events_tx,
+        releases: release_rx,
+        in_flight: AtomicUsize::new(0),
+        max_in_flight: AtomicUsize::new(0),
+    }));
+    let executor = fixture.executor.clone();
+    smol::block_on(executor.run(async {
+        let mut cx = ExecutingCx {
+            handle: fixture.handle.clone(),
+        };
+        fixture.start_poller(&mut cx);
+
+        // Startup: a run of short-cadence polls, then the idle wait.
+        let idle_polls = fixture.until_idle().await;
+        assert!(idle_polls >= 2, "{idle_polls} startup polls");
+        let delays = fixture.delays.borrow().clone();
+        assert!(
+            delays[1..delays.len() - 1]
+                .iter()
+                .all(|delay| *delay == Duration::from_secs(5)),
+            "{delays:?}"
+        );
+
+        // Queueing a start wakes the idle poller: it polls although the
+        // 60 s wait never ends.
+        fixture
+            .manager
+            .borrow_mut()
+            .start_service(POLLER_PROJECT, "web", POLLER_PATH, &mut cx);
+        events_rx.recv().await.expect("the start runs");
+        fixture
+            .until("a poll after the wake", |f| f.polls() > idle_polls)
+            .await;
+
+        // Once it finishes, the poller polls again and stays on the 5 s
+        // cadence while the result settles.
+        release_tx.send(()).await.expect("release the start");
+        fixture
+            .until("the start finished", |f| {
+                f.manager.borrow().docker_mutations.active.is_empty()
+            })
+            .await;
+        let finished_at = fixture.delays.borrow().len();
+        fixture
+            .until("two waits after the finish", |f| {
+                f.delays.borrow().len() >= finished_at + 2
+            })
+            .await;
+        let after: Vec<Duration> = fixture.delays.borrow()[finished_at..].to_vec();
+        assert!(
+            after.iter().all(|delay| *delay == Duration::from_secs(5)),
+            "settling polls wait 5 s: {after:?}"
+        );
+
+        let poller = fixture
+            .manager
+            .borrow_mut()
+            .docker_pollers
+            .remove(POLLER_PROJECT)
+            .expect("poller");
+        poller.cancel();
+        fixture
+            .until("the poller exits", |_| poller.has_exited())
+            .await;
+    }));
+}
+
+#[test]
+fn cancelling_an_idle_docker_poller_ends_it_at_once() {
+    let fixture = poller_fixture(Arc::new(commands::CommandDockerMutationRunner));
+    let executor = fixture.executor.clone();
+    smol::block_on(executor.run(async {
+        let mut cx = ExecutingCx {
+            handle: fixture.handle.clone(),
+        };
+        fixture.start_poller(&mut cx);
+        let idle_polls = fixture.until_idle().await;
+
+        let poller = fixture
+            .manager
+            .borrow_mut()
+            .docker_pollers
+            .remove(POLLER_PROJECT)
+            .expect("poller");
+        poller.cancel();
+        fixture
+            .until("the poller exits", |_| poller.has_exited())
+            .await;
+        assert_eq!(fixture.polls(), idle_polls, "no poll after the cancel");
     }));
 }

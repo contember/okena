@@ -18,6 +18,7 @@ behaviour.
 - [`status-board.md`](status-board.md) — manual per-project / per-worktree statuses: status pill, sidebar groups, status lanes in the main area, the columns setting, the `okena status` CLI.
 - [`services.md`](services.md) — Docker Compose integration and port detection.
 - [`worktrees.md`](worktrees.md) — git worktree projects: create, close, parent linkage.
+- [`process-sweep.md`](process-sweep.md) — stopping leftover processes: on worktree removal and the daemon's orphan sweep, `okena processes orphans`.
 - [`remote.md`](remote.md) — remote control server: pairing, HTTP/WS API, TLS.
 - [`claude-remote.md`](claude-remote.md) — chat view of `claude` panes for web and mobile: prompts, dialogs, transcript.
 - [`mobile.md`](mobile.md) — React Native mobile client architecture (uniffi over `okena-mobile-ffi`).

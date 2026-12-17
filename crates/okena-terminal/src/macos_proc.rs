@@ -78,8 +78,26 @@ pub fn process_args(pid: u32) -> Option<Vec<std::ffi::OsString>> {
     args_from_procargs2(&procargs2(pid)?)
 }
 
+/// Full `argv` of `pid` like [`process_args`], reading into `buf` so a caller
+/// scanning every process does not allocate (and zero) a `KERN_ARGMAX`-sized
+/// buffer per pid.
+pub fn process_args_with(pid: u32, buf: &mut Vec<u8>) -> Option<Vec<std::ffi::OsString>> {
+    let size = procargs2_into(pid, buf)?;
+    args_from_procargs2(&buf[..size])
+}
+
 /// The raw `KERN_PROCARGS2` buffer of `pid`.
 fn procargs2(pid: u32) -> Option<Vec<u8>> {
+    let mut buf = Vec::new();
+    let size = procargs2_into(pid, &mut buf)?;
+    buf.truncate(size);
+    Some(buf)
+}
+
+/// Read `pid`'s `KERN_PROCARGS2` into `buf`, returning how many bytes are
+/// valid. `buf` keeps its full `KERN_ARGMAX` length for reuse, so later calls
+/// neither reallocate nor re-zero it.
+fn procargs2_into(pid: u32, buf: &mut Vec<u8>) -> Option<usize> {
     // Cached once read; a failed read is retried on the next call.
     static ARG_MAX: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     let arg_max = match ARG_MAX.get() {
@@ -89,7 +107,9 @@ fn procargs2(pid: u32) -> Option<Vec<u8>> {
             *ARG_MAX.get_or_init(|| read)
         }
     };
-    let mut buf = vec![0u8; arg_max];
+    if buf.len() < arg_max {
+        buf.resize(arg_max, 0);
+    }
     let mut size = buf.len();
     let mut mib = [libc::CTL_KERN, libc::KERN_PROCARGS2, pid as libc::c_int];
     // SAFETY: `buf` is writable for `size` bytes; the kernel writes at most that.
@@ -103,11 +123,7 @@ fn procargs2(pid: u32) -> Option<Vec<u8>> {
             0,
         )
     } == 0;
-    if !ok {
-        return None;
-    }
-    buf.truncate(size);
-    Some(buf)
+    ok.then_some(size)
 }
 
 /// The kernel's limit on a process's arguments (`KERN_ARGMAX`), the buffer
@@ -180,6 +196,93 @@ pub fn process_tree() -> HashMap<u32, Vec<u32>> {
 pub fn process_start_time(pid: u32) -> Option<(u64, u64)> {
     let info = pidinfo::<BSDInfo>(pid as i32, 0).ok()?;
     Some((info.pbi_start_tvsec, info.pbi_start_tvusec))
+}
+
+/// The BSD process-table fields the process sweep reads for every process.
+#[derive(Clone, Copy, Debug)]
+pub struct BsdProcessInfo {
+    pub ppid: u32,
+    pub pgid: u32,
+    pub uid: u32,
+    /// Start time, seconds since the Unix epoch.
+    pub start_secs: u64,
+    pub zombie: bool,
+    /// The process has a controlling terminal (`e_tdev` is not `NODEV`).
+    /// Measured: a job whose session leader exited reports none.
+    pub has_tty: bool,
+}
+
+/// One `proc_pidinfo(PROC_PIDTBSDINFO)` call, `None` when the process is gone
+/// or not inspectable.
+pub fn process_bsd_info(pid: u32) -> Option<BsdProcessInfo> {
+    let info = pidinfo::<BSDInfo>(pid as i32, 0).ok()?;
+    Some(BsdProcessInfo {
+        ppid: info.pbi_ppid,
+        pgid: info.pbi_pgid,
+        uid: info.pbi_uid,
+        start_secs: info.pbi_start_tvsec,
+        zombie: info.pbi_status == libc::SZOMB,
+        // `NODEV` is `(dev_t)-1`.
+        has_tty: info.e_tdev != u32::MAX,
+    })
+}
+
+/// A process's current working directory as the kernel reports it.
+///
+/// Measured on macOS (see `process_sweep`'s deleted-cwd test): after the
+/// directory is `rmdir`ed the kernel keeps reporting its last path, and the
+/// vnode's `vst_nlink` stays at its old value, so neither tells a deleted cwd
+/// apart. A rename is followed (the new path is reported). What does tell is the
+/// path: it no longer exists, or it now names another directory (different
+/// `dev`/`ino`).
+#[derive(Clone, Debug)]
+pub struct ProcessCwd {
+    /// The path the directory vnode was last reachable at.
+    pub path: PathBuf,
+    /// Device of the cwd vnode.
+    pub dev: u32,
+    /// Inode of the cwd vnode.
+    pub ino: u64,
+}
+
+/// Working directory of `pid` via `proc_pidinfo(PROC_PIDVNODEPATHINFO)`
+/// (`libproc`'s `pidcwd` is unimplemented on macOS). `None` for another user's
+/// process, a gone one, or an empty path.
+pub fn process_cwd(pid: u32) -> Option<ProcessCwd> {
+    // SAFETY: an all-zero `proc_vnodepathinfo` is a valid value of this plain
+    // C struct.
+    let mut info: libc::proc_vnodepathinfo = unsafe { std::mem::zeroed() };
+    let size = std::mem::size_of::<libc::proc_vnodepathinfo>() as libc::c_int;
+    // SAFETY: `info` is writable for `size` bytes; the kernel writes at most that.
+    let written = unsafe {
+        libc::proc_pidinfo(
+            pid as libc::c_int,
+            libc::PROC_PIDVNODEPATHINFO,
+            0,
+            (&mut info as *mut libc::proc_vnodepathinfo).cast(),
+            size,
+        )
+    };
+    if written != size {
+        return None;
+    }
+    let cdir = &info.pvi_cdir;
+    // SAFETY: `vip_path` is a `[[c_char; 32]; 32]`, i.e. 1024 contiguous bytes.
+    let raw: &[u8] = unsafe {
+        std::slice::from_raw_parts(
+            cdir.vip_path.as_ptr().cast::<u8>(),
+            std::mem::size_of_val(&cdir.vip_path),
+        )
+    };
+    let len = raw.iter().position(|&b| b == 0).unwrap_or(raw.len());
+    if len == 0 {
+        return None;
+    }
+    Some(ProcessCwd {
+        path: PathBuf::from(OsStr::from_bytes(&raw[..len])),
+        dev: cdir.vip_vi.vi_stat.vst_dev,
+        ino: cdir.vip_vi.vi_stat.vst_ino,
+    })
 }
 
 /// Whether the process is dead and waiting for its parent to reap it.

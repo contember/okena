@@ -38,6 +38,7 @@ pub mod daemon_config;
 pub mod git_poll;
 mod git_poll_schedule;
 pub mod observers;
+pub mod process_sweep;
 pub mod pty_loop;
 pub mod reactor;
 pub mod service_cx;

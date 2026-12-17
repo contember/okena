@@ -12,8 +12,120 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-/// Steady-state gap between docker status polls for one project.
+/// Gap between docker status polls for one project while any of its services
+/// runs (or starts/restarts), or an Okena mutation is in flight or settling.
 const DOCKER_POLL_INTERVAL: Duration = Duration::from_secs(5);
+
+/// Gap between polls while the last poll showed none of the project's
+/// services running. An Okena start/stop/restart wakes the poller at once, so
+/// only containers changed outside Okena wait this long to show up.
+const DOCKER_IDLE_POLL_INTERVAL: Duration = Duration::from_secs(60);
+
+/// Polls a new poller makes on the short cadence before it may go idle
+/// (about two minutes). A project's stack is often started by Okena itself
+/// right as the poller starts, through a hook (`on_project_open`,
+/// `after_worktree_create`: `docker compose up -d`) rather than the service
+/// panel, and its containers appear only after images are pulled and built.
+const DOCKER_STARTUP_POLLS: u32 = 24;
+
+/// How long after an Okena mutation finishes the poller stays on
+/// [`DOCKER_POLL_INTERVAL`], so a container that settles (or falls over)
+/// shortly after `compose up` / `stop` is seen promptly.
+const DOCKER_MUTATION_SETTLE: Duration = Duration::from_secs(30);
+
+/// What the poller knows when it picks the delay before its next poll.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct PollActivity {
+    /// The last poll left one of the project's compose services running,
+    /// starting or restarting.
+    any_service_active: bool,
+    /// An Okena start/stop/restart of one of the project's services is queued
+    /// or running.
+    mutation_in_flight: bool,
+    /// Time since the poller last saw an Okena mutation finish, if it did.
+    since_mutation_finished: Option<Duration>,
+    /// The last poll found the shared `docker ps` snapshot mid-refresh with
+    /// nothing cached (not a failure): retry on the short cadence.
+    snapshot_pending: bool,
+    /// Polls that failed in a row (0 after a success).
+    consecutive_failures: u32,
+    /// Polls made since the poller started.
+    polls_done: u32,
+}
+
+/// Delay before the next docker status poll:
+/// - after failures, back off 5 s → 10 s → 20 s → 40 s → 60 s (cap);
+/// - [`DOCKER_POLL_INTERVAL`] for the first [`DOCKER_STARTUP_POLLS`] polls,
+///   while a service is active, an Okena mutation is in flight or finished
+///   less than [`DOCKER_MUTATION_SETTLE`] ago, or the last poll found no
+///   snapshot yet;
+/// - [`DOCKER_IDLE_POLL_INTERVAL`] otherwise.
+fn next_poll_delay(activity: PollActivity) -> Duration {
+    if activity.consecutive_failures > 0 {
+        return Duration::from_secs(
+            (DOCKER_POLL_INTERVAL.as_secs() << activity.consecutive_failures.min(4)).min(60),
+        );
+    }
+    let settling = activity
+        .since_mutation_finished
+        .is_some_and(|since| since < DOCKER_MUTATION_SETTLE);
+    if activity.polls_done < DOCKER_STARTUP_POLLS
+        || activity.any_service_active
+        || activity.mutation_in_flight
+        || activity.snapshot_pending
+        || settling
+    {
+        DOCKER_POLL_INTERVAL
+    } else {
+        DOCKER_IDLE_POLL_INTERVAL
+    }
+}
+
+/// A running per-project status poller: its cancel flag and a doorbell that
+/// cuts its current wait short.
+pub(super) struct DockerPoller {
+    cancel: Arc<AtomicBool>,
+    wake: async_channel::Sender<()>,
+}
+
+impl DockerPoller {
+    /// Stop the poller; it exits at its next check, which this triggers.
+    pub(super) fn cancel(&self) {
+        self.cancel.store(true, Ordering::Relaxed);
+        self.wake();
+    }
+
+    /// Poll now instead of at the end of the current wait.
+    pub(super) fn wake(&self) {
+        let _ = self.wake.try_send(());
+    }
+
+    /// Whether the poller task has ended (it dropped its doorbell).
+    #[cfg(test)]
+    pub(super) fn has_exited(&self) -> bool {
+        self.wake.is_closed()
+    }
+}
+
+/// Whether any compose service of `project_id` from `compose_file` is running,
+/// starting or restarting.
+fn any_docker_service_active(
+    instances: &HashMap<(String, String), ServiceInstance>,
+    project_id: &str,
+    compose_file: &str,
+) -> bool {
+    instances.iter().any(|((pid, _), instance)| {
+        pid == project_id
+            && matches!(
+                &instance.kind,
+                ServiceKind::DockerCompose { compose_file: file } if file == compose_file
+            )
+            && matches!(
+                instance.status,
+                ServiceStatus::Running | ServiceStatus::Starting | ServiceStatus::Restarting
+            )
+    })
+}
 
 const DOCKER_DISCOVERY_RETRY_DELAYS: [Duration; 5] = [
     Duration::from_secs(5),
@@ -246,8 +358,8 @@ impl ServiceManager {
         cx: &mut impl ServiceCx,
     ) {
         // Stop existing poller
-        if let Some(cancel) = self.docker_pollers.remove(project_id) {
-            cancel.store(true, Ordering::Relaxed);
+        if let Some(poller) = self.docker_pollers.remove(project_id) {
+            poller.cancel();
         }
 
         // Remove old Docker instances
@@ -393,8 +505,18 @@ impl ServiceManager {
         });
     }
 
-    /// Start a background poller that updates Docker service statuses every 5s.
-    fn start_docker_status_poller(
+    /// Wake the project's docker status poller so it polls now: an Okena
+    /// mutation was queued or just finished.
+    pub(super) fn wake_docker_poller(&self, project_id: &str) {
+        if let Some(poller) = self.docker_pollers.get(project_id) {
+            poller.wake();
+        }
+    }
+
+    /// Start a background poller that updates Docker service statuses, every
+    /// 5 s while something runs and every 60 s while nothing does (see
+    /// [`next_poll_delay`]). [`Self::wake_docker_poller`] cuts a wait short.
+    pub(super) fn start_docker_status_poller(
         &mut self,
         project_id: &str,
         project_path: &str,
@@ -403,17 +525,24 @@ impl ServiceManager {
         cx: &mut impl ServiceCx,
     ) {
         // Cancel any existing poller for this project
-        if let Some(old_cancel) = self.docker_pollers.remove(project_id) {
-            old_cancel.store(true, Ordering::Relaxed);
+        if let Some(old) = self.docker_pollers.remove(project_id) {
+            old.cancel();
         }
 
         let cancel = Arc::new(AtomicBool::new(false));
-        self.docker_pollers
-            .insert(project_id.to_string(), cancel.clone());
+        let (wake_tx, wake_rx) = async_channel::bounded::<()>(1);
+        self.docker_pollers.insert(
+            project_id.to_string(),
+            DockerPoller {
+                cancel: cancel.clone(),
+                wake: wake_tx,
+            },
+        );
 
         let pid = project_id.to_string();
         let path = project_path.to_string();
         let file = compose_file.to_string();
+        let poll_status = self.docker_status_source.clone();
 
         cx.spawn_main(async move |this, cx| {
             // Small initial delay, spread across the poll window so N projects
@@ -422,7 +551,9 @@ impl ServiceManager {
             // project keeps its slot across restarts.
             cx.timer(Duration::from_secs(1) + poll_stagger(&pid)).await;
 
-            let mut consecutive_failures: u32 = 0;
+            let mut activity = PollActivity::default();
+            let mut last_completed_generation: Option<u64> = None;
+            let mut mutation_finished_at: Option<std::time::Instant> = None;
 
             loop {
                 if cancel.load(Ordering::Relaxed) {
@@ -454,23 +585,32 @@ impl ServiceManager {
                 let Some((protected_at_probe, completed_generation_at_probe)) = poll_fence else {
                     return;
                 };
+                if last_completed_generation
+                    .is_some_and(|seen| seen != completed_generation_at_probe)
+                {
+                    mutation_finished_at = Some(std::time::Instant::now());
+                }
+                last_completed_generation = Some(completed_generation_at_probe);
 
                 let path_clone = path.clone();
                 let file_clone = file.clone();
+                let poll_status = poll_status.clone();
                 let result = smol::unblock(move || {
                     okena_core::process::with_lane(okena_core::process::Lane::Poll, || {
-                        docker_compose::poll_status(&path_clone, &file_clone)
+                        poll_status(&path_clone, &file_clone)
                     })
                 })
                 .await;
+                activity.polls_done = activity.polls_done.saturating_add(1);
 
                 if cancel.load(Ordering::Relaxed) {
                     return;
                 }
 
+                activity.snapshot_pending = false;
                 match result {
                     Ok(statuses) => {
-                        consecutive_failures = 0;
+                        activity.consecutive_failures = 0;
                         let should_stop = this
                             .update(cx, |this, cx| {
                                 if !this.is_project_incarnation_current(&pid, &incarnation) {
@@ -500,24 +640,45 @@ impl ServiceManager {
                     }
                     // Another project's poller is fetching the shared snapshot
                     // and there is nothing cached yet. Not a docker failure —
-                    // keep the current statuses and retry on the normal cadence
+                    // keep the current statuses and retry on the short cadence
                     // rather than backing off.
-                    Err(crate::error::ServiceError::RefreshInFlight) => {}
+                    Err(crate::error::ServiceError::RefreshInFlight) => {
+                        activity.snapshot_pending = true;
+                    }
                     Err(e) => {
-                        consecutive_failures += 1;
+                        activity.consecutive_failures += 1;
                         log::warn!("Docker status poll failed for project {}: {}", pid, e);
                     }
                 }
 
-                // Back off on repeated failures: 5s → 10s → 20s → 40s → 60s (cap)
-                let delay = if consecutive_failures == 0 {
-                    DOCKER_POLL_INTERVAL
-                } else {
-                    Duration::from_secs(
-                        (DOCKER_POLL_INTERVAL.as_secs() << consecutive_failures.min(4)).min(60),
+                let Some((any_active, in_flight)) = this.update(cx, |this, _| {
+                    (
+                        any_docker_service_active(&this.instances, &pid, &file),
+                        this.docker_mutations
+                            .active_service_names(&pid)
+                            .next()
+                            .is_some(),
                     )
+                }) else {
+                    return;
                 };
-                cx.timer(delay).await;
+                activity.any_service_active = any_active;
+                activity.mutation_in_flight = in_flight;
+                activity.since_mutation_finished = mutation_finished_at.map(|at| at.elapsed());
+                let delay = next_poll_delay(activity);
+                // A wake-up (an Okena mutation queued or finished) ends the
+                // wait early; a closed channel means the poller was dropped.
+                let woken = smol::future::or(
+                    async {
+                        cx.timer(delay).await;
+                        true
+                    },
+                    async { wake_rx.recv().await.is_ok() },
+                )
+                .await;
+                if !woken {
+                    return;
+                }
             }
         });
     }
@@ -660,6 +821,103 @@ mod tests {
                 .detected_ports
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn poll_delay_is_short_while_active_and_long_while_idle() {
+        let starting = PollActivity::default();
+        assert_eq!(next_poll_delay(starting), DOCKER_POLL_INTERVAL);
+        let last_startup_poll = PollActivity {
+            polls_done: DOCKER_STARTUP_POLLS - 1,
+            ..starting
+        };
+        assert_eq!(next_poll_delay(last_startup_poll), DOCKER_POLL_INTERVAL);
+
+        let idle = PollActivity {
+            polls_done: DOCKER_STARTUP_POLLS,
+            ..starting
+        };
+        assert_eq!(next_poll_delay(idle), DOCKER_IDLE_POLL_INTERVAL);
+        assert_eq!(DOCKER_IDLE_POLL_INTERVAL, Duration::from_secs(60));
+
+        let running = PollActivity {
+            any_service_active: true,
+            ..idle
+        };
+        assert_eq!(next_poll_delay(running), DOCKER_POLL_INTERVAL);
+
+        let in_flight = PollActivity {
+            mutation_in_flight: true,
+            ..idle
+        };
+        assert_eq!(next_poll_delay(in_flight), DOCKER_POLL_INTERVAL);
+
+        let settling = PollActivity {
+            since_mutation_finished: Some(Duration::from_secs(10)),
+            ..idle
+        };
+        assert_eq!(next_poll_delay(settling), DOCKER_POLL_INTERVAL);
+
+        let settled = PollActivity {
+            since_mutation_finished: Some(DOCKER_MUTATION_SETTLE),
+            ..idle
+        };
+        assert_eq!(next_poll_delay(settled), DOCKER_IDLE_POLL_INTERVAL);
+
+        let pending = PollActivity {
+            snapshot_pending: true,
+            ..idle
+        };
+        assert_eq!(next_poll_delay(pending), DOCKER_POLL_INTERVAL);
+    }
+
+    #[test]
+    fn poll_delay_backs_off_on_failures_whatever_the_activity() {
+        let expected = [10, 20, 40, 60, 60, 60];
+        for (failures, secs) in (1..=6).zip(expected) {
+            for any_service_active in [false, true] {
+                let activity = PollActivity {
+                    any_service_active,
+                    consecutive_failures: failures,
+                    ..PollActivity::default()
+                };
+                assert_eq!(
+                    next_poll_delay(activity),
+                    Duration::from_secs(secs),
+                    "{failures} failures"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn only_running_starting_or_restarting_services_count_as_active() {
+        let key = ("project".to_string(), "web".to_string());
+        for (status, active) in [
+            (ServiceStatus::Running, true),
+            (ServiceStatus::Starting, true),
+            (ServiceStatus::Restarting, true),
+            (ServiceStatus::Stopped, false),
+            (ServiceStatus::Crashed { exit_code: Some(1) }, false),
+        ] {
+            let instances =
+                HashMap::from([(key.clone(), docker_instance(status.clone(), Vec::new()))]);
+            assert_eq!(
+                any_docker_service_active(&instances, "project", "compose.yml"),
+                active,
+                "{status:?}"
+            );
+            assert!(!any_docker_service_active(
+                &instances,
+                "other",
+                "compose.yml"
+            ));
+            assert!(!any_docker_service_active(
+                &instances,
+                "project",
+                "other.yml"
+            ));
+        }
     }
 
     #[test]
