@@ -552,10 +552,9 @@ fn ensure_token() -> Result<String, String> {
         return register::register_replacing(None);
     };
     let server = discover_server()?;
-    let cached = config.token.clone();
     match cached_token(&path, &server, config, unix_now()) {
-        Some(token) => Ok(token),
-        None => register::register_replacing(Some(&cached)),
+        Ok(token) => Ok(token),
+        Err(rejected) => register::register_replacing(rejected.as_deref()),
     }
 }
 
@@ -582,8 +581,9 @@ fn register_once(
     }
 }
 
-/// The token to use from `config`, read from `path`, refreshing it when due;
-/// `None` when the server rejected it or `path` vanished.
+/// The token to use from `config`, read from `path`, refreshing it when due.
+/// Fails with the token the server rejected, or `None` when `path` vanished;
+/// that may be a token another command stored, not the one in `config`.
 ///
 /// Concurrent commands find a token due at the same moment, and each refresh
 /// adds one to the server's bounded store. So the refresh runs under an
@@ -594,21 +594,21 @@ fn cached_token(
     server: &DiscoveredServer,
     config: CliConfig,
     now: u64,
-) -> Option<String> {
+) -> Result<String, Option<String>> {
     let (_lock, config) = if !server.uses_unix_socket() && refresh_due(&config, now) {
         let lock = lock_cli_config(path)
             .inspect_err(|error| {
                 eprintln!("Warning: refreshing the CLI token without the cli.json lock: {error}");
             })
             .ok();
-        (lock, load_cli_config_from(path)?)
+        (lock, load_cli_config_from(path).ok_or(None)?)
     } else {
         (None, config)
     };
     // A token another command refreshed meanwhile is validated in parallel.
     let _lock = _lock.filter(|_| refresh_due(&config, now));
     match check_cli_token(server, &config, now) {
-        CliTokenStatus::Keep => Some(config.token),
+        CliTokenStatus::Keep => Ok(config.token),
         CliTokenStatus::Refreshed(token) => {
             // The cached token stays valid until its own expiry, so a failed
             // save only means the next command refreshes again.
@@ -622,9 +622,9 @@ fn cached_token(
             ) {
                 eprintln!("Warning: could not save the refreshed CLI token: {error}");
             }
-            Some(token)
+            Ok(token)
         }
-        CliTokenStatus::Rejected => None,
+        CliTokenStatus::Rejected => Err(Some(config.token)),
     }
 }
 
@@ -637,6 +637,9 @@ const REFRESH_LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(10
 /// token in `config_path`. A separate file, because `cli.json` is replaced by
 /// rename.
 fn lock_cli_config(config_path: &Path) -> std::io::Result<std::fs::File> {
+    if let Some(parent) = config_path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
     let mut options = std::fs::OpenOptions::new();
     options.create(true).read(true).write(true).truncate(false);
     #[cfg(unix)]
@@ -1164,7 +1167,7 @@ mod token_tests {
             })
             .collect();
         for command in commands {
-            assert_eq!(command.join().unwrap().as_deref(), Some("new-token"));
+            assert_eq!(command.join().unwrap().as_deref(), Ok("new-token"));
         }
 
         let heads = requests.join().unwrap();
@@ -1185,6 +1188,37 @@ mod token_tests {
     }
 
     #[test]
+    fn a_rejected_token_stored_meanwhile_is_the_one_replaced() {
+        let dir = std::env::temp_dir().join(format!(
+            "okena-cli-rejected-reread-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("cli.json");
+        // This command read a due token; another one stored a fresh one since.
+        let stored = CliConfig {
+            token: "stored-token".to_string(),
+            token_id: None,
+            registered_at: NOW - RECENT,
+        };
+        save_cli_config_to(&path, &stored).unwrap();
+        let (port, request) = serve_once("401 Unauthorized", r#"{"error":"invalid"}"#);
+
+        let rejected = cached_token(&path, &server(port), config(OLD), NOW).unwrap_err();
+        assert_eq!(rejected.as_deref(), Some("stored-token"));
+        let head = request.join().unwrap();
+        assert!(
+            head.contains("authorization: bearer stored-token"),
+            "{head}"
+        );
+
+        let registered = register_once(&path, rejected.as_deref(), || Ok("new".to_string()));
+        assert_eq!(registered.as_deref(), Ok("new"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn concurrent_commands_register_once_after_a_401() {
         const COMMANDS: usize = 4;
         struct RemoveOnDrop(PathBuf);
@@ -1201,7 +1235,6 @@ mod token_tests {
                 std::thread::current().id()
             )));
             let _ = std::fs::remove_dir_all(&dir.0);
-            std::fs::create_dir_all(&dir.0).unwrap();
             let path = dir.0.join("cli.json");
             if rejected.is_some() {
                 save_cli_config_to(&path, &config(RECENT)).unwrap();
