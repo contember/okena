@@ -121,6 +121,10 @@ For terminals running `claude` with Claude Remote on (Settings → Terminal).
   `status lanes on|off [project]` stacks the family's columns by status in a
   desktop window, `status lanes on|off --overview` does it for the overview.
 - Services: `okena services [project]`, `okena service start|stop|restart <name> [project]`
+- Orphaned processes (deleted cwd under a project's or worktree's parent dir, 60 s+ old,
+  never agents/Okena/Docker/browsers): `okena processes orphans` lists them
+  (`pid<TAB>name<TAB>cwd<TAB>argv`), `--kill` stops them (SIGTERM, SIGKILL after 3 s),
+  `--json` for the raw reply. `worktree rm` already stops what runs inside the checkout.
 - Settings: `okena settings show [key] | schema | set <key> <value>` (dotted keys, e.g. `sidebar.width`).
 - Theme: `okena theme list | show [id] | set <id> | save <id> <json>`. To recolor
   ("make it lighter"): `theme show` the active theme, edit the colors, pipe the

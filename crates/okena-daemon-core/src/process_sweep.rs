@@ -1,0 +1,289 @@
+//! Periodic sweep of orphaned processes whose working directory was deleted.
+//!
+//! Removing a worktree stops what still runs inside it
+//! (`WorktreeRemovalPlan::kill_leftover_processes`), but a checkout deleted
+//! outside Okena (`rm -rf`, `git worktree remove` in a shell), or a process
+//! that escaped that kill, keeps running with a deleted cwd: dev servers,
+//! Storybooks and watchers that hold gigabytes for nothing.
+//!
+//! A process is killed only when all of these hold (pure rules in
+//! `okena_terminal::process_sweep::select_orphans`):
+//! - it is not protected (agents, Okena, Docker, browsers, …, see
+//!   `PROTECTED_PROCESS_NAMES`);
+//! - its cwd was deleted: a cwd that still exists never qualifies;
+//! - that cwd lay under a development root: the parent directory of every
+//!   tracked project and worktree checkout, and every checkout (plus its
+//!   parent) removed during this daemon's life;
+//! - it is at least 60 s old.
+//!
+//! Its descendants and process group go with it. Settings:
+//! `process_sweep.enabled` / `process_sweep.interval_secs`, read every pass.
+
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use okena_hooks::HookMonitor;
+use okena_state::Toast;
+use okena_terminal::process_sweep::{
+    self, KillOptions, KilledProcess, ORPHAN_MIN_AGE, ProcessEntry,
+};
+use okena_workspace::persistence::{AppSettings, worktree_checkout_path};
+use okena_workspace::state::Workspace;
+use parking_lot::Mutex;
+
+/// How often the loop re-reads the settings while waiting for the next pass,
+/// so a shortened interval or a re-enabled sweep applies within this delay.
+const SETTINGS_POLL: Duration = Duration::from_secs(30);
+
+/// Result of one pass, also the reply to `ActionRequest::SweepProcesses`.
+#[derive(Clone, Debug, Default)]
+pub struct SweepReport {
+    pub dry_run: bool,
+    pub dev_roots: Vec<PathBuf>,
+    /// Processes the rules select (all of them, also in a killing pass).
+    pub candidates: Vec<ProcessEntry>,
+    /// What happened to each candidate; empty in a dry run.
+    pub killed: Vec<KilledProcess>,
+}
+
+impl SweepReport {
+    /// The action reply: `{dry_run, dev_roots, candidates, killed}`.
+    pub fn to_json(&self) -> serde_json::Value {
+        serde_json::json!({
+            "dry_run": self.dry_run,
+            "dev_roots": self.dev_roots,
+            "candidates": self.candidates,
+            "killed": self.killed,
+        })
+    }
+
+    fn stopped(&self) -> impl Iterator<Item = &KilledProcess> {
+        self.killed.iter().filter(|k| k.was_stopped())
+    }
+}
+
+pub async fn run_process_sweep(
+    workspace: Arc<Mutex<Workspace>>,
+    settings: Arc<Mutex<AppSettings>>,
+    hook_monitor: Option<HookMonitor>,
+) {
+    let mut last_pass = Instant::now();
+    loop {
+        tokio::time::sleep(SETTINGS_POLL).await;
+        let config = settings.lock().process_sweep.clone();
+        if !config.enabled {
+            continue;
+        }
+        if last_pass.elapsed() < Duration::from_secs(u64::from(config.interval_secs)) {
+            continue;
+        }
+        last_pass = Instant::now();
+        if let Err(error) = sweep(&workspace, hook_monitor.as_ref(), false).await {
+            log::warn!("[process-sweep] pass failed: {error}");
+        }
+    }
+}
+
+/// Run one pass now. `dry_run` only lists the candidates.
+pub async fn sweep(
+    workspace: &Arc<Mutex<Workspace>>,
+    hook_monitor: Option<&HookMonitor>,
+    dry_run: bool,
+) -> Result<SweepReport, String> {
+    let tracked = tracked_paths(&workspace.lock());
+    let roots = dev_roots(
+        &tracked,
+        &process_sweep::removed_roots(),
+        process_sweep::home_dir().as_deref(),
+    );
+    let report = tokio::task::spawn_blocking(move || sweep_blocking(roots, dry_run))
+        .await
+        .map_err(|error| format!("process sweep task failed: {error}"))??;
+
+    let stopped: Vec<&KilledProcess> = report.stopped().collect();
+    if !stopped.is_empty()
+        && let Some(monitor) = hook_monitor
+    {
+        monitor.push_toast(Toast::info(toast_message(&stopped)));
+    }
+    Ok(report)
+}
+
+/// Snapshot, select and (unless `dry_run`) kill, on a blocking thread.
+fn sweep_blocking(raw_roots: Vec<PathBuf>, dry_run: bool) -> Result<SweepReport, String> {
+    let mut seen = HashSet::new();
+    let dev_roots: Vec<PathBuf> = raw_roots
+        .iter()
+        .flat_map(|root| process_sweep::resolve_root_aliases(root))
+        .filter(|root| seen.insert(root.clone()))
+        .collect();
+    let snapshot = process_sweep::snapshot()?;
+    let candidates = process_sweep::select_orphans(
+        &snapshot,
+        &dev_roots,
+        process_sweep::now_epoch_secs(),
+        ORPHAN_MIN_AGE,
+    );
+    let killed = if dry_run || candidates.is_empty() {
+        Vec::new()
+    } else {
+        process_sweep::kill_processes(&candidates, KillOptions::default())
+    };
+    for process in &killed {
+        let cwd = process
+            .cwd
+            .as_deref()
+            .map(|cwd| cwd.display().to_string())
+            .unwrap_or_default();
+        if process.was_stopped() {
+            log::info!(
+                "[process-sweep] stopped orphan pid {} ({}, {:?}) in deleted {cwd}: {}",
+                process.pid,
+                process.name,
+                process.outcome,
+                process.args
+            );
+        } else if process.outcome == process_sweep::KillOutcome::Survived {
+            log::warn!(
+                "[process-sweep] orphan pid {} ({}) in deleted {cwd} survived SIGKILL",
+                process.pid,
+                process.name
+            );
+        }
+    }
+    Ok(SweepReport {
+        dry_run,
+        dev_roots,
+        candidates,
+        killed,
+    })
+}
+
+/// Every tracked project path and worktree checkout path.
+fn tracked_paths(workspace: &Workspace) -> Vec<PathBuf> {
+    let mut paths = Vec::new();
+    for project in &workspace.data().projects {
+        paths.push(PathBuf::from(&project.path));
+        if project.worktree_info.is_some() {
+            paths.push(worktree_checkout_path(project).to_path_buf());
+        }
+    }
+    paths
+}
+
+/// Development roots: the parent of every tracked path, and every removed
+/// checkout with its parent. Roots too broad to sweep (`/`, `$HOME` and its
+/// ancestors) are dropped, as are relative paths.
+fn dev_roots(tracked: &[PathBuf], removed: &[PathBuf], home: Option<&Path>) -> Vec<PathBuf> {
+    let parents = tracked.iter().filter_map(|path| path.parent());
+    let removed = removed
+        .iter()
+        .flat_map(|path| std::iter::once(path.as_path()).chain(path.parent()));
+    let mut seen = HashSet::new();
+    parents
+        .chain(removed)
+        .filter(|root| root.is_absolute())
+        .filter(|root| !process_sweep::is_too_broad_root(root, home))
+        .map(Path::to_path_buf)
+        .filter(|root| seen.insert(root.clone()))
+        .collect()
+}
+
+fn toast_message(stopped: &[&KilledProcess]) -> String {
+    let mut names: Vec<&str> = stopped.iter().map(|p| p.name.as_str()).collect();
+    names.sort_unstable();
+    names.dedup();
+    let shown = names.iter().take(4).copied().collect::<Vec<_>>().join(", ");
+    let more = if names.len() > 4 { ", …" } else { "" };
+    let count = stopped.len();
+    let noun = if count == 1 { "process" } else { "processes" };
+    format!("Stopped {count} orphaned {noun} in deleted directories ({shown}{more})")
+}
+
+/// Run `ActionRequest::SweepProcesses` and render the reply.
+pub async fn sweep_action(
+    workspace: &Arc<Mutex<Workspace>>,
+    hook_monitor: Option<&HookMonitor>,
+    dry_run: bool,
+) -> okena_core::api::CommandResult {
+    use okena_core::api::CommandResult;
+    match sweep(workspace, hook_monitor, dry_run).await {
+        Ok(report) => CommandResult::Ok(Some(report.to_json())),
+        Err(error) => CommandResult::Err(error),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn paths(list: &[&str]) -> Vec<PathBuf> {
+        list.iter().map(PathBuf::from).collect()
+    }
+
+    #[test]
+    fn dev_roots_are_parents_plus_removed_checkouts() {
+        let roots = dev_roots(
+            &paths(&[
+                "/Users/u/code/app",
+                "/Users/u/code/app-wt/feature",
+                "/Users/u/code/app-wt/other",
+                "/Users/u/code/app-wt/mono/packages/web",
+            ]),
+            &paths(&["/Users/u/old/app-wt/gone"]),
+            Some(Path::new("/Users/u")),
+        );
+        assert_eq!(
+            roots,
+            paths(&[
+                "/Users/u/code",
+                "/Users/u/code/app-wt",
+                "/Users/u/code/app-wt/mono/packages",
+                "/Users/u/old/app-wt/gone",
+                "/Users/u/old/app-wt",
+            ])
+        );
+    }
+
+    #[test]
+    fn dev_roots_drop_home_root_and_relative_paths() {
+        let roots = dev_roots(
+            &paths(&["/Users/u/project", "/Users/u", "/top", "relative/x"]),
+            &paths(&["/Users/u"]),
+            Some(Path::new("/Users/u")),
+        );
+        assert!(roots.is_empty(), "{roots:?}");
+    }
+
+    fn killed(name: &str) -> KilledProcess {
+        KilledProcess {
+            pid: 1234,
+            name: name.to_string(),
+            args: name.to_string(),
+            cwd: None,
+            outcome: process_sweep::KillOutcome::Terminated,
+        }
+    }
+
+    #[test]
+    fn toast_names_distinct_processes() {
+        let list = [killed("node"), killed("node"), killed("workerd")];
+        let refs: Vec<&KilledProcess> = list.iter().collect();
+        assert_eq!(
+            toast_message(&refs),
+            "Stopped 3 orphaned processes in deleted directories (node, workerd)"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn dry_run_lists_without_killing() {
+        let workspace = Arc::new(Mutex::new(Workspace::new(
+            crate::test_support::empty_workspace_data(),
+        )));
+        let report = sweep(&workspace, None, true).await.unwrap();
+        assert!(report.dry_run);
+        assert!(report.killed.is_empty());
+    }
+}

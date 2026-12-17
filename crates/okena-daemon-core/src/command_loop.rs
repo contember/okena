@@ -3182,6 +3182,16 @@ pub async fn daemon_command_loop(
                         CommandResult::Err("command palette unavailable in daemon mode".to_string())
                     }
 
+                    // ── Processes ────────────────────────────────────────────────
+                    ActionRequest::SweepProcesses { dry_run } => {
+                        crate::process_sweep::sweep_action(
+                            &workspace,
+                            hook_monitor.as_ref(),
+                            dry_run,
+                        )
+                        .await
+                    }
+
                     // Session parsing, migration, and worktree validation touch
                     // disk and Git. Keep both the workspace lock and LocalSet
                     // reactor free until the prepared data is ready to swap.

@@ -360,6 +360,15 @@ Controls default behavior when creating and closing git worktrees:
 | `worktree.auto_track_ignore` | string[] | `[".claude/worktrees/agent-*"]` | Globs that discovery leaves alone, over the checkout path relative to the repository root |
 | `worktree.show_hidden_when_focused` | bool | `false` | Clicking a project also shows its worktrees hidden with the eye toggle. Off: the zoom shows only the visible ones. See [worktrees](worktrees.md#sidebar-integration) |
 
+#### Process Sweep
+
+The daemon's periodic sweep of orphaned processes whose working directory was deleted. See [process sweep](process-sweep.md):
+
+| Key | Type | Default | Description |
+|-----|------|---------|-------------|
+| `process_sweep.enabled` | bool | `true` | Run the orphan sweep. Worktree removal stops leftover processes either way |
+| `process_sweep.interval_secs` | u32 | `300` | Seconds between passes, clamped to 60–3600. Read every 30 s |
+
 ---
 
 ## keybindings.json

@@ -172,6 +172,14 @@ kept and the error says its processes "could not be verified as stopped": the
 close dialog shows it as a toast, and `okena worktree rm` exits 75. Retry after
 a few seconds.
 
+Processes that escaped the terminals (a dev server a hook started with
+`& disown`) are stopped next: after the close hooks and before Git touches the
+checkout, every unprotected process whose working directory is inside the
+checkout gets `SIGTERM`, then `SIGKILL` after 3 s, with its descendants and
+process group. Agents, Okena, Docker and browsers are never touched, and a
+failure here does not block the removal. See
+[process sweep](process-sweep.md#worktree-removal).
+
 ## Monorepo Support
 
 Okena handles monorepos where the project directory is a subdirectory of the git repository root. When creating a worktree from a monorepo project:

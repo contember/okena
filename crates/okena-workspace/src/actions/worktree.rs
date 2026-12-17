@@ -9,6 +9,7 @@ use crate::hooks;
 use crate::persistence::HooksConfig;
 use crate::state::{LayoutNode, PendingWorktreeClose, ProjectData, WindowId, Workspace};
 use okena_core::theme::FolderColor;
+use okena_terminal::process_sweep;
 use std::collections::{HashMap, HashSet};
 
 /// A linked worktree found on disk, placed under the parent project it will
@@ -184,7 +185,12 @@ impl WorktreeRemovalPlan {
         }
     }
 
+    /// Delete the checkout through Git (or outright for an orphan). Stops the
+    /// processes still running inside it first ([`Self::kill_leftover_processes`]),
+    /// after re-checking the dirty refusal so a refused removal costs nothing.
     pub fn remove(&self, force: bool) -> Result<(), String> {
+        self.preflight_remove(force)?;
+        self.kill_leftover_processes();
         match &self.target {
             WorktreeRemovalTarget::Linked(verified) => okena_git::remove_worktree(verified, force),
             WorktreeRemovalTarget::Orphaned(orphaned) => {
@@ -194,13 +200,63 @@ impl WorktreeRemovalPlan {
         .map_err(|error| error.to_string())
     }
 
+    /// Quarantine-rename and delete the checkout. Stops the processes still
+    /// running inside it first, while it still has its own path: after the
+    /// rename their cwd follows the checkout to `.okena-removing-<uuid>`.
     pub fn remove_fast(&self) -> okena_git::GitResult<()> {
+        self.kill_leftover_processes();
         match &self.target {
             WorktreeRemovalTarget::Linked(verified) => okena_git::remove_worktree_fast(verified),
             WorktreeRemovalTarget::Orphaned(orphaned) => {
                 okena_git::remove_orphaned_worktree(orphaned)
             }
         }
+    }
+
+    /// Stop every process still running inside the checkout: dev servers a
+    /// hook detached (`& disown`, reparented to launchd/init) escape Okena's
+    /// terminal teardown, which walks process trees. Every removal route calls
+    /// this after its terminal teardown and close hooks, on a blocking thread,
+    /// before Git touches the checkout. Never fails the removal: an inspection
+    /// error is logged and removal goes on. Also records the checkout for the
+    /// daemon's orphan sweep (`process_sweep::removed_roots`).
+    pub fn kill_leftover_processes(&self) -> Vec<process_sweep::KilledProcess> {
+        let root = &self.worktree_path;
+        process_sweep::remember_removed_root(root);
+        let killed = match process_sweep::kill_processes_under(
+            root,
+            process_sweep::KillOptions::default(),
+        ) {
+            Ok(killed) => killed,
+            Err(error) => {
+                log::warn!(
+                    "[process-sweep] could not stop processes inside worktree {}: {error}",
+                    root.display()
+                );
+                return Vec::new();
+            }
+        };
+        for process in &killed {
+            if process.outcome == process_sweep::KillOutcome::Survived {
+                log::warn!(
+                    "[process-sweep] worktree {}: pid {} ({}) survived SIGKILL: {}",
+                    root.display(),
+                    process.pid,
+                    process.name,
+                    process.args
+                );
+            } else if process.was_stopped() {
+                log::info!(
+                    "[process-sweep] worktree {}: stopped pid {} ({}, {:?}): {}",
+                    root.display(),
+                    process.pid,
+                    process.name,
+                    process.outcome,
+                    process.args
+                );
+            }
+        }
+        killed
     }
 
     /// Run the dirty-close safety hook before the checkout disappears.

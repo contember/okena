@@ -10,6 +10,7 @@ pub mod macos_proc;
 /// Memory limits: each pane in its own systemd user scope (Linux).
 pub mod pane_scope;
 pub mod process;
+pub mod process_sweep;
 pub mod pty_manager;
 mod pty_write_queue;
 pub mod session_backend;

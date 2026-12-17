@@ -3261,6 +3261,89 @@ mod gpui_tests {
         (fixture, main_repo, worktree, data)
     }
 
+    #[cfg(unix)]
+    fn spawn_sleep_in(dir: &Path) -> std::process::Child {
+        let child = std::process::Command::new("sleep")
+            .arg("30")
+            .current_dir(dir)
+            .spawn()
+            .expect("spawn sleep");
+        // Let exec finish so the process reports its own name and cwd.
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        child
+    }
+
+    #[cfg(unix)]
+    #[gpui::test]
+    fn removal_stops_processes_left_inside_the_checkout(cx: &mut gpui::TestAppContext) {
+        let (fixture, main_repo, worktree, data) = worktree_fixture("removal-kills-leftovers");
+        let nested = worktree.join("apps");
+        std::fs::create_dir_all(&nested).unwrap();
+        let mut inside = spawn_sleep_in(&nested);
+        let mut outside = spawn_sleep_in(&main_repo);
+        let workspace = cx.new(|_| Workspace::new(data));
+
+        let result = workspace.update(cx, |ws, cx| {
+            ws.remove_worktree_project(
+                &mut FocusManager::new(),
+                "wt1",
+                true,
+                &HooksConfig::default(),
+                cx,
+            )
+        });
+
+        assert!(result.is_ok(), "{result:?}");
+        assert!(!worktree.exists());
+        assert!(
+            inside.try_wait().unwrap().is_some(),
+            "leftover sleep still runs"
+        );
+        assert!(
+            outside.try_wait().unwrap().is_none(),
+            "sleep outside was stopped"
+        );
+        outside.kill().unwrap();
+        outside.wait().unwrap();
+        let _ = std::fs::remove_dir_all(&fixture);
+    }
+
+    #[cfg(unix)]
+    #[gpui::test]
+    fn a_refused_removal_stops_nothing(cx: &mut gpui::TestAppContext) {
+        let (fixture, main_repo, worktree, data) = worktree_fixture("refused-removal-keeps");
+        std::fs::write(worktree.join("dirty.txt"), "uncommitted\n").unwrap();
+        let mut inside = spawn_sleep_in(&worktree);
+        let workspace = cx.new(|_| Workspace::new(data));
+
+        let result = workspace.update(cx, |ws, cx| {
+            ws.remove_worktree_project(
+                &mut FocusManager::new(),
+                "wt1",
+                false,
+                &HooksConfig::default(),
+                cx,
+            )
+        });
+
+        assert!(result.is_err(), "a dirty checkout needs force");
+        assert!(
+            inside.try_wait().unwrap().is_none(),
+            "refused removal stopped a process"
+        );
+        inside.kill().unwrap();
+        inside.wait().unwrap();
+        git(&[
+            "-C",
+            path_str(&main_repo),
+            "worktree",
+            "remove",
+            "--force",
+            path_str(&worktree),
+        ]);
+        let _ = std::fs::remove_dir_all(&fixture);
+    }
+
     /// Orphan the checkout the way a blanket `git worktree prune` does: drop the
     /// main repo's metadata entry and leave the directory with a dangling `.git`.
     fn prune_worktree_metadata(main_repo: &Path) {

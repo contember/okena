@@ -586,11 +586,11 @@ fn verify_session_kill(
 
 #[cfg(unix)]
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
-struct TrackedProcess {
-    pid: i32,
+pub(crate) struct TrackedProcess {
+    pub(crate) pid: i32,
     /// Platform process-birth marker. Revalidating this before every signal
     /// prevents a recycled PID from targeting an unrelated process.
-    start_marker: Option<u128>,
+    pub(crate) start_marker: Option<u128>,
 }
 
 #[cfg(unix)]
@@ -608,7 +608,7 @@ fn raw_process_is_alive(pid: i32) -> bool {
 }
 
 #[cfg(target_os = "macos")]
-fn process_start_marker(pid: i32) -> Option<u128> {
+pub(crate) fn process_start_marker(pid: i32) -> Option<u128> {
     let (seconds, micros) = crate::macos_proc::process_start_time(pid as u32)?;
     Some(((seconds as u128) << 64) | micros as u128)
 }
@@ -633,12 +633,12 @@ fn linux_process_stat(pid: i32) -> Option<(i32, i32, u8, u64)> {
 }
 
 #[cfg(target_os = "linux")]
-fn process_start_marker(pid: i32) -> Option<u128> {
+pub(crate) fn process_start_marker(pid: i32) -> Option<u128> {
     linux_process_stat(pid).map(|(_, _, _, start_ticks)| start_ticks as u128)
 }
 
 #[cfg(all(unix, not(target_os = "linux"), not(target_os = "macos")))]
-fn process_start_marker(_pid: i32) -> Option<u128> {
+pub(crate) fn process_start_marker(_pid: i32) -> Option<u128> {
     None
 }
 
@@ -650,7 +650,7 @@ fn tracked_process(pid: i32) -> Option<TrackedProcess> {
 }
 
 #[cfg(target_os = "linux")]
-fn same_process_is_alive(process: TrackedProcess) -> bool {
+pub(crate) fn same_process_is_alive(process: TrackedProcess) -> bool {
     let Some((_, _, state, start_ticks)) = linux_process_stat(process.pid) else {
         return false;
     };
@@ -661,7 +661,7 @@ fn same_process_is_alive(process: TrackedProcess) -> bool {
 }
 
 #[cfg(target_os = "macos")]
-fn same_process_is_alive(process: TrackedProcess) -> bool {
+pub(crate) fn same_process_is_alive(process: TrackedProcess) -> bool {
     !crate::macos_proc::process_is_zombie(process.pid as u32)
         && process
             .start_marker
@@ -669,7 +669,7 @@ fn same_process_is_alive(process: TrackedProcess) -> bool {
 }
 
 #[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
-fn same_process_is_alive(process: TrackedProcess) -> bool {
+pub(crate) fn same_process_is_alive(process: TrackedProcess) -> bool {
     match process.start_marker {
         Some(marker) => process_start_marker(process.pid) == Some(marker),
         None => raw_process_is_alive(process.pid),
