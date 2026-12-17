@@ -668,10 +668,17 @@ impl ServiceManager {
                 let delay = next_poll_delay(activity);
                 // A wake-up (an Okena mutation queued or finished) ends the
                 // wait early; a closed channel means the poller was dropped.
-                smol::future::or(cx.timer(delay), async {
-                    let _ = wake_rx.recv().await;
-                })
+                let woken = smol::future::or(
+                    async {
+                        cx.timer(delay).await;
+                        true
+                    },
+                    async { wake_rx.recv().await.is_ok() },
+                )
                 .await;
+                if !woken {
+                    return;
+                }
             }
         });
     }

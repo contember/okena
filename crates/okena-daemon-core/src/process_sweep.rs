@@ -124,10 +124,20 @@ fn sweep_blocking(
     protected: &ProtectedNames,
     dry_run: bool,
 ) -> Result<SweepReport, String> {
+    let home = process_sweep::home_dir();
+    let canonical_home = home.as_deref().and_then(|h| std::fs::canonicalize(h).ok());
+    let too_broad = |alias: &Path| {
+        process_sweep::is_too_broad_root(alias, home.as_deref())
+            || process_sweep::is_too_broad_root(alias, canonical_home.as_deref())
+    };
     let mut seen = HashSet::new();
+    // Checked again after resolving: a project symlinked to `/` or the home
+    // directory passes the check on its spelled path.
     let dev_roots: Vec<PathBuf> = raw_roots
         .iter()
-        .flat_map(|root| process_sweep::resolve_root_aliases(root))
+        .map(|root| process_sweep::resolve_root_aliases(root))
+        .filter(|aliases| !aliases.iter().any(|alias| too_broad(alias)))
+        .flatten()
         .filter(|root| seen.insert(root.clone()))
         .collect();
     let snapshot = process_sweep::snapshot()?;
@@ -203,11 +213,29 @@ fn tracked_paths(workspace: &Workspace) -> TrackedPaths {
 /// about. Roots too broad to sweep (`/`, `$HOME` and its ancestors) are
 /// dropped, as are relative paths.
 fn dev_roots(tracked: &TrackedPaths, removed: &[PathBuf], home: Option<&Path>) -> Vec<PathBuf> {
-    let projects = tracked.projects.iter().map(PathBuf::as_path);
-    let containers = tracked.checkouts.iter().filter_map(|path| path.parent());
-    let removed = removed
+    // A custom template such as `../{repo}-{branch}` puts checkouts next to
+    // their plain project, so their container would be that project's parent.
+    let plain_parents: HashSet<&Path> = tracked
+        .projects
         .iter()
-        .flat_map(|path| std::iter::once(path.as_path()).chain(path.parent()));
+        .filter(|project| {
+            !tracked
+                .checkouts
+                .iter()
+                .any(|checkout| project.starts_with(checkout))
+        })
+        .filter_map(|project| project.parent())
+        .collect();
+    let not_plain_parent = |path: &&Path| !plain_parents.contains(path);
+    let projects = tracked.projects.iter().map(PathBuf::as_path);
+    let containers = tracked
+        .checkouts
+        .iter()
+        .filter_map(|path| path.parent())
+        .filter(not_plain_parent);
+    let removed = removed.iter().flat_map(|path| {
+        std::iter::once(path.as_path()).chain(path.parent().filter(not_plain_parent))
+    });
     let mut seen = HashSet::new();
     projects
         .chain(containers)
@@ -280,6 +308,26 @@ mod tests {
         assert!(
             !roots.contains(&PathBuf::from("/Users/u/code")),
             "a plain project's parent is not a root"
+        );
+    }
+
+    #[test]
+    fn a_sibling_worktree_template_does_not_make_the_projects_parent_a_root() {
+        let roots = dev_roots(
+            &TrackedPaths {
+                projects: paths(&["/Users/u/code/app", "/Users/u/code/app-feature"]),
+                checkouts: paths(&["/Users/u/code/app-feature"]),
+            },
+            &paths(&["/Users/u/code/app-gone"]),
+            Some(Path::new("/Users/u")),
+        );
+        assert_eq!(
+            roots,
+            paths(&[
+                "/Users/u/code/app",
+                "/Users/u/code/app-feature",
+                "/Users/u/code/app-gone",
+            ])
         );
     }
 

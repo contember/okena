@@ -202,7 +202,9 @@ impl WorktreeRemovalPlan {
                 okena_git::remove_orphaned_worktree(orphaned)
             }
         }
-        .map_err(|error| error.to_string())
+        .map_err(|error| error.to_string())?;
+        process_sweep::remember_removed_root(&self.worktree_path);
+        Ok(())
     }
 
     /// Quarantine-rename and delete the checkout. Stops the processes still
@@ -219,7 +221,9 @@ impl WorktreeRemovalPlan {
             WorktreeRemovalTarget::Orphaned(orphaned) => {
                 okena_git::remove_orphaned_worktree(orphaned)
             }
-        }
+        }?;
+        process_sweep::remember_removed_root(&self.worktree_path);
+        Ok(())
     }
 
     /// Stop every process still running inside the checkout, except the ones
@@ -228,11 +232,10 @@ impl WorktreeRemovalPlan {
     /// trees. Every removal route calls this after its terminal teardown and
     /// close hooks, on a blocking thread, before Git touches the checkout.
     /// Never fails the removal: an inspection error is logged and removal goes
-    /// on. Also records the checkout for the daemon's orphan sweep
-    /// (`process_sweep::removed_roots`).
+    /// on. The removal routes record the checkout for the daemon's orphan
+    /// sweep (`process_sweep::removed_roots`) once Git has removed it.
     fn kill_leftover_processes(&self, protected: &process_sweep::ProtectedNames) {
         let root = &self.worktree_path;
-        process_sweep::remember_removed_root(root);
         let killed = match process_sweep::kill_processes_under(
             root,
             protected,
@@ -272,29 +275,34 @@ impl WorktreeRemovalPlan {
     /// Run the `before_worktree_remove` hook (project overrides global)
     /// headless and synchronously, with the env and cwd the Close Worktree
     /// route gives it. `Err` (non-zero exit, timeout, spawn failure) means the
-    /// removal must not go on. Skipped when the project directory no longer
-    /// exists, as for a force-removed checkout someone already deleted: there
-    /// is nothing left to clean up and no cwd to run in.
+    /// removal must not go on. Skipped when the checkout no longer exists, as
+    /// for a force-removed checkout someone already deleted: there is nothing
+    /// left to clean up and no cwd to run in. When only a monorepo project's
+    /// subdirectory is gone, the hook runs from the checkout root.
     pub fn fire_before_remove_headless(
         &self,
         global_hooks: &HooksConfig,
         monitor: Option<&okena_hooks::HookMonitor>,
     ) -> Result<(), String> {
-        if !std::path::Path::new(&self.project_path).is_dir() {
+        let project_path = if std::path::Path::new(&self.project_path).is_dir() {
+            self.project_path.clone()
+        } else if self.worktree_path.is_dir() {
+            self.worktree_path.to_string_lossy().into_owned()
+        } else {
             log::info!(
                 "before_worktree_remove skipped for {}: {} is gone",
                 self.project_name,
-                self.project_path
+                self.worktree_path.display()
             );
             return Ok(());
-        }
+        };
         hooks::fire_before_worktree_remove(
             &self.project_hooks,
             global_hooks,
             &self.project_id,
             &self.root_project_id,
             &self.project_name,
-            &self.project_path,
+            &project_path,
             &self.branch,
             &self.main_repo_path,
             self.folder_id.as_deref(),

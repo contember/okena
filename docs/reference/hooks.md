@@ -68,8 +68,9 @@ down the worktree's terminals and services:
 - **Force-remove** of a checkout Git no longer tracks: headless the same way,
   but best effort. It is the only way to remove such a row, and a hook that
   runs Git fails in that checkout, so a failure is only logged and toasted
-  and the removal goes on. The hook is skipped when the project directory no
-  longer exists.
+  and the removal goes on. The hook is skipped when the checkout no longer
+  exists; when only a monorepo project's subdirectory is gone, it runs from the
+  checkout root.
 
 ## Hook Terminals
 

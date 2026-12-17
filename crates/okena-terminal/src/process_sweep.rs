@@ -302,13 +302,20 @@ fn inside_any(path: &Path, roots: &[PathBuf]) -> bool {
 }
 
 /// The spellings a process cwd may use for `root`: as given, its canonical
-/// form (resolving symlinks such as macOS's `/var` → `/private/var`), and the
-/// `/private` twin of the macOS system symlinks when the root no longer
+/// form (resolving symlinks such as macOS's `/var` → `/private/var`), and, on
+/// macOS, the `/private` twin of the system symlinks when the root no longer
 /// exists to be canonicalized.
 pub fn root_aliases(root: &Path, canonical: Option<&Path>) -> Vec<PathBuf> {
     let mut aliases = vec![root.to_path_buf()];
     if let Some(canonical) = canonical {
         aliases.push(canonical.to_path_buf());
+    }
+    // Linux has no such symlinks: there `/tmp/wt` and `/private/tmp/wt`
+    // are different directories.
+    if !cfg!(target_os = "macos") {
+        let mut seen = HashSet::new();
+        aliases.retain(|alias| seen.insert(alias.clone()));
+        return aliases;
     }
     for alias in aliases.clone() {
         if let Ok(rest) = alias.strip_prefix("/private")
@@ -475,6 +482,21 @@ fn old_enough(process: &ProcessEntry, now_secs: u64, min_age: Duration) -> bool 
 /// manager, which Linux makes a child subreaper.
 const REAPER_NAMES: &[&str] = &["init", "launchd", "systemd"];
 
+/// Whether `process` is a reaper by its exact process or executable name.
+/// Not by [`matches_any`]: its argv and whole-word prefix rules would take a
+/// live `node init.js` or `systemd-foo` parent for init or systemd.
+fn is_reaper(process: &ProcessEntry) -> bool {
+    let exe_name = process
+        .exe
+        .as_deref()
+        .and_then(Path::file_name)
+        .map(|n| n.to_string_lossy().to_lowercase());
+    let name = process.name.to_lowercase();
+    REAPER_NAMES
+        .iter()
+        .any(|reaper| name == *reaper || exe_name.as_deref() == Some(*reaper))
+}
+
 /// Orphans for the periodic sweep: processes, unsheltered as for
 /// [`select_under_roots`], at least `min_age` old (unknown age never
 /// qualifies), whose cwd was deleted and lay under one of `dev_roots`, and
@@ -514,9 +536,7 @@ pub fn select_orphans(
             }
             // A parent outside the snapshot (another user's, or one that
             // just exited) is not proof of an orphan.
-            return by_pid
-                .get(&ppid)
-                .is_some_and(|parent| matches_any(parent, REAPER_NAMES.iter().copied()));
+            return by_pid.get(&ppid).is_some_and(|parent| is_reaper(parent));
         }
         false
     };
@@ -783,6 +803,13 @@ pub fn snapshot() -> Result<ProcessSnapshot, String> {
         if info.uid != uid || info.zombie {
             continue;
         }
+        // Read before the cwd and re-checked after it, so a pid reused in
+        // between cannot pair this cwd with another process's marker. Its
+        // seconds must also match the BSD info read above.
+        let start_marker = crate::session_backend::process_start_marker(pid as i32);
+        if start_marker.is_some_and(|marker| (marker >> 64) as u64 != info.start_secs) {
+            continue;
+        }
         let cwd = macos_proc::process_cwd(pid);
         let cwd_deleted = cwd.as_ref().is_some_and(|cwd| {
             cwd_is_deleted(&cwd.path, Some((u64::from(cwd.dev), cwd.ino)), false)
@@ -792,11 +819,14 @@ pub fn snapshot() -> Result<ProcessSnapshot, String> {
             .into_iter()
             .map(|arg| arg.to_string_lossy().into_owned())
             .collect();
+        if crate::session_backend::process_start_marker(pid as i32) != start_marker {
+            continue;
+        }
         processes.push(ProcessEntry {
             pid: pid as i32,
             ppid: info.ppid as i32,
             pgid: info.pgid as i32,
-            start_marker: crate::session_backend::process_start_marker(pid as i32),
+            start_marker,
             started_at: Some(info.start_secs),
             name: macos_proc::process_name(pid).unwrap_or_default(),
             exe: macos_proc::process_path(pid).map(PathBuf::from),
@@ -903,17 +933,31 @@ pub fn snapshot() -> Result<ProcessSnapshot, String> {
             .unwrap_or_default();
         let (cwd, cwd_deleted) = match std::fs::read_link(dir.join("cwd")) {
             Ok(target) => {
-                let target = target.to_string_lossy().into_owned();
-                let (path, marked) = split_deleted_suffix(&target);
-                let path = PathBuf::from(path);
                 let identity = std::fs::metadata(dir.join("cwd"))
                     .ok()
                     .map(|m| (m.dev(), m.ino()));
+                // A live directory may itself be named `… (deleted)`: the
+                // suffix counts only when the full target is not the cwd.
+                let live_at_target = identity.is_some()
+                    && std::fs::metadata(&target).ok().map(|m| (m.dev(), m.ino())) == identity;
+                let target = target.to_string_lossy().into_owned();
+                let (path, marked) = if live_at_target {
+                    (target.as_str(), false)
+                } else {
+                    split_deleted_suffix(&target)
+                };
+                let path = PathBuf::from(path);
                 let deleted = cwd_is_deleted(&path, identity, marked);
                 (Some(path), deleted)
             }
             Err(_) => (None, false),
         };
+        // The marker comes from the `stat` read before the cwd; a pid reused
+        // since then would pair this cwd with another process's marker.
+        let start_marker = Some(u128::from(start_ticks));
+        if crate::session_backend::process_start_marker(pid) != start_marker {
+            continue;
+        }
         let started_at = match (boot_time, ticks) {
             (Some(boot), ticks) if ticks > 0 => Some(boot + start_ticks / ticks as u64),
             _ => None,
@@ -922,7 +966,7 @@ pub fn snapshot() -> Result<ProcessSnapshot, String> {
             pid,
             ppid,
             pgid,
-            start_marker: crate::session_backend::process_start_marker(pid),
+            start_marker,
             started_at,
             name,
             exe: std::fs::read_link(dir.join("exe")).ok(),
@@ -1216,7 +1260,10 @@ mod tests {
             ]
         );
         let gone = root_aliases(Path::new("/private/tmp/wt"), None);
-        assert!(gone.contains(&PathBuf::from("/tmp/wt")));
+        assert_eq!(
+            gone.contains(&PathBuf::from("/tmp/wt")),
+            cfg!(target_os = "macos")
+        );
         let plain = root_aliases(Path::new("/Users/u/wt"), None);
         assert_eq!(plain, vec![PathBuf::from("/Users/u/wt")]);
     }
@@ -1309,7 +1356,19 @@ mod tests {
         // A parent outside the snapshot (another user's) is no proof.
         let mut under_foreign = orphan(41, "/code/app-wt/gone", true, OLD);
         under_foreign.ppid = 40;
+        // Live supervisors whose argv or name only resembles a reaper.
+        let mut node_init = proc_(60, 1, "node", Some("/home/u/tools"));
+        node_init.argv = vec!["node".into(), "init.js".into()];
+        let mut under_node_init = orphan(61, "/code/app-wt/gone", true, OLD);
+        under_node_init.ppid = 60;
+        let systemd_lookalike = proc_(70, 1, "systemd-foo", None);
+        let mut under_lookalike = orphan(71, "/code/app-wt/gone", true, OLD);
+        under_lookalike.ppid = 70;
         let s = snap(vec![
+            node_init,
+            under_node_init,
+            systemd_lookalike,
+            under_lookalike,
             proc_(1, 0, "launchd", None),
             systemd,
             under_systemd,

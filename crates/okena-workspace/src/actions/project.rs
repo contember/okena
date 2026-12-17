@@ -3262,13 +3262,22 @@ mod gpui_tests {
         (fixture, main_repo, worktree, data)
     }
 
+    /// `sleep 30` in `dir`, in a session of its own: a process attached to
+    /// the test runner's terminal is protected, so an interactive run would
+    /// otherwise keep it alive.
     #[cfg(unix)]
     fn spawn_sleep_in(dir: &Path) -> std::process::Child {
-        let child = std::process::Command::new("sleep")
-            .arg("30")
-            .current_dir(dir)
-            .spawn()
-            .expect("spawn sleep");
+        use std::os::unix::process::CommandExt;
+        let mut command = std::process::Command::new("sleep");
+        command.arg("30").current_dir(dir);
+        // SAFETY: `setsid` is async-signal-safe and touches no Rust state.
+        unsafe {
+            command.pre_exec(|| {
+                libc::setsid();
+                Ok(())
+            });
+        }
+        let child = command.spawn().expect("spawn sleep");
         // Let exec finish so the process reports its own name and cwd.
         std::thread::sleep(std::time::Duration::from_millis(100));
         child

@@ -73,7 +73,7 @@ and the close hooks, and before Git deletes or renames the checkout:
 
 1. Select every process not sheltered above whose cwd is the checkout or
    inside it, compared by path component and under every spelling of the path
-   (as given, canonical, and the macOS `/var` ↔ `/private/var` twins).
+   (as given, canonical, and on macOS the `/var` ↔ `/private/var` twins).
 2. Send `SIGTERM` (and `SIGCONT`, so a stopped process can act on it), wait up
    to 3 s, `SIGKILL` the survivors and wait up to 1 s more. Each pid is
    revalidated against its start time before every signal, so a reused pid is
@@ -97,7 +97,9 @@ of these hold:
   now sits there. A cwd that still exists never qualifies;
 - that cwd lay under a development root;
 - it is an orphan: its parent is init/launchd, the user's service manager
-  (`systemd --user`, which Linux makes a child subreaper), the daemon itself,
+  (`systemd --user`, which Linux makes a child subreaper), the daemon itself
+  (a reaper is recognized by its exact process or executable name, never by
+  its arguments),
   or a process that qualifies itself (a dev server's worker under its orphaned
   launcher). A process whose parent is still alive (a shell, an editor, an
   app) belongs to that parent and is left alone;
@@ -107,8 +109,9 @@ Development roots are every tracked project directory, the directory holding
 each worktree checkout (e.g. `…/app-wt/` for `…/app-wt/feature`), plus every
 checkout removed during the daemon's life and its parent: the ones Okena
 removed, and the ones the stale-checkout sweep found deleted. The parent of a
-plain project (usually all of `~/code`) is not a root. `/`, the home directory
-and its ancestors are never roots.
+plain project (usually all of `~/code`) is not a root, also when a worktree
+template puts checkouts next to the project. `/`, the home directory and its
+ancestors are never roots, also when a root is a symlink to one of them.
 
 Kills use the same `SIGTERM` → `SIGKILL` routine as removal. Every kill is
 logged; a pass that stopped anything pushes one toast naming the programs.
