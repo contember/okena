@@ -811,7 +811,31 @@ fn run_hook_sync(
                 },
             );
         }
-        Err(format!("Hook failed (exit {}): {}", exit_code, stderr,))
+        let tail = output_tail(&stderr, &String::from_utf8_lossy(&output.stdout));
+        Err(format!("Hook failed (exit {exit_code}): {tail}"))
+    }
+}
+
+/// The end of a failed hook's output for its error message: the last
+/// [`OUTPUT_TAIL_LINES`] lines (at most [`OUTPUT_TAIL_CHARS`] characters) of
+/// stderr, or of stdout when stderr is empty (many tools report there).
+fn output_tail(stderr: &str, stdout: &str) -> String {
+    const OUTPUT_TAIL_LINES: usize = 20;
+    const OUTPUT_TAIL_CHARS: usize = 2000;
+    let text = if stderr.trim().is_empty() {
+        stdout.trim()
+    } else {
+        stderr.trim()
+    };
+    let lines: Vec<&str> = text.lines().collect();
+    let start = lines.len().saturating_sub(OUTPUT_TAIL_LINES);
+    let tail = lines[start..].join("\n");
+    let count = tail.chars().count();
+    if count <= OUTPUT_TAIL_CHARS {
+        tail
+    } else {
+        let cut: String = tail.chars().skip(count - OUTPUT_TAIL_CHARS).collect();
+        format!("…{cut}")
     }
 }
 
@@ -1947,6 +1971,39 @@ mod tests {
     fn run_hook_sync_returns_err_for_false() {
         let result = run_hook_sync_bare("false", HashMap::new());
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn failed_sync_hook_error_carries_the_output_tail() {
+        let error = run_hook_sync_bare("echo to-stdout; exit 3", HashMap::new())
+            .err()
+            .expect("exit 3 fails");
+        assert!(
+            error.contains("exit 3") && error.contains("to-stdout"),
+            "{error}"
+        );
+        let error = run_hook_sync_bare("echo noise; echo to-stderr >&2; exit 4", HashMap::new())
+            .err()
+            .expect("exit 4 fails");
+        assert!(
+            error.contains("to-stderr") && !error.contains("noise"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn output_tail_keeps_the_last_lines_and_bounds_length() {
+        let many: String = (1..=30).map(|n| format!("line {n}\n")).collect();
+        let tail = output_tail("", &many);
+        assert!(
+            tail.starts_with("line 11\n") && tail.ends_with("line 30"),
+            "{tail}"
+        );
+        let long = "x".repeat(5000);
+        let tail = output_tail(&long, "");
+        assert_eq!(tail.chars().count(), 2001);
+        assert!(tail.starts_with('…'));
+        assert_eq!(output_tail("  \n", " out \n"), "out");
     }
 
     #[test]

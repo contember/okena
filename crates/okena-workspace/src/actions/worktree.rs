@@ -186,11 +186,16 @@ impl WorktreeRemovalPlan {
     }
 
     /// Delete the checkout through Git (or outright for an orphan). Stops the
-    /// processes still running inside it first ([`Self::kill_leftover_processes`]),
-    /// after re-checking the dirty refusal so a refused removal costs nothing.
-    pub fn remove(&self, force: bool) -> Result<(), String> {
+    /// processes still running inside it first ([`Self::kill_leftover_processes`],
+    /// sparing `protected`), after re-checking the dirty refusal so a refused
+    /// removal costs nothing.
+    pub fn remove(
+        &self,
+        force: bool,
+        protected: &process_sweep::ProtectedNames,
+    ) -> Result<(), String> {
         self.preflight_remove(force)?;
-        self.kill_leftover_processes();
+        self.kill_leftover_processes(protected);
         match &self.target {
             WorktreeRemovalTarget::Linked(verified) => okena_git::remove_worktree(verified, force),
             WorktreeRemovalTarget::Orphaned(orphaned) => {
@@ -201,10 +206,14 @@ impl WorktreeRemovalPlan {
     }
 
     /// Quarantine-rename and delete the checkout. Stops the processes still
-    /// running inside it first, while it still has its own path: after the
-    /// rename their cwd follows the checkout to `.okena-removing-<uuid>`.
-    pub fn remove_fast(&self) -> okena_git::GitResult<()> {
-        self.kill_leftover_processes();
+    /// running inside it first (sparing `protected`), while it still has its
+    /// own path: after the rename their cwd follows the checkout to
+    /// `.okena-removing-<uuid>`.
+    pub fn remove_fast(
+        &self,
+        protected: &process_sweep::ProtectedNames,
+    ) -> okena_git::GitResult<()> {
+        self.kill_leftover_processes(protected);
         match &self.target {
             WorktreeRemovalTarget::Linked(verified) => okena_git::remove_worktree_fast(verified),
             WorktreeRemovalTarget::Orphaned(orphaned) => {
@@ -213,18 +222,20 @@ impl WorktreeRemovalPlan {
         }
     }
 
-    /// Stop every process still running inside the checkout: dev servers a
-    /// hook detached (`& disown`, reparented to launchd/init) escape Okena's
-    /// terminal teardown, which walks process trees. Every removal route calls
-    /// this after its terminal teardown and close hooks, on a blocking thread,
-    /// before Git touches the checkout. Never fails the removal: an inspection
-    /// error is logged and removal goes on. Also records the checkout for the
-    /// daemon's orphan sweep (`process_sweep::removed_roots`).
-    pub fn kill_leftover_processes(&self) -> Vec<process_sweep::KilledProcess> {
+    /// Stop every process still running inside the checkout, except the ones
+    /// `protected` names: dev servers a hook detached (`& disown`, reparented
+    /// to launchd/init) escape Okena's terminal teardown, which walks process
+    /// trees. Every removal route calls this after its terminal teardown and
+    /// close hooks, on a blocking thread, before Git touches the checkout.
+    /// Never fails the removal: an inspection error is logged and removal goes
+    /// on. Also records the checkout for the daemon's orphan sweep
+    /// (`process_sweep::removed_roots`).
+    fn kill_leftover_processes(&self, protected: &process_sweep::ProtectedNames) {
         let root = &self.worktree_path;
         process_sweep::remember_removed_root(root);
         let killed = match process_sweep::kill_processes_under(
             root,
+            protected,
             process_sweep::KillOptions::default(),
         ) {
             Ok(killed) => killed,
@@ -233,7 +244,7 @@ impl WorktreeRemovalPlan {
                     "[process-sweep] could not stop processes inside worktree {}: {error}",
                     root.display()
                 );
-                return Vec::new();
+                return;
             }
         };
         for process in &killed {
@@ -256,7 +267,43 @@ impl WorktreeRemovalPlan {
                 );
             }
         }
-        killed
+    }
+
+    /// Run the `before_worktree_remove` hook (project overrides global)
+    /// headless and synchronously, with the env and cwd the Close Worktree
+    /// route gives it. `Err` (non-zero exit, timeout, spawn failure) means the
+    /// removal must not go on. Skipped when the project directory no longer
+    /// exists, as for a force-removed checkout someone already deleted: there
+    /// is nothing left to clean up and no cwd to run in.
+    pub fn fire_before_remove_headless(
+        &self,
+        global_hooks: &HooksConfig,
+        monitor: Option<&okena_hooks::HookMonitor>,
+    ) -> Result<(), String> {
+        if !std::path::Path::new(&self.project_path).is_dir() {
+            log::info!(
+                "before_worktree_remove skipped for {}: {} is gone",
+                self.project_name,
+                self.project_path
+            );
+            return Ok(());
+        }
+        hooks::fire_before_worktree_remove(
+            &self.project_hooks,
+            global_hooks,
+            &self.project_id,
+            &self.root_project_id,
+            &self.project_name,
+            &self.project_path,
+            &self.branch,
+            &self.main_repo_path,
+            self.folder_id.as_deref(),
+            self.folder_name.as_deref(),
+            monitor,
+            None,
+        )
+        .map(|_| ())
+        .map_err(|error| format!("before_worktree_remove hook failed: {error}"))
     }
 
     /// Run the dirty-close safety hook before the checkout disappears.
@@ -1143,12 +1190,13 @@ impl Workspace {
         project_id: &str,
         force: bool,
         global_hooks: &HooksConfig,
+        protected: &process_sweep::ProtectedNames,
         cx: &mut impl WorkspaceCx,
     ) -> Result<(), String> {
         let plan = self.begin_worktree_removal(project_id, global_hooks, cx)?;
         let monitor = cx.hook_monitor();
         plan.fire_close_hooks_headless(global_hooks, monitor.as_ref());
-        plan.remove(force)?;
+        plan.remove(force, protected)?;
         self.finish_worktree_removal(focus_manager, &plan, global_hooks, cx);
         Ok(())
     }
@@ -1164,12 +1212,13 @@ impl Workspace {
         focus_manager: &mut FocusManager,
         project_id: &str,
         global_hooks: &HooksConfig,
+        protected: &process_sweep::ProtectedNames,
         cx: &mut impl WorkspaceCx,
     ) -> Result<(), String> {
         let plan = self.begin_orphaned_worktree_removal(project_id)?;
         let monitor = cx.hook_monitor();
         plan.fire_close_hooks_headless(global_hooks, monitor.as_ref());
-        plan.remove(true)?;
+        plan.remove(true, protected)?;
         self.finish_worktree_removal(focus_manager, &plan, global_hooks, cx);
         Ok(())
     }
@@ -1473,6 +1522,7 @@ impl Workspace {
         push: bool,
         delete_branch: bool,
         global_hooks: &HooksConfig,
+        protected: &process_sweep::ProtectedNames,
         cx: &mut impl WorkspaceCx,
     ) -> Result<(), String> {
         self.close_worktree_after_merge(
@@ -1485,6 +1535,7 @@ impl Workspace {
             delete_branch,
             false,
             global_hooks,
+            protected,
             cx,
         )
     }
@@ -1506,6 +1557,7 @@ impl Workspace {
         delete_branch: bool,
         did_stash: bool,
         global_hooks: &HooksConfig,
+        protected: &process_sweep::ProtectedNames,
         cx: &mut impl WorkspaceCx,
     ) -> Result<(), String> {
         // Reject up front while the worktree is still being created — before a
@@ -1693,6 +1745,7 @@ impl Workspace {
                 project_id,
                 force_remove,
                 global_hooks,
+                protected,
                 cx,
             );
             if removed.is_ok()

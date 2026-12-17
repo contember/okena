@@ -8,8 +8,8 @@
 //!
 //! A process is killed only when all of these hold (pure rules in
 //! `okena_terminal::process_sweep::select_orphans`):
-//! - it is not protected (agents, Okena, Docker, browsers, …, see
-//!   `PROTECTED_PROCESS_NAMES`);
+//! - it is not protected (Okena, Claude, Codex, Docker, plus
+//!   `process_sweep.protected_names`, see `ProtectedNames`);
 //! - its cwd was deleted: a cwd that still exists never qualifies;
 //! - that cwd lay under a development root: the parent directory of every
 //!   tracked project and worktree checkout, and every checkout (plus its
@@ -17,7 +17,8 @@
 //! - it is at least 60 s old.
 //!
 //! Its descendants and process group go with it. Settings:
-//! `process_sweep.enabled` / `process_sweep.interval_secs`, read every pass.
+//! `process_sweep.enabled` / `process_sweep.interval_secs` /
+//! `process_sweep.protected_names`, read every pass.
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -27,7 +28,7 @@ use std::time::{Duration, Instant};
 use okena_hooks::HookMonitor;
 use okena_state::Toast;
 use okena_terminal::process_sweep::{
-    self, KillOptions, KilledProcess, ORPHAN_MIN_AGE, ProcessEntry,
+    self, KillOptions, KilledProcess, ORPHAN_MIN_AGE, ProcessEntry, ProtectedNames,
 };
 use okena_workspace::persistence::{AppSettings, worktree_checkout_path};
 use okena_workspace::state::Workspace;
@@ -80,16 +81,19 @@ pub async fn run_process_sweep(
             continue;
         }
         last_pass = Instant::now();
-        if let Err(error) = sweep(&workspace, hook_monitor.as_ref(), false).await {
+        let protected = config.protection();
+        if let Err(error) = sweep(&workspace, hook_monitor.as_ref(), protected, false).await {
             log::warn!("[process-sweep] pass failed: {error}");
         }
     }
 }
 
-/// Run one pass now. `dry_run` only lists the candidates.
+/// Run one pass now, sparing what `protected` names. `dry_run` only lists the
+/// candidates.
 pub async fn sweep(
     workspace: &Arc<Mutex<Workspace>>,
     hook_monitor: Option<&HookMonitor>,
+    protected: ProtectedNames,
     dry_run: bool,
 ) -> Result<SweepReport, String> {
     let tracked = tracked_paths(&workspace.lock());
@@ -98,7 +102,7 @@ pub async fn sweep(
         &process_sweep::removed_roots(),
         process_sweep::home_dir().as_deref(),
     );
-    let report = tokio::task::spawn_blocking(move || sweep_blocking(roots, dry_run))
+    let report = tokio::task::spawn_blocking(move || sweep_blocking(roots, &protected, dry_run))
         .await
         .map_err(|error| format!("process sweep task failed: {error}"))??;
 
@@ -112,7 +116,11 @@ pub async fn sweep(
 }
 
 /// Snapshot, select and (unless `dry_run`) kill, on a blocking thread.
-fn sweep_blocking(raw_roots: Vec<PathBuf>, dry_run: bool) -> Result<SweepReport, String> {
+fn sweep_blocking(
+    raw_roots: Vec<PathBuf>,
+    protected: &ProtectedNames,
+    dry_run: bool,
+) -> Result<SweepReport, String> {
     let mut seen = HashSet::new();
     let dev_roots: Vec<PathBuf> = raw_roots
         .iter()
@@ -125,6 +133,7 @@ fn sweep_blocking(raw_roots: Vec<PathBuf>, dry_run: bool) -> Result<SweepReport,
         &dev_roots,
         process_sweep::now_epoch_secs(),
         ORPHAN_MIN_AGE,
+        protected,
     );
     let killed = if dry_run || candidates.is_empty() {
         Vec::new()
@@ -206,10 +215,11 @@ fn toast_message(stopped: &[&KilledProcess]) -> String {
 pub async fn sweep_action(
     workspace: &Arc<Mutex<Workspace>>,
     hook_monitor: Option<&HookMonitor>,
+    protected: ProtectedNames,
     dry_run: bool,
 ) -> okena_core::api::CommandResult {
     use okena_core::api::CommandResult;
-    match sweep(workspace, hook_monitor, dry_run).await {
+    match sweep(workspace, hook_monitor, protected, dry_run).await {
         Ok(report) => CommandResult::Ok(Some(report.to_json())),
         Err(error) => CommandResult::Err(error),
     }
@@ -282,7 +292,9 @@ mod tests {
         let workspace = Arc::new(Mutex::new(Workspace::new(
             crate::test_support::empty_workspace_data(),
         )));
-        let report = sweep(&workspace, None, true).await.unwrap();
+        let report = sweep(&workspace, None, ProtectedNames::default(), true)
+            .await
+            .unwrap();
         assert!(report.dry_run);
         assert!(report.killed.is_empty());
     }

@@ -37,7 +37,7 @@ Per-project hooks are set through the project settings UI and persisted in `work
 | `on_worktree_close` | After a worktree is removed | Async (headless) | Cleanup after worktree deletion. Runs headlessly. |
 | `pre_merge` | Before a merge operation | **Sync** | Runs before merge and blocks until complete. If the hook exits non-zero, the merge is aborted. |
 | `post_merge` | After a successful merge | Async | Run post-merge tasks (notifications, CI triggers). |
-| `before_worktree_remove` | Before a worktree is deleted | **Sync** | Runs before removal. Non-zero exit aborts the removal. |
+| `before_worktree_remove` | Before a worktree is deleted | **Sync** | Runs before removal on every route (Close Worktree, `okena worktree rm`, force-remove). Non-zero exit aborts the removal. See [below](#before_worktree_remove). |
 | `worktree_removed` | After a worktree is deleted | Async | Post-removal cleanup (e.g., delete remote branch). |
 | `on_rebase_conflict` | When a rebase encounters conflicts | Async | React to rebase conflicts. Supports `terminal:` prefix. |
 | `on_dirty_worktree_close` | When closing a worktree with uncommitted changes | Async | Handle dirty worktree state. Supports `terminal:` prefix. |
@@ -47,6 +47,24 @@ Per-project hooks are set through the project settings UI and persisted in `work
 **Async hooks** run in the background and do not block the UI. Failures produce a toast notification.
 
 **Headless hooks** run without a visible terminal (via `sh -c` on Unix, `cmd /C` on Windows). These are used for hooks that fire during teardown when creating a PTY terminal is not practical.
+
+### before_worktree_remove
+
+Typically stops what the worktree runs outside Okena (`docker compose down`,
+a dev stack). It runs with the project's directory as cwd and the base
+variables plus `OKENA_BRANCH` and `OKENA_MAIN_REPO_PATH`, before Okena tears
+down the worktree's terminals and services:
+
+- **Close Worktree** (dialog, sidebar): in a hook terminal you can watch. The
+  removal continues when it exits 0; any other exit cancels the close and
+  shows a toast.
+- **`okena worktree rm`** and **force-remove**: headless (`sh -c`), right after
+  the uncommitted-changes check and before the check that no Compose
+  container still uses the checkout. A non-zero exit or the 5-minute timeout
+  fails the removal with `before_worktree_remove hook failed: Hook failed
+  (exit N): <last lines of stderr, or of stdout when stderr is empty>`; the
+  checkout, its terminals and its project row stay. Force-remove skips the
+  hook when the project directory no longer exists.
 
 ## Hook Terminals
 

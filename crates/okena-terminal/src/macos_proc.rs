@@ -206,7 +206,6 @@ pub struct BsdProcessInfo {
     pub uid: u32,
     /// Start time, seconds since the Unix epoch.
     pub start_secs: u64,
-    pub start_micros: u64,
     pub zombie: bool,
 }
 
@@ -219,7 +218,6 @@ pub fn process_bsd_info(pid: u32) -> Option<BsdProcessInfo> {
         pgid: info.pbi_pgid,
         uid: info.pbi_uid,
         start_secs: info.pbi_start_tvsec,
-        start_micros: info.pbi_start_tvusec,
         zombie: info.pbi_status == libc::SZOMB,
     })
 }

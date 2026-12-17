@@ -362,12 +362,23 @@ Controls default behavior when creating and closing git worktrees:
 
 #### Process Sweep
 
-The daemon's periodic sweep of orphaned processes whose working directory was deleted. See [process sweep](process-sweep.md):
+The daemon's periodic sweep of orphaned processes whose working directory was deleted, and the programs it and worktree removal never stop. See [process sweep](process-sweep.md):
 
 | Key | Type | Default | Description |
 |-----|------|---------|-------------|
 | `process_sweep.enabled` | bool | `true` | Run the orphan sweep. Worktree removal stops leftover processes either way |
 | `process_sweep.interval_secs` | u32 | `300` | Seconds between passes, clamped to 60–3600. Read every 30 s |
+| `process_sweep.protected_names` | string[] | `[]` | Program names never stopped, on top of the built-in ones (Okena, Claude, Codex, Docker). Case-insensitive whole-word match, see [what is never touched](process-sweep.md#what-is-never-touched). Applies to the sweep and to worktree removal |
+
+```json
+{
+  "process_sweep": {
+    "enabled": true,
+    "interval_secs": 300,
+    "protected_names": ["vault", "syncthing"]
+  }
+}
+```
 
 ---
 

@@ -9,15 +9,16 @@
 //! Layers:
 //! - [`snapshot`] reads the process table (current uid only): pid, ppid, pgid,
 //!   start marker, name, exe, argv, cwd, and whether that cwd was deleted.
-//! - The selection functions ([`select_under_roots`], [`select_orphans`],
-//!   [`select_parentless_under`], [`expand_tree`]) are pure over a
-//!   [`ProcessSnapshot`], so the rules are unit-tested with synthetic tables.
+//! - The selection functions ([`select_under_roots`], [`select_orphans`]) are
+//!   pure over a [`ProcessSnapshot`], so the rules are unit-tested with
+//!   synthetic tables.
 //! - [`kill_processes`] sends `SIGTERM`, waits, then `SIGKILL`s survivors,
 //!   revalidating each pid against its start marker before every signal.
 //!
 //! Protection ([`protected_pids`]): pid ≤ 1, this process and its ancestors,
-//! other users' processes (never in a snapshot), anything matching
-//! [`PROTECTED_PROCESS_NAMES`], and the ancestors of an `okena` or `claude`
+//! other users' processes (never in a snapshot), anything [`ProtectedNames`]
+//! matches ([`BUILTIN_PROTECTED_NAMES`] plus the user's
+//! `process_sweep.protected_names`), and the ancestors of an agent or `okena`
 //! process (the shell that ran `okena worktree rm` from inside the checkout).
 
 use std::collections::{HashMap, HashSet};
@@ -28,32 +29,71 @@ use std::time::Duration;
 use parking_lot::Mutex;
 use serde::Serialize;
 
-/// Case-insensitive substrings that make a process untouchable when they occur
-/// in its name, executable file name, an `.app` bundle on its executable path,
-/// or the file name of `argv[0]` / `argv[1]` (the script an interpreter runs).
+/// Programs no sweep or removal ever signals, matched by [`ProtectedNames`].
 ///
-/// - `claude`, `okena`, `helm`: the agents and the tools driving them.
-/// - `docker` (also `com.docker.*`, Docker Desktop): containers are stopped
-///   through compose, never by signalling the CLI or the VM.
-/// - `agent-browser`, `google chrome`, `chromium`, `chrome-headless`:
-///   agent-browser manages its browser's idle timeout itself.
-/// - `tailscale`.
-pub const PROTECTED_PROCESS_NAMES: &[&str] = &[
-    "claude",
+/// - `okena`: Okena itself (`okena`, `okena-daemon`, `Okena.app`, …).
+/// - `claude`, `codex`: the AI coding agents Okena integrates with. An agent
+///   working in a checkout is the user's session, not a leftover.
+/// - `docker`, `dockerd`, `com.docker` (Docker Desktop's `com.docker.*`
+///   helpers, everything in `Docker.app`): containers are stopped through
+///   Compose, never by signalling the CLI or the VM.
+pub const BUILTIN_PROTECTED_NAMES: &[&str] = &[
     "okena",
-    "helm",
+    "claude",
+    "codex",
     "docker",
-    "agent-browser",
-    "google chrome",
-    "chromium",
-    "chrome-headless",
-    "tailscale",
+    "dockerd",
+    "com.docker",
 ];
 
-/// Protected processes whose ancestors are protected too: a shell that runs
+/// Protected programs whose ancestors are protected too: a shell that runs
 /// `okena worktree rm` (or an agent) from inside the checkout being removed
 /// must survive the removal it asked for.
-const DRIVER_PROCESS_NAMES: &[&str] = &["okena", "claude"];
+const DRIVER_PROCESS_NAMES: &[&str] = &["okena", "claude", "codex"];
+
+/// The program names a sweep or removal must not signal:
+/// [`BUILTIN_PROTECTED_NAMES`] plus the user's extra names
+/// (`process_sweep.protected_names`).
+///
+/// A name matches a process when one of its identity tokens (the process
+/// name, its executable's file name, an `.app` bundle on its executable path,
+/// the file name of `argv[0]`, and of `argv[1]` unless it is a flag: the
+/// script an interpreter runs) equals the name or starts with it followed by a
+/// character that is not a letter or digit, ignoring case. So `okena` matches
+/// `okena`, `okena-daemon` and `Okena.app`, `docker` matches
+/// `Docker Desktop`, but `vault` does not match `vaultwarden`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ProtectedNames {
+    /// Lowercased, trimmed, non-empty.
+    extra: Vec<String>,
+}
+
+impl ProtectedNames {
+    /// The built-in names plus `extra` (trimmed, case ignored, blanks dropped).
+    pub fn with_extra<I, S>(extra: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        let mut names: Vec<String> = Vec::new();
+        for name in extra {
+            let name = name.as_ref().trim().to_lowercase();
+            if !name.is_empty() && !names.contains(&name) {
+                names.push(name);
+            }
+        }
+        Self { extra: names }
+    }
+
+    /// Whether the process itself is protected by name.
+    pub fn protects(&self, process: &ProcessEntry) -> bool {
+        let names = BUILTIN_PROTECTED_NAMES
+            .iter()
+            .copied()
+            .chain(self.extra.iter().map(String::as_str));
+        matches_any(process, names)
+    }
+}
 
 /// One process of the current user.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -157,21 +197,25 @@ fn identity_tokens(process: &ProcessEntry) -> Vec<String> {
     tokens
 }
 
-fn matches_any(process: &ProcessEntry, patterns: &[&str]) -> bool {
-    identity_tokens(process)
-        .iter()
-        .any(|token| patterns.iter().any(|pattern| token.contains(pattern)))
+/// Whether `token` is `name` or starts with it followed by a character that is
+/// not a letter or digit (both lowercase).
+fn token_matches(token: &str, name: &str) -> bool {
+    token
+        .strip_prefix(name)
+        .is_some_and(|rest| rest.chars().next().is_none_or(|c| !c.is_alphanumeric()))
 }
 
-/// Whether the process itself matches [`PROTECTED_PROCESS_NAMES`].
-pub fn is_protected_by_name(process: &ProcessEntry) -> bool {
-    matches_any(process, PROTECTED_PROCESS_NAMES)
+fn matches_any<'a>(process: &ProcessEntry, names: impl IntoIterator<Item = &'a str>) -> bool {
+    let tokens = identity_tokens(process);
+    names
+        .into_iter()
+        .any(|name| tokens.iter().any(|token| token_matches(token, name)))
 }
 
 /// Every pid of `snapshot` that must never be signalled: pid ≤ 1, the
-/// snapshot's own pid and its ancestors, name-protected processes, and the
-/// ancestors of a protected `okena`/`claude` process.
-pub fn protected_pids(snapshot: &ProcessSnapshot) -> HashSet<i32> {
+/// snapshot's own pid and its ancestors, processes `names` protects, and the
+/// ancestors of a protected agent or `okena` process.
+pub fn protected_pids(snapshot: &ProcessSnapshot, names: &ProtectedNames) -> HashSet<i32> {
     let by_pid = snapshot.by_pid();
     let mut protected: HashSet<i32> = HashSet::new();
     let protect_with_ancestors = |start: i32, protected: &mut HashSet<i32>| {
@@ -191,9 +235,9 @@ pub fn protected_pids(snapshot: &ProcessSnapshot) -> HashSet<i32> {
     for process in &snapshot.processes {
         if process.pid <= 1 {
             protected.insert(process.pid);
-        } else if matches_any(process, DRIVER_PROCESS_NAMES) {
+        } else if matches_any(process, DRIVER_PROCESS_NAMES.iter().copied()) {
             protect_with_ancestors(process.pid, &mut protected);
-        } else if is_protected_by_name(process) {
+        } else if names.protects(process) {
             protected.insert(process.pid);
         }
     }
@@ -273,15 +317,8 @@ pub fn is_too_broad_root(root: &Path, home: Option<&Path>) -> bool {
 /// group), every member of its group — to a fixed point. Protected processes
 /// ([`protected_pids`]) are neither returned nor walked through, so nothing
 /// below a protected process is reached via it.
-pub fn expand_tree(snapshot: &ProcessSnapshot, seeds: &[i32]) -> Vec<i32> {
-    expand_tree_with(snapshot, seeds, &protected_pids(snapshot))
-}
-
-fn expand_tree_with(
-    snapshot: &ProcessSnapshot,
-    seeds: &[i32],
-    protected: &HashSet<i32>,
-) -> Vec<i32> {
+fn expand_tree(snapshot: &ProcessSnapshot, seeds: &[i32], names: &ProtectedNames) -> Vec<i32> {
+    let protected = protected_pids(snapshot, names);
     let children = snapshot.children();
     let mut groups: HashMap<i32, Vec<i32>> = HashMap::new();
     for process in &snapshot.processes {
@@ -309,21 +346,29 @@ fn expand_tree_with(
 }
 
 /// [`expand_tree`] as entries.
-fn expand_unprotected(snapshot: &ProcessSnapshot, seeds: &[i32]) -> Vec<ProcessEntry> {
-    snapshot.entries(&expand_tree(snapshot, seeds))
+fn expand_unprotected(
+    snapshot: &ProcessSnapshot,
+    seeds: &[i32],
+    names: &ProtectedNames,
+) -> Vec<ProcessEntry> {
+    snapshot.entries(&expand_tree(snapshot, seeds, names))
 }
 
 /// Processes to stop when the checkout at `roots` (all spellings of one
 /// directory, see [`root_aliases`]) goes away: every unprotected process whose
 /// cwd is inside it, with its descendants and process groups.
-pub fn select_under_roots(snapshot: &ProcessSnapshot, roots: &[PathBuf]) -> Vec<ProcessEntry> {
+pub fn select_under_roots(
+    snapshot: &ProcessSnapshot,
+    roots: &[PathBuf],
+    names: &ProtectedNames,
+) -> Vec<ProcessEntry> {
     let seeds: Vec<i32> = snapshot
         .processes
         .iter()
         .filter(|p| p.cwd.as_deref().is_some_and(|cwd| inside_any(cwd, roots)))
         .map(|p| p.pid)
         .collect();
-    expand_unprotected(snapshot, &seeds)
+    expand_unprotected(snapshot, &seeds, names)
 }
 
 /// Minimum age before the orphan sweep may touch a process.
@@ -344,6 +389,7 @@ pub fn select_orphans(
     dev_roots: &[PathBuf],
     now_secs: u64,
     min_age: Duration,
+    names: &ProtectedNames,
 ) -> Vec<ProcessEntry> {
     let seeds: Vec<i32> = snapshot
         .processes
@@ -357,29 +403,9 @@ pub fn select_orphans(
         .filter(|p| old_enough(p, now_secs, min_age))
         .map(|p| p.pid)
         .collect();
-    expand_unprotected(snapshot, &seeds)
+    expand_unprotected(snapshot, &seeds, names)
         .into_iter()
         .filter(|p| old_enough(p, now_secs, min_age))
-        .collect()
-}
-
-/// Parentless processes (`ppid == 1`) under `roots` started before
-/// `started_before` (seconds since the Unix epoch), unprotected. Only these
-/// processes, not their trees: pass their pids through [`expand_tree`] for
-/// that. Stop them with [`kill_processes`].
-pub fn select_parentless_under(
-    snapshot: &ProcessSnapshot,
-    roots: &[PathBuf],
-    started_before: u64,
-) -> Vec<ProcessEntry> {
-    let protected = protected_pids(snapshot);
-    snapshot
-        .processes
-        .iter()
-        .filter(|p| p.ppid == 1 && !protected.contains(&p.pid))
-        .filter(|p| p.cwd.as_deref().is_some_and(|cwd| inside_any(cwd, roots)))
-        .filter(|p| p.started_at.is_some_and(|t| t < started_before))
-        .cloned()
         .collect()
 }
 
@@ -576,6 +602,7 @@ pub fn kill_processes(targets: &[ProcessEntry], _options: KillOptions) -> Vec<Ki
 /// a root [`is_too_broad_root`] rejects.
 pub fn kill_processes_under(
     root: &Path,
+    names: &ProtectedNames,
     options: KillOptions,
 ) -> Result<Vec<KilledProcess>, String> {
     let roots = resolve_root_aliases(root);
@@ -584,7 +611,7 @@ pub fn kill_processes_under(
         return Err(format!("refusing to sweep {}: too broad", root.display()));
     }
     let snapshot = snapshot()?;
-    let targets = select_under_roots(&snapshot, &roots);
+    let targets = select_under_roots(&snapshot, &roots, names);
     if targets.is_empty() {
         return Ok(Vec::new());
     }
@@ -814,6 +841,10 @@ mod tests {
         pids
     }
 
+    fn builtin() -> ProtectedNames {
+        ProtectedNames::default()
+    }
+
     #[test]
     fn protected_names_match_name_exe_bundle_and_script() {
         let cases = [
@@ -826,28 +857,58 @@ mod tests {
             (
                 "node",
                 Some("/opt/homebrew/bin/node"),
-                vec!["node", "/opt/homebrew/bin/agent-browser"],
+                vec!["node", "/opt/homebrew/bin/codex"],
             ),
+            ("codex", None, vec![]),
             ("okena", None, vec![]),
             ("okena-daemon", None, vec![]),
+            ("OKENA", None, vec![]),
             ("com.docker.backend", None, vec![]),
+            ("Docker Desktop Helper (Renderer)", None, vec![]),
+            ("docker-compose", None, vec![]),
+            ("dockerd", None, vec![]),
             (
                 "vpnkit",
                 Some("/Applications/Docker.app/Contents/MacOS/vpnkit"),
                 vec![],
             ),
-            ("Google Chrome Helper (Renderer)", None, vec![]),
-            ("chrome-headless-shell", None, vec![]),
-            ("Chromium", None, vec![]),
-            ("tailscaled", None, vec![]),
-            ("HELM", None, vec![]),
         ];
         for (name, exe, argv) in cases {
             let mut p = proc_(10, 1, name, None);
             p.exe = exe.map(PathBuf::from);
             p.argv = argv.into_iter().map(String::from).collect();
-            assert!(is_protected_by_name(&p), "{name} should be protected");
+            assert!(builtin().protects(&p), "{name} should be protected");
         }
+    }
+
+    #[test]
+    fn names_match_whole_words_not_substrings() {
+        assert!(token_matches("okena", "okena"));
+        assert!(token_matches("okena-daemon", "okena"));
+        assert!(token_matches("okena.app", "okena"));
+        assert!(token_matches("docker desktop", "docker"));
+        assert!(token_matches("com.docker.backend", "com.docker"));
+        assert!(!token_matches("okenax", "okena"));
+        assert!(!token_matches("vaultwarden", "vault"));
+        assert!(!token_matches("dockerfile-lint", "docker"));
+        assert!(!token_matches("my-okena", "okena"));
+    }
+
+    #[test]
+    fn extra_names_are_trimmed_case_insensitive_and_whole_word() {
+        let names = ProtectedNames::with_extra([" Vault ", "", "my editor", "vault"]);
+        assert_eq!(names.extra, vec!["vault", "my editor"]);
+        let vault = proc_(10, 1, "vault", None);
+        let vault_agent = proc_(11, 1, "vault-agent", None);
+        let vaultwarden = proc_(12, 1, "vaultwarden", None);
+        let editor = proc_(13, 1, "My Editor Helper (Renderer)", None);
+        assert!(names.protects(&vault));
+        assert!(names.protects(&vault_agent));
+        assert!(!names.protects(&vaultwarden));
+        assert!(names.protects(&editor));
+        assert!(!builtin().protects(&vault));
+        // The built-ins stay on with extras configured.
+        assert!(names.protects(&proc_(14, 1, "okena", None)));
     }
 
     #[test]
@@ -861,10 +922,10 @@ mod tests {
             "/Users/u/code/okena-wt/x/vite.config.ts".into(),
         ];
         p.cwd = Some(PathBuf::from("/Users/u/code/okena-wt/claude-fix"));
-        assert!(!is_protected_by_name(&p));
+        assert!(!builtin().protects(&p));
         let mut flag = proc_(11, 1, "bun", None);
         flag.argv = vec!["bun".into(), "--cwd".into(), "/x/claude".into()];
-        assert!(!is_protected_by_name(&flag));
+        assert!(!builtin().protects(&flag));
     }
 
     #[test]
@@ -875,15 +936,21 @@ mod tests {
             proc_(50, 40, "worker", None), // own pid
             proc_(60, 1, "zsh", Some("/wt")),
             proc_(61, 60, "okena", Some("/wt")),
+            proc_(65, 1, "zsh", Some("/wt")),
+            proc_(66, 65, "codex", Some("/wt")),
             proc_(70, 1, "zsh", Some("/wt")),
-            proc_(71, 70, "Google Chrome", Some("/wt")),
+            proc_(71, 70, "dockerd", Some("/wt")),
+            proc_(80, 1, "zsh", Some("/wt")),
+            proc_(81, 80, "vault", Some("/wt")),
         ]);
-        let protected = protected_pids(&s);
-        for pid in [1, 40, 50, 60, 61, 71] {
+        let protected = protected_pids(&s, &ProtectedNames::with_extra(["vault"]));
+        for pid in [1, 40, 50, 60, 61, 65, 66, 71, 81] {
             assert!(protected.contains(&pid), "{pid} should be protected");
         }
-        // Chrome is protected itself, but it does not shield its parent.
+        // Docker and user names are protected themselves, but do not shield
+        // their parents.
         assert!(!protected.contains(&70));
+        assert!(!protected.contains(&80));
     }
 
     #[test]
@@ -894,13 +961,13 @@ mod tests {
             proc_(1, 0, "launchd", None),
             proc_(20, 1, "node", Some("/wt/a/apps/admin")), // group leader
             proc_(21, 20, "workerd", Some("/tmp")),         // descendant
-            proc_(22, 21, "Google Chrome", Some("/wt/a")),  // protected descendant
-            proc_(24, 22, "chrome_crashpad", Some("/x")),   // below a protected one
+            proc_(22, 21, "docker", Some("/wt/a")),         // protected descendant
+            proc_(24, 22, "vpnkit", Some("/x")),            // below a protected one
             group_member,                                   // same group, reparented
             proc_(30, 1, "node", Some("/wt/ab")),           // sibling prefix, not inside
             proc_(31, 1, "vite", Some("/other")),
         ]);
-        let selected = select_under_roots(&s, &[PathBuf::from("/wt/a")]);
+        let selected = select_under_roots(&s, &[PathBuf::from("/wt/a")], &builtin());
         assert_eq!(pids(&selected), vec![20, 21, 23]);
     }
 
@@ -913,7 +980,7 @@ mod tests {
         let mut seed = proc_(60, 1, "node", Some("/wt"));
         seed.pgid = 50; // inherited our group
         let s = snap(vec![leader, member, seed]);
-        assert_eq!(expand_tree(&s, &[60]), vec![60]);
+        assert_eq!(expand_tree(&s, &[60], &builtin()), vec![60]);
     }
 
     #[test]
@@ -975,26 +1042,14 @@ mod tests {
             young_child,                                 // young descendant
             unknown_age,                                 // no start time
         ]);
-        let selected = select_orphans(&s, &[PathBuf::from("/code/app-wt")], now, ORPHAN_MIN_AGE);
+        let selected = select_orphans(
+            &s,
+            &[PathBuf::from("/code/app-wt")],
+            now,
+            ORPHAN_MIN_AGE,
+            &builtin(),
+        );
         assert_eq!(pids(&selected), vec![10, 16]);
-    }
-
-    #[test]
-    fn parentless_selection_rules() {
-        let mut child = orphan(12, "/wt", false, 100);
-        child.ppid = 10;
-        let mut agent = orphan(13, "/wt", false, 100);
-        agent.name = "claude".into();
-        agent.argv = vec!["claude".into()];
-        let s = snap(vec![
-            orphan(10, "/wt/apps/admin", false, 100), // parentless, old, inside
-            orphan(11, "/wt", false, 500),            // started after T
-            child,                                    // has a parent
-            agent,                                    // protected
-            orphan(14, "/other", false, 100),         // outside
-        ]);
-        let selected = select_parentless_under(&s, &[PathBuf::from("/wt")], 200);
-        assert_eq!(pids(&selected), vec![10]);
     }
 
     #[test]
@@ -1008,9 +1063,9 @@ mod tests {
 
     #[test]
     fn kill_under_refuses_broad_roots() {
-        assert!(kill_processes_under(Path::new("/"), KillOptions::default()).is_err());
+        assert!(kill_processes_under(Path::new("/"), &builtin(), KillOptions::default()).is_err());
         if let Some(home) = home_dir() {
-            assert!(kill_processes_under(&home, KillOptions::default()).is_err());
+            assert!(kill_processes_under(&home, &builtin(), KillOptions::default()).is_err());
         }
     }
 
@@ -1101,7 +1156,9 @@ mod tests {
         wait_for_cwd(inside.id() as i32);
         wait_for_cwd(outside.id() as i32);
 
-        let report = kill_processes_under(&base.path().join("wt"), KillOptions::default()).unwrap();
+        let report =
+            kill_processes_under(&base.path().join("wt"), &builtin(), KillOptions::default())
+                .unwrap();
         let stopped: Vec<i32> = report.iter().map(|k| k.pid).collect();
         assert_eq!(stopped, vec![inside.id() as i32], "{report:?}");
         assert_eq!(report[0].outcome, KillOutcome::Terminated);

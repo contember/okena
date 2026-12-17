@@ -3190,6 +3190,7 @@ mod gpui_tests {
                 "wt1",
                 true,
                 &HooksConfig::default(),
+                &okena_terminal::process_sweep::ProtectedNames::default(),
                 cx,
             )
         });
@@ -3289,6 +3290,7 @@ mod gpui_tests {
                 "wt1",
                 true,
                 &HooksConfig::default(),
+                &okena_terminal::process_sweep::ProtectedNames::default(),
                 cx,
             )
         });
@@ -3322,6 +3324,7 @@ mod gpui_tests {
                 "wt1",
                 false,
                 &HooksConfig::default(),
+                &okena_terminal::process_sweep::ProtectedNames::default(),
                 cx,
             )
         });
@@ -3367,6 +3370,7 @@ mod gpui_tests {
                 "wt1",
                 true,
                 &HooksConfig::default(),
+                &okena_terminal::process_sweep::ProtectedNames::default(),
                 cx,
             )
         });
@@ -3379,6 +3383,7 @@ mod gpui_tests {
                 &mut FocusManager::new(),
                 "wt1",
                 &HooksConfig::default(),
+                &okena_terminal::process_sweep::ProtectedNames::default(),
                 cx,
             )
         });
@@ -3402,6 +3407,7 @@ mod gpui_tests {
                 &mut FocusManager::new(),
                 "wt1",
                 &HooksConfig::default(),
+                &okena_terminal::process_sweep::ProtectedNames::default(),
                 cx,
             )
         });
@@ -3444,6 +3450,7 @@ mod gpui_tests {
                 &mut FocusManager::new(),
                 "wt1",
                 &HooksConfig::default(),
+                &okena_terminal::process_sweep::ProtectedNames::default(),
                 cx,
             )
         });
@@ -3525,6 +3532,7 @@ mod gpui_tests {
                 false,
                 false,
                 &HooksConfig::default(),
+                &okena_terminal::process_sweep::ProtectedNames::default(),
                 cx,
             )
             .unwrap_err()
@@ -4059,6 +4067,7 @@ mod gpui_tests {
                 false, // push
                 false, // delete_branch
                 &HooksConfig::default(),
+                &okena_terminal::process_sweep::ProtectedNames::default(),
                 cx,
             )
             .err()
@@ -4107,6 +4116,7 @@ mod gpui_tests {
                 false,
                 false,
                 &HooksConfig::default(),
+                &okena_terminal::process_sweep::ProtectedNames::default(),
                 cx,
             )
             .err()

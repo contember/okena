@@ -122,7 +122,8 @@ impl Default for WorktreeConfig {
     }
 }
 
-/// The daemon's periodic orphaned-process sweep.
+/// The daemon's periodic orphaned-process sweep, and the programs it and
+/// worktree removal never stop.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProcessSweepSettings {
     /// Run the sweep. Default: true.
@@ -135,6 +136,12 @@ pub struct ProcessSweepSettings {
         deserialize_with = "deserialize_process_sweep_interval_secs"
     )]
     pub interval_secs: u32,
+    /// Program names protected on top of the built-in ones (Okena, Claude,
+    /// Codex, Docker), matched case-insensitively as whole words (see
+    /// `okena_terminal::process_sweep::ProtectedNames`). Applies to the sweep
+    /// and to the process stop of every worktree removal. Default: empty.
+    #[serde(default)]
+    pub protected_names: Vec<String>,
 }
 
 impl Default for ProcessSweepSettings {
@@ -142,7 +149,15 @@ impl Default for ProcessSweepSettings {
         Self {
             enabled: true,
             interval_secs: default_process_sweep_interval_secs(),
+            protected_names: Vec::new(),
         }
+    }
+}
+
+impl ProcessSweepSettings {
+    /// The built-in protected names plus [`Self::protected_names`].
+    pub fn protection(&self) -> okena_terminal::process_sweep::ProtectedNames {
+        okena_terminal::process_sweep::ProtectedNames::with_extra(&self.protected_names)
     }
 }
 
@@ -1956,7 +1971,7 @@ mod tests {
         expected.insert("expand_terminal_list_on_open".into(), false.into());
         expected.insert(
             "process_sweep".into(),
-            serde_json::json!({ "enabled": true, "interval_secs": 300 }),
+            serde_json::json!({ "enabled": true, "interval_secs": 300, "protected_names": [] }),
         );
         // Same encoder as `write_settings_locked`.
         let saved: serde_json::Value =
@@ -2083,6 +2098,16 @@ mod tests {
         assert_eq!(empty.process_sweep, ProcessSweepSettings::default());
         assert!(empty.process_sweep.enabled);
         assert_eq!(empty.process_sweep.interval_secs, 300);
+        assert!(empty.process_sweep.protected_names.is_empty());
+
+        let named: AppSettings =
+            serde_json::from_str(r#"{"process_sweep": {"protected_names": ["Vault"]}}"#).unwrap();
+        assert_eq!(
+            named.process_sweep.protected_names,
+            vec!["Vault".to_string()]
+        );
+        assert!(named.process_sweep.enabled);
+        assert_eq!(named.process_sweep.interval_secs, 300);
 
         let partial: AppSettings =
             serde_json::from_str(r#"{"process_sweep": {"enabled": false}}"#).unwrap();
