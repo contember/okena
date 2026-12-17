@@ -20,7 +20,7 @@ use parser::{
     ThemeCmd, UpdateCmd, WindowCmd, WorktreeCmd,
 };
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// Top-level subcommand Claude Code runs as hooks and as an MCP channel server.
 pub const CLAUDE_REMOTE_SUBCOMMAND: &str = "claude-remote";
@@ -411,12 +411,19 @@ fn cli_config_path() -> PathBuf {
 }
 
 fn load_cli_config() -> Option<CliConfig> {
-    let data = std::fs::read_to_string(cli_config_path()).ok()?;
+    load_cli_config_from(&cli_config_path())
+}
+
+fn load_cli_config_from(path: &Path) -> Option<CliConfig> {
+    let data = std::fs::read_to_string(path).ok()?;
     serde_json::from_str(&data).ok()
 }
 
 fn save_cli_config(config: &CliConfig) -> Result<(), String> {
-    let path = cli_config_path();
+    save_cli_config_to(&cli_config_path(), config)
+}
+
+fn save_cli_config_to(path: &Path, config: &CliConfig) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|e| format!("Failed to create config dir: {e}"))?;
     }
@@ -428,7 +435,7 @@ fn save_cli_config(config: &CliConfig) -> Result<(), String> {
     // A leftover from a crashed run with the same pid may have any mode.
     let _ = std::fs::remove_file(&temp);
     write_private_file(&temp, json.as_bytes())
-        .and_then(|()| std::fs::rename(&temp, &path))
+        .and_then(|()| std::fs::rename(&temp, path))
         .map_err(|e| {
             let _ = std::fs::remove_file(&temp);
             format!("Failed to write cli.json: {e}")
@@ -437,7 +444,7 @@ fn save_cli_config(config: &CliConfig) -> Result<(), String> {
 
 /// Create `path` (it must not exist) readable by the owner only, before any
 /// byte of the bearer token is written to it.
-fn write_private_file(path: &std::path::Path, contents: &[u8]) -> std::io::Result<()> {
+fn write_private_file(path: &Path, contents: &[u8]) -> std::io::Result<()> {
     use std::io::Write as _;
     let mut options = std::fs::OpenOptions::new();
     options.write(true).create_new(true);
@@ -540,27 +547,98 @@ fn discover_server() -> Result<DiscoveredServer, String> {
 /// Each mint adds a token to the server's bounded store, so an unreachable
 /// daemon or a server error keeps the cached token.
 fn ensure_token() -> Result<String, String> {
-    let Some(config) = load_cli_config() else {
+    let path = cli_config_path();
+    let Some(config) = load_cli_config_from(&path) else {
         return register::register();
     };
     let server = discover_server()?;
-    let now = unix_now();
-    match check_cli_token(&server, &config, now) {
-        CliTokenStatus::Keep => Ok(config.token),
+    match cached_token(&path, &server, config, unix_now()) {
+        Some(token) => Ok(token),
+        None => register::register(),
+    }
+}
+
+/// The token to use from `config`, read from `path`, refreshing it when due;
+/// `None` when the server rejected it or `path` vanished.
+///
+/// Concurrent commands find a token due at the same moment, and each refresh
+/// adds one to the server's bounded store. So the refresh runs under an
+/// exclusive lock file, and whoever waited re-reads `path` and uses the token
+/// another command stored meanwhile.
+fn cached_token(
+    path: &Path,
+    server: &DiscoveredServer,
+    config: CliConfig,
+    now: u64,
+) -> Option<String> {
+    let (_lock, config) = if !server.uses_unix_socket() && refresh_due(&config, now) {
+        let lock = lock_refresh(path)
+            .inspect_err(|error| {
+                eprintln!("Warning: refreshing the CLI token without the cli.json lock: {error}");
+            })
+            .ok();
+        (lock, load_cli_config_from(path)?)
+    } else {
+        (None, config)
+    };
+    // A token another command refreshed meanwhile is validated in parallel.
+    let _lock = _lock.filter(|_| refresh_due(&config, now));
+    match check_cli_token(server, &config, now) {
+        CliTokenStatus::Keep => Some(config.token),
         CliTokenStatus::Refreshed(token) => {
             // The cached token stays valid until its own expiry, so a failed
             // save only means the next command refreshes again.
-            if let Err(error) = save_cli_config(&CliConfig {
-                token: token.clone(),
-                token_id: None,
-                registered_at: now,
-            }) {
+            if let Err(error) = save_cli_config_to(
+                path,
+                &CliConfig {
+                    token: token.clone(),
+                    token_id: None,
+                    registered_at: now,
+                },
+            ) {
                 eprintln!("Warning: could not save the refreshed CLI token: {error}");
             }
-            Ok(token)
+            Some(token)
         }
-        CliTokenStatus::Rejected => register::register(),
+        CliTokenStatus::Rejected => None,
     }
+}
+
+/// How long a command waits for another one's refresh: its request times out
+/// after 5 s. A holder stuck longer (a suspended command) is ignored.
+const REFRESH_LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Take the exclusive lock that serializes refreshes of the token in
+/// `config_path`. A separate file, because `cli.json` is replaced by rename.
+fn lock_refresh(config_path: &Path) -> std::io::Result<std::fs::File> {
+    let mut options = std::fs::OpenOptions::new();
+    options.create(true).read(true).write(true).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let file = options.open(config_path.with_extension("json.lock"))?;
+    let deadline = std::time::Instant::now() + REFRESH_LOCK_WAIT;
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Ok(file),
+            Err(std::fs::TryLockError::WouldBlock) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            Err(std::fs::TryLockError::WouldBlock) => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "another command still holds it",
+                ));
+            }
+            Err(std::fs::TryLockError::Error(error)) => return Err(error),
+        }
+    }
+}
+
+fn refresh_due(config: &CliConfig, now: u64) -> bool {
+    now.saturating_sub(config.registered_at) >= TOKEN_REFRESH_AGE_SECS as u64
 }
 
 fn unix_now() -> u64 {
@@ -590,7 +668,7 @@ fn check_cli_token(server: &DiscoveredServer, config: &CliConfig, now: u64) -> C
     if server.uses_unix_socket() {
         return CliTokenStatus::Keep;
     }
-    let refresh_due = now.saturating_sub(config.registered_at) >= TOKEN_REFRESH_AGE_SECS as u64;
+    let refresh_due = refresh_due(config, now);
     let path = if refresh_due {
         "/v1/refresh"
     } else {
@@ -967,6 +1045,117 @@ mod token_tests {
             check_cli_token(&server, &config(OLD), NOW),
             CliTokenStatus::Keep
         );
+    }
+
+    /// Answers `count` requests one by one: a refresh with `new-token` after
+    /// a delay that lets the other commands pile up, anything else with `[]`.
+    /// Returns the request heads; panics when they do not arrive in 10 s.
+    fn serve_refresh(count: usize) -> (u16, std::thread::JoinHandle<Vec<String>>) {
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        listener.set_nonblocking(true).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let server = std::thread::spawn(move || {
+            (0..count)
+                .map(|served| {
+                    let mut stream = loop {
+                        match listener.accept() {
+                            Ok((stream, _)) => break stream,
+                            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                                assert!(
+                                    std::time::Instant::now() < deadline,
+                                    "only {served} of {count} requests arrived"
+                                );
+                                std::thread::sleep(std::time::Duration::from_millis(10));
+                            }
+                            Err(error) => panic!("accept: {error}"),
+                        }
+                    };
+                    stream.set_nonblocking(false).unwrap();
+                    stream
+                        .set_read_timeout(Some(std::time::Duration::from_secs(10)))
+                        .unwrap();
+                    let mut request = Vec::new();
+                    let mut buffer = [0_u8; 1024];
+                    let head = loop {
+                        let read = stream.read(&mut buffer).unwrap();
+                        assert_ne!(read, 0, "connection closed before the request head");
+                        request.extend_from_slice(&buffer[..read]);
+                        if let Some(end) = request.windows(4).position(|w| w == b"\r\n\r\n") {
+                            break String::from_utf8(request[..end].to_vec())
+                                .unwrap()
+                                .to_ascii_lowercase();
+                        }
+                    };
+                    let body = if head.starts_with("post /v1/refresh ") {
+                        std::thread::sleep(std::time::Duration::from_millis(300));
+                        r#"{"token":"new-token","expires_in":1209600}"#
+                    } else {
+                        "[]"
+                    };
+                    let response = format!(
+                        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    stream.write_all(response.as_bytes()).unwrap();
+                    head
+                })
+                .collect()
+        });
+        (port, server)
+    }
+
+    #[test]
+    fn concurrent_commands_refresh_a_due_token_once() {
+        const COMMANDS: usize = 4;
+        struct RemoveOnDrop(PathBuf);
+        impl Drop for RemoveOnDrop {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let dir = RemoveOnDrop(std::env::temp_dir().join(format!(
+            "okena-cli-refresh-lock-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        )));
+        let _ = std::fs::remove_dir_all(&dir.0);
+        let path = dir.0.join("cli.json");
+        save_cli_config_to(&path, &config(OLD)).unwrap();
+        let (port, requests) = serve_refresh(COMMANDS);
+
+        // Every command reads the due token before any of them refreshes it.
+        let read = std::sync::Arc::new(std::sync::Barrier::new(COMMANDS));
+        let commands: Vec<_> = (0..COMMANDS)
+            .map(|_| {
+                let path = path.clone();
+                let read = read.clone();
+                std::thread::spawn(move || {
+                    let config = load_cli_config_from(&path).unwrap();
+                    read.wait();
+                    cached_token(&path, &server(port), config, NOW)
+                })
+            })
+            .collect();
+        for command in commands {
+            assert_eq!(command.join().unwrap().as_deref(), Some("new-token"));
+        }
+
+        let heads = requests.join().unwrap();
+        let refreshes = heads
+            .iter()
+            .filter(|head| head.starts_with("post /v1/refresh "))
+            .count();
+        assert_eq!(refreshes, 1, "{heads:#?}");
+        for head in heads
+            .iter()
+            .filter(|head| head.starts_with("get /v1/tokens "))
+        {
+            assert!(head.contains("authorization: bearer new-token"), "{head}");
+        }
+        let saved = load_cli_config_from(&path).unwrap();
+        assert_eq!(saved.token, "new-token");
+        assert_eq!(saved.registered_at, NOW);
     }
 
     #[test]
