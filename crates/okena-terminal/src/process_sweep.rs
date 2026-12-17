@@ -491,10 +491,10 @@ fn is_reaper(process: &ProcessEntry) -> bool {
         .as_deref()
         .and_then(Path::file_name)
         .map(|n| n.to_string_lossy().to_lowercase());
-    let name = process.name.to_lowercase();
-    REAPER_NAMES
-        .iter()
-        .any(|reaper| name == *reaper || exe_name.as_deref() == Some(*reaper))
+    // The exe decides when readable (a `#!` script named `init` reports that
+    // name); the user's systemd is not dumpable, so then only the name is left.
+    let name = exe_name.unwrap_or_else(|| process.name.to_lowercase());
+    REAPER_NAMES.contains(&name.as_str())
 }
 
 /// Orphans for the periodic sweep: processes, unsheltered as for
@@ -1364,11 +1364,24 @@ mod tests {
         let systemd_lookalike = proc_(70, 1, "systemd-foo", None);
         let mut under_lookalike = orphan(71, "/code/app-wt/gone", true, OLD);
         under_lookalike.ppid = 70;
+        let mut init_script = proc_(80, 1, "init", Some("/home/u/tools"));
+        init_script.exe = Some(PathBuf::from("/usr/bin/node"));
+        let mut under_init_script = orphan(81, "/code/app-wt/gone", true, OLD);
+        under_init_script.ppid = 80;
+        // The user's systemd is not dumpable: no exe, only its name.
+        let mut systemd_no_exe = proc_(90, 1, "systemd", None);
+        systemd_no_exe.exe = None;
+        let mut under_systemd_no_exe = orphan(91, "/code/app-wt/gone", true, OLD);
+        under_systemd_no_exe.ppid = 90;
         let s = snap(vec![
             node_init,
             under_node_init,
             systemd_lookalike,
             under_lookalike,
+            init_script,
+            under_init_script,
+            systemd_no_exe,
+            under_systemd_no_exe,
             proc_(1, 0, "launchd", None),
             systemd,
             under_systemd,
@@ -1377,7 +1390,7 @@ mod tests {
             under_host,
             under_foreign,
         ]);
-        assert_eq!(select(&s), vec![20, 21]);
+        assert_eq!(select(&s), vec![20, 21, 91]);
     }
 
     #[test]

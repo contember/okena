@@ -70,7 +70,7 @@ down the worktree's terminals and services:
   runs Git fails in that checkout, so a failure is only logged and toasted
   and the removal goes on. The hook is skipped when the checkout no longer
   exists; when only a monorepo project's subdirectory is gone, it runs from the
-  checkout root.
+  checkout root, which it also gets as the project path.
 
 ## Hook Terminals
 
