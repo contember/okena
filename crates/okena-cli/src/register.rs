@@ -1,10 +1,17 @@
-use crate::{CliConfig, discover_server, save_cli_config};
+use crate::{CliConfig, cli_config_path, discover_server, register_once, save_cli_config};
 use okena_remote_server::local;
 use okena_workspace::persistence::config_dir;
 
+/// Register a CLI token in place of `rejected`, the `cli.json` token the server
+/// refused (`None` when there was none). Returns the token another command
+/// registered meanwhile instead of minting a second one.
+pub fn register_replacing(rejected: Option<&str>) -> Result<String, String> {
+    register_once(&cli_config_path(), rejected, register)
+}
+
 /// Register a CLI token by minting one against the local `remote_secret`, then
 /// notifying any running server to reload. Returns the plaintext bearer token.
-pub fn register() -> Result<String, String> {
+fn register() -> Result<String, String> {
     // Mint a token authorized by read access to the local 0600 `remote_secret`.
     let minted = local::mint_local_token()?;
 

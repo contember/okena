@@ -549,12 +549,36 @@ fn discover_server() -> Result<DiscoveredServer, String> {
 fn ensure_token() -> Result<String, String> {
     let path = cli_config_path();
     let Some(config) = load_cli_config_from(&path) else {
-        return register::register();
+        return register::register_replacing(None);
     };
     let server = discover_server()?;
+    let cached = config.token.clone();
     match cached_token(&path, &server, config, unix_now()) {
         Some(token) => Ok(token),
-        None => register::register(),
+        None => register::register_replacing(Some(&cached)),
+    }
+}
+
+/// Run `register` unless `path` already holds a token other than `rejected`
+/// (the one the server refused, or `None` when there was none), which
+/// another command registered meanwhile.
+///
+/// Concurrent commands hit the same 401, and each registration adds a token
+/// to the server's bounded store. So `register` runs under the `cli.json`
+/// lock, and whoever waited uses the token the first one stored.
+fn register_once(
+    path: &Path,
+    rejected: Option<&str>,
+    register: impl FnOnce() -> Result<String, String>,
+) -> Result<String, String> {
+    let _lock = lock_cli_config(path)
+        .inspect_err(|error| {
+            eprintln!("Warning: registering a CLI token without the cli.json lock: {error}");
+        })
+        .ok();
+    match load_cli_config_from(path) {
+        Some(config) if Some(config.token.as_str()) != rejected => Ok(config.token),
+        _ => register(),
     }
 }
 
@@ -572,7 +596,7 @@ fn cached_token(
     now: u64,
 ) -> Option<String> {
     let (_lock, config) = if !server.uses_unix_socket() && refresh_due(&config, now) {
-        let lock = lock_refresh(path)
+        let lock = lock_cli_config(path)
             .inspect_err(|error| {
                 eprintln!("Warning: refreshing the CLI token without the cli.json lock: {error}");
             })
@@ -604,13 +628,15 @@ fn cached_token(
     }
 }
 
-/// How long a command waits for another one's refresh: its request times out
-/// after 5 s. A holder stuck longer (a suspended command) is ignored.
+/// How long a command waits for another one's refresh or registration: their
+/// requests time out after 5 s. A holder stuck longer (a suspended command) is
+/// ignored.
 const REFRESH_LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
 
-/// Take the exclusive lock that serializes refreshes of the token in
-/// `config_path`. A separate file, because `cli.json` is replaced by rename.
-fn lock_refresh(config_path: &Path) -> std::io::Result<std::fs::File> {
+/// Take the exclusive lock that serializes refreshes and registrations of the
+/// token in `config_path`. A separate file, because `cli.json` is replaced by
+/// rename.
+fn lock_cli_config(config_path: &Path) -> std::io::Result<std::fs::File> {
     let mut options = std::fs::OpenOptions::new();
     options.create(true).read(true).write(true).truncate(false);
     #[cfg(unix)]
@@ -1156,6 +1182,73 @@ mod token_tests {
         let saved = load_cli_config_from(&path).unwrap();
         assert_eq!(saved.token, "new-token");
         assert_eq!(saved.registered_at, NOW);
+    }
+
+    #[test]
+    fn concurrent_commands_register_once_after_a_401() {
+        const COMMANDS: usize = 4;
+        struct RemoveOnDrop(PathBuf);
+        impl Drop for RemoveOnDrop {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        // A rejected token in cli.json, and a first use without cli.json.
+        for rejected in [Some("cached-token"), None] {
+            let dir = RemoveOnDrop(std::env::temp_dir().join(format!(
+                "okena-cli-register-lock-{}-{:?}",
+                std::process::id(),
+                std::thread::current().id()
+            )));
+            let _ = std::fs::remove_dir_all(&dir.0);
+            std::fs::create_dir_all(&dir.0).unwrap();
+            let path = dir.0.join("cli.json");
+            if rejected.is_some() {
+                save_cli_config_to(&path, &config(RECENT)).unwrap();
+            }
+            let registrations = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+
+            // Every command has seen the rejection before any of them registers.
+            let rejected_all = std::sync::Arc::new(std::sync::Barrier::new(COMMANDS));
+            let commands: Vec<_> = (0..COMMANDS)
+                .map(|_| {
+                    let path = path.clone();
+                    let rejected_all = rejected_all.clone();
+                    let registrations = registrations.clone();
+                    std::thread::spawn(move || {
+                        rejected_all.wait();
+                        register_once(&path, rejected, || {
+                            let n = registrations.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                            // Lets the other commands pile up on the lock.
+                            std::thread::sleep(std::time::Duration::from_millis(300));
+                            let token = format!("registered-{n}");
+                            save_cli_config_to(
+                                &path,
+                                &CliConfig {
+                                    token: token.clone(),
+                                    token_id: Some(format!("id-{n}")),
+                                    registered_at: NOW,
+                                },
+                            )?;
+                            Ok(token)
+                        })
+                    })
+                })
+                .collect();
+            for command in commands {
+                assert_eq!(
+                    command.join().unwrap().as_deref(),
+                    Ok("registered-0"),
+                    "rejected {rejected:?}"
+                );
+            }
+            assert_eq!(
+                registrations.load(std::sync::atomic::Ordering::SeqCst),
+                1,
+                "rejected {rejected:?}"
+            );
+            assert_eq!(load_cli_config_from(&path).unwrap().token, "registered-0");
+        }
     }
 
     #[test]
