@@ -24,8 +24,13 @@ const BYTES_TIMEOUT_SECS: u64 = 90;
 const SEARCH_TIMEOUT_SECS: u64 = 90;
 
 /// Total request timeout for synchronous filesystem mutations. Direct
-/// worktree removal may run two sequential five-minute close hooks before Git.
-const LONG_MUTATION_TIMEOUT_SECS: u64 = 11 * 60;
+/// worktree removal (`okena worktree rm`, force-remove) runs up to three
+/// sequential synchronous hooks (`before_worktree_remove`,
+/// `on_worktree_close`, `on_project_close`), each bounded by
+/// [`SYNC_HOOK_TIMEOUT_SECS`](okena_core::api::SYNC_HOOK_TIMEOUT_SECS), then
+/// the terminal teardown, the leftover-process stop, the Compose preflight and
+/// Git: two minutes of margin cover those.
+const LONG_MUTATION_TIMEOUT_SECS: u64 = 3 * okena_core::api::SYNC_HOOK_TIMEOUT_SECS + 2 * 60;
 
 const ACTIONS_PATH: &str = "/v1/actions";
 #[cfg(feature = "blocking-http")]
@@ -688,7 +693,7 @@ mod tests {
             assert_eq!(client_kind_for(&action), ActionClientKind::LongMutation);
             assert_eq!(timeout_for(&action), LONG_MUTATION_TIMEOUT_SECS);
         }
-        assert_eq!(LONG_MUTATION_TIMEOUT_SECS, 660);
+        assert_eq!(LONG_MUTATION_TIMEOUT_SECS, 1020);
     }
 
     #[test]

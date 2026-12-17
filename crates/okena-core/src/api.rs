@@ -897,6 +897,11 @@ pub struct StartPage {
     pub cwd: String,
 }
 
+/// How long a synchronous (blocking) lifecycle hook may run before it is
+/// killed and counted as failed. Clients that wait for an action running such
+/// hooks size their timeout from it.
+pub const SYNC_HOOK_TIMEOUT_SECS: u64 = 300;
+
 /// POST /v1/actions request body (tagged enum)
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]

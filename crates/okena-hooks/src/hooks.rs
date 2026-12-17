@@ -414,6 +414,11 @@ pub fn terminal_hook_env(
 
 /// Build a `std::process::Command` for headless hook execution.
 /// Handles platform dispatch (sh -c / cmd /C), env vars, and cwd.
+///
+/// On Unix the hook gets the same extended `PATH` as a hook run in a
+/// terminal (`get_extended_path`: Homebrew, `/usr/local/bin`, `~/.cargo/bin`,
+/// …), unless `env_vars` sets one: Okena started from the Dock or a desktop
+/// entry inherits a minimal `PATH`, and `docker` or `npm` would not resolve.
 fn build_headless_command(
     command: &str,
     env_vars: &HashMap<String, String>,
@@ -422,6 +427,10 @@ fn build_headless_command(
     let mut cmd = okena_core::process::command("sh");
     #[cfg(unix)]
     cmd.arg("-c").arg(command);
+    #[cfg(unix)]
+    if !env_vars.contains_key("PATH") {
+        cmd.env("PATH", okena_terminal::session_backend::get_extended_path());
+    }
 
     #[cfg(windows)]
     let mut cmd = okena_core::process::command("cmd");
@@ -640,7 +649,9 @@ fn run_hook(
         let spec = okena_core::process::CommandSpec::from_command(&cmd)
             .lane(okena_core::process::Lane::Long)
             .label("hook")
-            .timeout(std::time::Duration::from_secs(300));
+            .timeout(std::time::Duration::from_secs(
+                okena_core::api::SYNC_HOOK_TIMEOUT_SECS,
+            ));
 
         match okena_core::process::run(spec) {
             Ok(output) => {
@@ -725,7 +736,9 @@ fn run_hook_sync(
         // Register exit waiter and block until the PTY process exits (5 min timeout)
         let rx = exit_reservation.bind(&terminal_id);
 
-        let exit_code = match rx.recv_timeout(std::time::Duration::from_secs(300)) {
+        let exit_code = match rx.recv_timeout(std::time::Duration::from_secs(
+            okena_core::api::SYNC_HOOK_TIMEOUT_SECS,
+        )) {
             Ok(exit_code) => exit_code,
             Err(error) => {
                 monitor.cancel_exit_waiter(&terminal_id);
@@ -778,7 +791,9 @@ fn run_hook_sync(
     let spec = okena_core::process::CommandSpec::from_command(&cmd)
         .lane(okena_core::process::Lane::Long)
         .label("hook")
-        .timeout(std::time::Duration::from_secs(300));
+        .timeout(std::time::Duration::from_secs(
+            okena_core::api::SYNC_HOOK_TIMEOUT_SECS,
+        ));
     let output = okena_core::process::run(spec).map_err(|e| {
         let msg = format!("Failed to execute hook '{}': {}", command, e);
         if let (Some(monitor), Some(id)) = (monitor, exec_id) {
@@ -1989,6 +2004,25 @@ mod tests {
             error.contains("to-stderr") && !error.contains("noise"),
             "{error}"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn headless_hooks_get_the_extended_path_unless_they_set_one() {
+        fn path_of(cmd: &std::process::Command) -> Option<String> {
+            cmd.get_envs()
+                .find(|(key, _)| *key == "PATH")
+                .and_then(|(_, value)| value)
+                .map(|value| value.to_string_lossy().into_owned())
+        }
+        let cmd = build_headless_command("true", &HashMap::new());
+        assert_eq!(
+            path_of(&cmd),
+            Some(okena_terminal::session_backend::get_extended_path())
+        );
+        let explicit = HashMap::from([("PATH".to_string(), "/custom/bin".to_string())]);
+        let cmd = build_headless_command("true", &explicit);
+        assert_eq!(path_of(&cmd).as_deref(), Some("/custom/bin"));
     }
 
     #[test]

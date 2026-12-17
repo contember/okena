@@ -7,19 +7,28 @@
 //! checkout: their current working directory.
 //!
 //! Layers:
-//! - [`snapshot`] reads the process table (current uid only): pid, ppid, pgid,
-//!   start marker, name, exe, argv, cwd, and whether that cwd was deleted.
+//! - [`snapshot`] reads the process table (current uid only): pid, ppid,
+//!   start marker, name, exe, argv, cwd, whether that cwd was deleted, and
+//!   whether the process has a controlling terminal.
 //! - The selection functions ([`select_under_roots`], [`select_orphans`]) are
 //!   pure over a [`ProcessSnapshot`], so the rules are unit-tested with
 //!   synthetic tables.
 //! - [`kill_processes`] sends `SIGTERM`, waits, then `SIGKILL`s survivors,
 //!   revalidating each pid against its start marker before every signal.
 //!
+//! A process is only ever selected for its own cwd: nothing is taken because
+//! its parent or process group was, so a long-lived host that happens to sit
+//! in a checkout (a tmux server, an editor) never drags in what it runs for
+//! other projects.
+//!
 //! Protection ([`protected_pids`]): pid ≤ 1, this process and its ancestors,
 //! other users' processes (never in a snapshot), anything [`ProtectedNames`]
 //! matches ([`BUILTIN_PROTECTED_NAMES`] plus the user's
 //! `process_sweep.protected_names`), and the ancestors of an agent or `okena`
 //! process (the shell that ran `okena worktree rm` from inside the checkout).
+//! The selection functions also skip processes attached to a live terminal
+//! ([`attached_pids`]) and applications in an `.app` bundle outside the
+//! roots.
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
@@ -37,6 +46,13 @@ use serde::Serialize;
 /// - `docker`, `dockerd`, `com.docker` (Docker Desktop's `com.docker.*`
 ///   helpers, everything in `Docker.app`): containers are stopped through
 ///   Compose, never by signalling the CLI or the VM.
+/// - Terminal multiplexers and session holders (`tmux`, `tmate`, `screen`,
+///   `zellij`, `dtach`, `abduco`): their server keeps the cwd it was first
+///   started in and hosts sessions of every project.
+/// - Editors and IDEs (VS Code and its forks, Zed, Sublime Text, Emacs,
+///   JetBrains IDEs) and browsers: one process hosts windows of every
+///   project, and it keeps the cwd it was launched from (`code .`,
+///   `firefox &`).
 pub const BUILTIN_PROTECTED_NAMES: &[&str] = &[
     "okena",
     "claude",
@@ -44,6 +60,48 @@ pub const BUILTIN_PROTECTED_NAMES: &[&str] = &[
     "docker",
     "dockerd",
     "com.docker",
+    // Terminal multiplexers and session holders.
+    "tmux",
+    "tmate",
+    "screen",
+    "zellij",
+    "dtach",
+    "abduco",
+    // Editors and IDEs.
+    "code",
+    "codium",
+    "vscodium",
+    "cursor",
+    "windsurf",
+    "zed",
+    "zeditor",
+    "sublime_text",
+    "subl",
+    "emacs",
+    "idea",
+    "webstorm",
+    "pycharm",
+    "goland",
+    "clion",
+    "rider",
+    "rustrover",
+    "phpstorm",
+    "rubymine",
+    "datagrip",
+    "fleet",
+    // Browsers.
+    "firefox",
+    "chrome",
+    "chromium",
+    "google-chrome",
+    "google chrome",
+    "brave",
+    "msedge",
+    "microsoft-edge",
+    "microsoft edge",
+    "vivaldi",
+    "opera",
+    "safari",
 ];
 
 /// Protected programs whose ancestors are protected too: a shell that runs
@@ -114,6 +172,10 @@ pub struct ProcessEntry {
     /// The cwd directory was removed (the path is gone, or names another
     /// directory now).
     pub cwd_deleted: bool,
+    /// The process has a controlling terminal (an interactive shell, an
+    /// editor or a foreground job in a terminal window or Okena pane). A
+    /// process whose terminal session ended has none.
+    pub has_tty: bool,
 }
 
 impl ProcessEntry {
@@ -138,28 +200,12 @@ impl ProcessEntry {
 #[derive(Clone, Debug, Default)]
 pub struct ProcessSnapshot {
     pub own_pid: i32,
-    pub own_pgid: i32,
     pub processes: Vec<ProcessEntry>,
 }
 
 impl ProcessSnapshot {
     fn by_pid(&self) -> HashMap<i32, &ProcessEntry> {
         self.processes.iter().map(|p| (p.pid, p)).collect()
-    }
-
-    fn children(&self) -> HashMap<i32, Vec<i32>> {
-        let mut children: HashMap<i32, Vec<i32>> = HashMap::new();
-        for process in &self.processes {
-            children.entry(process.ppid).or_default().push(process.pid);
-        }
-        children
-    }
-
-    fn entries(&self, pids: &[i32]) -> Vec<ProcessEntry> {
-        let by_pid = self.by_pid();
-        pids.iter()
-            .filter_map(|pid| by_pid.get(pid).map(|p| (*p).clone()))
-            .collect()
     }
 }
 
@@ -312,63 +358,108 @@ pub fn is_too_broad_root(root: &Path, home: Option<&Path>) -> bool {
 
 // ── Selection ────────────────────────────────────────────────────────────
 
-/// `seeds` plus everything below them (ppid tree) and, for each selected
-/// process-group leader (`pgid == pid`, `pgid > 1`, not the snapshot's own
-/// group), every member of its group — to a fixed point. Protected processes
-/// ([`protected_pids`]) are neither returned nor walked through, so nothing
-/// below a protected process is reached via it.
-fn expand_tree(snapshot: &ProcessSnapshot, seeds: &[i32], names: &ProtectedNames) -> Vec<i32> {
-    let protected = protected_pids(snapshot, names);
-    let children = snapshot.children();
-    let mut groups: HashMap<i32, Vec<i32>> = HashMap::new();
-    for process in &snapshot.processes {
-        groups.entry(process.pgid).or_default().push(process.pid);
-    }
-    let by_pid = snapshot.by_pid();
-    let mut selected: Vec<i32> = Vec::new();
-    let mut seen: HashSet<i32> = HashSet::new();
-    let mut pending: Vec<i32> = seeds.to_vec();
-    while let Some(pid) = pending.pop() {
-        if pid <= 1 || protected.contains(&pid) || !seen.insert(pid) {
-            continue;
+/// The snapshot's own pid and its ancestors.
+fn own_chain(snapshot: &ProcessSnapshot, by_pid: &HashMap<i32, &ProcessEntry>) -> HashSet<i32> {
+    let mut chain = HashSet::new();
+    let mut pid = snapshot.own_pid;
+    // Bounded walk: a corrupt table with a ppid cycle must not hang.
+    for _ in 0..4096 {
+        if !chain.insert(pid) {
+            break;
         }
-        let Some(process) = by_pid.get(&pid) else {
-            continue;
-        };
-        selected.push(pid);
-        pending.extend(children.get(&pid).into_iter().flatten().copied());
-        if process.pgid == process.pid && process.pgid > 1 && process.pgid != snapshot.own_pgid {
-            pending.extend(groups.get(&process.pgid).into_iter().flatten().copied());
+        match by_pid.get(&pid) {
+            Some(process) if process.ppid > 0 && process.ppid != pid => pid = process.ppid,
+            _ => break,
         }
     }
-    selected.sort_unstable();
-    selected
+    chain
 }
 
-/// [`expand_tree`] as entries.
-fn expand_unprotected(
-    snapshot: &ProcessSnapshot,
-    seeds: &[i32],
+/// Pids that belong to a live terminal session: the process has a
+/// controlling terminal, or one of its ancestors does (a job `setsid`ed from
+/// an interactive shell that is still open). Those are the user's interactive
+/// work, never a leftover: Okena closes its own panes through terminal
+/// teardown, and a process whose terminal session ended has no terminal any
+/// more. The snapshot's own process and its ancestors do not count, so a
+/// daemon started from a terminal does not shelter everything it spawned.
+pub fn attached_pids(snapshot: &ProcessSnapshot) -> HashSet<i32> {
+    let by_pid = snapshot.by_pid();
+    let own = own_chain(snapshot, &by_pid);
+    let mut attached = HashSet::new();
+    for process in &snapshot.processes {
+        let mut current: &ProcessEntry = process;
+        for _ in 0..4096 {
+            if own.contains(&current.pid) {
+                break;
+            }
+            if current.has_tty {
+                attached.insert(process.pid);
+                break;
+            }
+            match by_pid.get(&current.ppid) {
+                Some(parent) if current.ppid > 1 && current.ppid != current.pid => {
+                    current = *parent;
+                }
+                _ => break,
+            }
+        }
+    }
+    attached
+}
+
+/// Whether the process is an application from an `.app` bundle that lies
+/// outside `roots` (macOS GUI apps: editors, browsers, chat clients). An app
+/// built inside the checkout (a dev Electron build) is not spared.
+fn is_app_outside(process: &ProcessEntry, roots: &[PathBuf]) -> bool {
+    process.exe.as_deref().is_some_and(|exe| {
+        exe.components().any(|component| {
+            component
+                .as_os_str()
+                .to_string_lossy()
+                .to_lowercase()
+                .ends_with(".app")
+        }) && !inside_any(exe, roots)
+    })
+}
+
+/// The processes nothing shelters: not protected, not attached to a live
+/// terminal, not an application outside `roots`.
+fn unsheltered<'a>(
+    snapshot: &'a ProcessSnapshot,
+    roots: &'a [PathBuf],
     names: &ProtectedNames,
-) -> Vec<ProcessEntry> {
-    snapshot.entries(&expand_tree(snapshot, seeds, names))
+) -> impl Iterator<Item = &'a ProcessEntry> {
+    let protected = protected_pids(snapshot, names);
+    let attached = attached_pids(snapshot);
+    snapshot.processes.iter().filter(move |p| {
+        p.pid > 1
+            && !protected.contains(&p.pid)
+            && !attached.contains(&p.pid)
+            && !is_app_outside(p, roots)
+    })
+}
+
+fn sorted_by_pid(mut entries: Vec<ProcessEntry>) -> Vec<ProcessEntry> {
+    entries.sort_unstable_by_key(|p| p.pid);
+    entries
 }
 
 /// Processes to stop when the checkout at `roots` (all spellings of one
-/// directory, see [`root_aliases`]) goes away: every unprotected process whose
-/// cwd is inside it, with its descendants and process groups.
+/// directory, see [`root_aliases`]) goes away: every process whose own cwd is
+/// inside it, unless protected, attached to a live terminal, or an
+/// application outside the checkout. A child that runs elsewhere is not taken
+/// with its parent.
 pub fn select_under_roots(
     snapshot: &ProcessSnapshot,
     roots: &[PathBuf],
     names: &ProtectedNames,
 ) -> Vec<ProcessEntry> {
-    let seeds: Vec<i32> = snapshot
-        .processes
-        .iter()
-        .filter(|p| p.cwd.as_deref().is_some_and(|cwd| inside_any(cwd, roots)))
-        .map(|p| p.pid)
-        .collect();
-    expand_unprotected(snapshot, &seeds, names)
+    sorted_by_pid(
+        unsheltered(snapshot, roots, names)
+            .filter(|p| p.cwd.as_deref().is_some_and(|cwd| inside_any(cwd, roots)))
+            .cloned()
+            .collect(),
+    )
 }
 
 /// Minimum age before the orphan sweep may touch a process.
@@ -380,10 +471,18 @@ fn old_enough(process: &ProcessEntry, now_secs: u64, min_age: Duration) -> bool 
         .is_some_and(|started| now_secs.saturating_sub(started) >= min_age.as_secs())
 }
 
-/// Orphans for the periodic sweep: unprotected processes whose cwd was deleted
-/// and lay under one of `dev_roots`, with their descendants and process
-/// groups. A process younger than `min_age` (or of unknown age) is never
-/// included, seed or not; a cwd that still exists never makes a seed.
+/// Processes orphans are reparented to: init/launchd and the per-user service
+/// manager, which Linux makes a child subreaper.
+const REAPER_NAMES: &[&str] = &["init", "launchd", "systemd"];
+
+/// Orphans for the periodic sweep: processes, unsheltered as for
+/// [`select_under_roots`], at least `min_age` old (unknown age never
+/// qualifies), whose cwd was deleted and lay under one of `dev_roots`, and
+/// that are truly orphaned: reparented to init/launchd or a user service
+/// manager (or the snapshot's own process), directly or through ancestors
+/// that qualify themselves. A process whose live parent is anything else (a
+/// shell, an editor, a terminal app) belongs to that parent and is left
+/// alone; a cwd that still exists never qualifies.
 pub fn select_orphans(
     snapshot: &ProcessSnapshot,
     dev_roots: &[PathBuf],
@@ -391,9 +490,7 @@ pub fn select_orphans(
     min_age: Duration,
     names: &ProtectedNames,
 ) -> Vec<ProcessEntry> {
-    let seeds: Vec<i32> = snapshot
-        .processes
-        .iter()
+    let qualifying: HashMap<i32, &ProcessEntry> = unsheltered(snapshot, dev_roots, names)
         .filter(|p| p.cwd_deleted)
         .filter(|p| {
             p.cwd
@@ -401,12 +498,35 @@ pub fn select_orphans(
                 .is_some_and(|cwd| inside_any(cwd, dev_roots))
         })
         .filter(|p| old_enough(p, now_secs, min_age))
-        .map(|p| p.pid)
+        .map(|p| (p.pid, p))
         .collect();
-    expand_unprotected(snapshot, &seeds, names)
-        .into_iter()
-        .filter(|p| old_enough(p, now_secs, min_age))
-        .collect()
+    let by_pid = snapshot.by_pid();
+    let orphaned = |process: &ProcessEntry| -> bool {
+        let mut current = process;
+        for _ in 0..4096 {
+            let ppid = current.ppid;
+            if ppid <= 1 || ppid == snapshot.own_pid {
+                return true;
+            }
+            if let Some(parent) = qualifying.get(&ppid) {
+                current = parent;
+                continue;
+            }
+            // A parent outside the snapshot (another user's, or one that
+            // just exited) is not proof of an orphan.
+            return by_pid
+                .get(&ppid)
+                .is_some_and(|parent| matches_any(parent, REAPER_NAMES.iter().copied()));
+        }
+        false
+    };
+    sorted_by_pid(
+        qualifying
+            .values()
+            .filter(|p| orphaned(p))
+            .map(|p| (*p).clone())
+            .collect(),
+    )
 }
 
 // ── Removed-root registry ────────────────────────────────────────────────
@@ -596,9 +716,8 @@ pub fn kill_processes(targets: &[ProcessEntry], _options: KillOptions) -> Vec<Ki
         .collect()
 }
 
-/// Stop every unprotected process whose cwd is inside `root` (any spelling,
-/// see [`resolve_root_aliases`]), with its descendants and process groups.
-/// Call it while `root` still exists, so its canonical form resolves. Refuses
+/// Stop every process [`select_under_roots`] picks for `root` (any spelling,
+/// see [`resolve_root_aliases`]). Call it while `root` still exists, so its canonical form resolves. Refuses
 /// a root [`is_too_broad_root`] rejects.
 pub fn kill_processes_under(
     root: &Path,
@@ -649,8 +768,8 @@ fn cwd_is_deleted(path: &Path, identity: Option<(u64, u64)>, marked_deleted: boo
 #[cfg(target_os = "macos")]
 pub fn snapshot() -> Result<ProcessSnapshot, String> {
     use crate::macos_proc;
-    // SAFETY: `getuid`/`getpid`/`getpgrp` take no arguments and cannot fail.
-    let (uid, own_pid, own_pgid) = unsafe { (libc::getuid(), libc::getpid(), libc::getpgrp()) };
+    // SAFETY: `getuid`/`getpid` take no arguments and cannot fail.
+    let (uid, own_pid) = unsafe { (libc::getuid(), libc::getpid()) };
     let pids = macos_proc::all_pids().ok_or("could not list processes")?;
     let mut args_buf = Vec::new();
     let mut processes = Vec::new();
@@ -684,26 +803,36 @@ pub fn snapshot() -> Result<ProcessSnapshot, String> {
             argv,
             cwd: cwd.map(|cwd| cwd.path),
             cwd_deleted,
+            has_tty: info.has_tty,
         });
     }
-    Ok(ProcessSnapshot {
-        own_pid,
-        own_pgid,
-        processes,
-    })
+    Ok(ProcessSnapshot { own_pid, processes })
 }
 
-/// `(ppid, pgid, state, start_ticks)` from a `/proc/<pid>/stat` line.
+/// The `/proc/<pid>/stat` fields the snapshot reads.
 #[cfg(any(target_os = "linux", test))]
-fn parse_stat_fields(stat: &str) -> Option<(i32, i32, u8, u64)> {
+#[derive(Debug, PartialEq, Eq)]
+struct StatFields {
+    ppid: i32,
+    pgid: i32,
+    state: u8,
+    /// `tty_nr`: the controlling terminal's device, 0 for none.
+    tty_nr: i64,
+    start_ticks: u64,
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn parse_stat_fields(stat: &str) -> Option<StatFields> {
     // `comm` is parenthesized and may contain spaces or `)`.
     let suffix = stat.rsplit_once(") ")?.1;
     let fields: Vec<&str> = suffix.split_whitespace().collect();
-    let state = *fields.first()?.as_bytes().first()?; // field 3
-    let ppid = fields.get(1)?.parse().ok()?; // field 4
-    let pgid = fields.get(2)?.parse().ok()?; // field 5
-    let start_ticks = fields.get(19)?.parse().ok()?; // field 22
-    Some((ppid, pgid, state, start_ticks))
+    Some(StatFields {
+        state: *fields.first()?.as_bytes().first()?, // field 3
+        ppid: fields.get(1)?.parse().ok()?,          // field 4
+        pgid: fields.get(2)?.parse().ok()?,          // field 5
+        tty_nr: fields.get(4)?.parse().ok()?,        // field 7
+        start_ticks: fields.get(19)?.parse().ok()?,  // field 22
+    })
 }
 
 /// A `/proc/<pid>/cwd` link target and whether the kernel marked it deleted.
@@ -719,11 +848,10 @@ fn split_deleted_suffix(target: &str) -> (&str, bool) {
 pub fn snapshot() -> Result<ProcessSnapshot, String> {
     use std::os::unix::fs::MetadataExt;
     // SAFETY: these take no arguments and cannot fail.
-    let (uid, own_pid, own_pgid, ticks) = unsafe {
+    let (uid, own_pid, ticks) = unsafe {
         (
             libc::getuid(),
             libc::getpid(),
-            libc::getpgrp(),
             libc::sysconf(libc::_SC_CLK_TCK),
         )
     };
@@ -749,7 +877,14 @@ pub fn snapshot() -> Result<ProcessSnapshot, String> {
         let Some(stat) = std::fs::read_to_string(dir.join("stat")).ok() else {
             continue;
         };
-        let Some((ppid, pgid, state, start_ticks)) = parse_stat_fields(&stat) else {
+        let Some(StatFields {
+            ppid,
+            pgid,
+            state,
+            tty_nr,
+            start_ticks,
+        }) = parse_stat_fields(&stat)
+        else {
             continue;
         };
         if state == b'Z' {
@@ -794,13 +929,10 @@ pub fn snapshot() -> Result<ProcessSnapshot, String> {
             argv,
             cwd,
             cwd_deleted,
+            has_tty: tty_nr != 0,
         });
     }
-    Ok(ProcessSnapshot {
-        own_pid,
-        own_pgid,
-        processes,
-    })
+    Ok(ProcessSnapshot { own_pid, processes })
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
@@ -824,15 +956,20 @@ mod tests {
             argv: vec![name.to_string()],
             cwd: cwd.map(PathBuf::from),
             cwd_deleted: false,
+            has_tty: false,
         }
     }
 
     fn snap(processes: Vec<ProcessEntry>) -> ProcessSnapshot {
         ProcessSnapshot {
             own_pid: 50,
-            own_pgid: 50,
             processes,
         }
+    }
+
+    fn tty(mut process: ProcessEntry) -> ProcessEntry {
+        process.has_tty = true;
+        process
     }
 
     fn pids(entries: &[ProcessEntry]) -> Vec<i32> {
@@ -954,33 +1091,115 @@ mod tests {
     }
 
     #[test]
-    fn selection_takes_cwd_matches_descendants_and_groups_minus_protected() {
+    fn builtin_names_cover_multiplexers_editors_and_browsers() {
+        let cases = [
+            ("tmux", None),
+            ("tmux: server", None),
+            ("screen", None),
+            ("zellij", None),
+            ("dtach", None),
+            ("Code Helper (Plugin)", None),
+            ("code", Some("/usr/share/code/code")),
+            ("cursor", None),
+            ("zed", None),
+            ("emacs", None),
+            ("firefox", None),
+            ("firefox-esr", None),
+            ("chromium", None),
+            (
+                "Google Chrome Helper",
+                Some("/Applications/Google Chrome.app/Contents/MacOS/x"),
+            ),
+            ("brave", None),
+        ];
+        for (name, exe) in cases {
+            let mut p = proc_(10, 1, name, None);
+            p.exe = exe.map(PathBuf::from);
+            assert!(builtin().protects(&p), "{name} should be protected");
+        }
+        for name in ["node", "vite", "codegen", "operator", "screenshot-server"] {
+            assert!(!builtin().protects(&proc_(10, 1, name, None)), "{name}");
+        }
+    }
+
+    #[test]
+    fn selection_takes_only_processes_whose_own_cwd_is_inside() {
         let mut group_member = proc_(23, 1, "esbuild", Some("/elsewhere"));
         group_member.pgid = 20;
         let s = snap(vec![
             proc_(1, 0, "launchd", None),
             proc_(20, 1, "node", Some("/wt/a/apps/admin")), // group leader
-            proc_(21, 20, "workerd", Some("/tmp")),         // descendant
-            proc_(22, 21, "docker", Some("/wt/a")),         // protected descendant
-            proc_(24, 22, "vpnkit", Some("/x")),            // below a protected one
-            group_member,                                   // same group, reparented
+            proc_(21, 20, "workerd", Some("/tmp")),         // child elsewhere
+            proc_(25, 20, "esbuild", Some("/wt/a")),        // child inside
+            proc_(22, 21, "docker", Some("/wt/a")),         // protected
+            group_member,                                   // same group, elsewhere
+            proc_(26, 20, "helper", None),                  // cwd unknown
             proc_(30, 1, "node", Some("/wt/ab")),           // sibling prefix, not inside
             proc_(31, 1, "vite", Some("/other")),
         ]);
         let selected = select_under_roots(&s, &[PathBuf::from("/wt/a")], &builtin());
-        assert_eq!(pids(&selected), vec![20, 21, 23]);
+        assert_eq!(pids(&selected), vec![20, 25]);
+    }
+
+    /// A host started from inside the checkout keeps that cwd; what it hosts
+    /// for other projects must survive the checkout's removal.
+    #[test]
+    fn a_host_in_the_checkout_does_not_take_what_it_hosts() {
+        let s = snap(vec![
+            proc_(1, 0, "launchd", None),
+            proc_(20, 1, "tmux", Some("/wt/a")), // multiplexer server
+            tty(proc_(21, 20, "zsh", Some("/other"))), // pane of another project
+            tty(proc_(22, 21, "vim", Some("/other"))),
+            tty(proc_(23, 20, "zsh", Some("/wt/a"))), // pane sitting in the checkout
+            proc_(30, 1, "myhost", Some("/wt/a")),    // unknown host, unprotected
+            proc_(31, 30, "worker", Some("/project-b")), // its work elsewhere
+        ]);
+        let selected = select_under_roots(&s, &[PathBuf::from("/wt/a")], &builtin());
+        assert_eq!(pids(&selected), vec![30]);
     }
 
     #[test]
-    fn own_process_group_is_never_expanded() {
-        let mut leader = proc_(50, 1, "daemon", None);
-        leader.pgid = 50;
-        let mut member = proc_(51, 1, "helper", None);
-        member.pgid = 50;
-        let mut seed = proc_(60, 1, "node", Some("/wt"));
-        seed.pgid = 50; // inherited our group
-        let s = snap(vec![leader, member, seed]);
-        assert_eq!(expand_tree(&s, &[60], &builtin()), vec![60]);
+    fn processes_attached_to_a_live_terminal_are_never_selected() {
+        let mut detached_from_live_shell = proc_(42, 41, "node", Some("/wt"));
+        detached_from_live_shell.pgid = 42; // `setsid node … &`
+        let s = snap(vec![
+            proc_(1, 0, "launchd", None),
+            tty(proc_(40, 1, "login", None)),
+            tty(proc_(41, 40, "zsh", Some("/wt"))),
+            tty(proc_(43, 41, "vim", Some("/wt"))),
+            detached_from_live_shell,
+            // The daemon (own pid 50) was started from a terminal: that does
+            // not shelter a detached process it spawned.
+            tty(proc_(49, 1, "zsh", None)),
+            tty(proc_(50, 49, "okena-daemon", None)),
+            proc_(51, 50, "sh", Some("/wt")),
+            // A job whose terminal session ended has no terminal any more.
+            proc_(60, 1, "vite", Some("/wt")),
+        ]);
+        let attached = attached_pids(&s);
+        for pid in [40, 41, 42, 43] {
+            assert!(attached.contains(&pid), "{pid} is attached");
+        }
+        for pid in [51, 60] {
+            assert!(!attached.contains(&pid), "{pid} is not attached");
+        }
+        let selected = select_under_roots(&s, &[PathBuf::from("/wt")], &builtin());
+        assert_eq!(pids(&selected), vec![51, 60]);
+    }
+
+    #[test]
+    fn apps_outside_the_roots_are_spared_dev_builds_inside_are_not() {
+        let mut app = proc_(20, 1, "Slack", Some("/wt/a"));
+        app.exe = Some(PathBuf::from(
+            "/Applications/Slack.app/Contents/MacOS/Slack",
+        ));
+        let mut dev_build = proc_(21, 1, "Electron", Some("/wt/a"));
+        dev_build.exe = Some(PathBuf::from(
+            "/wt/a/node_modules/electron/dist/Electron.app/Contents/MacOS/Electron",
+        ));
+        let s = snap(vec![app, dev_build]);
+        let selected = select_under_roots(&s, &[PathBuf::from("/wt/a")], &builtin());
+        assert_eq!(pids(&selected), vec![21]);
     }
 
     #[test]
@@ -1018,45 +1237,106 @@ mod tests {
         p
     }
 
-    #[test]
-    fn orphan_selection_rules() {
-        let now = 10_000;
-        let old = now - 3_600;
-        let young = now - 30;
-        let mut protected = orphan(14, "/code/app-wt/b", true, old);
-        protected.name = "claude".into();
-        protected.argv = vec!["claude".into()];
-        let mut child = orphan(16, "/somewhere", false, old);
-        child.ppid = 10;
-        let mut young_child = orphan(17, "/somewhere", false, young);
-        young_child.ppid = 10;
-        let mut unknown_age = orphan(18, "/code/app-wt/b", true, old);
-        unknown_age.started_at = None;
-        let s = snap(vec![
-            orphan(10, "/code/app-wt/gone", true, old),  // kill
-            orphan(11, "/tmp/scratch", true, old),       // deleted, outside dev roots
-            orphan(12, "/code/app-wt/live", false, old), // cwd exists
-            orphan(13, "/code/app-wt/c", true, young),   // too young
-            protected,                                   // protected name
-            child,                                       // descendant of 10
-            young_child,                                 // young descendant
-            unknown_age,                                 // no start time
-        ]);
-        let selected = select_orphans(
-            &s,
+    fn select(s: &ProcessSnapshot) -> Vec<i32> {
+        pids(&select_orphans(
+            s,
             &[PathBuf::from("/code/app-wt")],
-            now,
+            10_000,
             ORPHAN_MIN_AGE,
             &builtin(),
-        );
-        assert_eq!(pids(&selected), vec![10, 16]);
+        ))
+    }
+
+    const OLD: u64 = 10_000 - 3_600;
+    const YOUNG: u64 = 10_000 - 30;
+
+    #[test]
+    fn orphan_selection_rules() {
+        let mut protected = orphan(14, "/code/app-wt/b", true, OLD);
+        protected.name = "claude".into();
+        protected.argv = vec!["claude".into()];
+        let mut child = orphan(16, "/code/app-wt/gone/web", true, OLD);
+        child.ppid = 10;
+        let mut child_elsewhere = orphan(15, "/somewhere", false, OLD);
+        child_elsewhere.ppid = 10;
+        let mut young_child = orphan(17, "/code/app-wt/gone", true, YOUNG);
+        young_child.ppid = 10;
+        let mut unknown_age = orphan(18, "/code/app-wt/b", true, OLD);
+        unknown_age.started_at = None;
+        let s = snap(vec![
+            proc_(1, 0, "launchd", None),
+            orphan(10, "/code/app-wt/gone", true, OLD), // kill
+            orphan(11, "/tmp/scratch", true, OLD),      // deleted, outside dev roots
+            orphan(12, "/code/app-wt/live", false, OLD), // cwd exists
+            orphan(13, "/code/app-wt/c", true, YOUNG),  // too young
+            protected,                                  // protected name
+            child_elsewhere,                            // child, cwd elsewhere
+            child,                                      // child of an orphan, deleted cwd
+            young_child,                                // young child
+            unknown_age,                                // no start time
+        ]);
+        assert_eq!(select(&s), vec![10, 16]);
+    }
+
+    /// A shell (or editor) whose directory was deleted under it is the user's
+    /// session, in an Okena pane or another terminal app.
+    #[test]
+    fn interactive_sessions_in_a_deleted_directory_are_not_orphans() {
+        let mut shell = tty(orphan(20, "/code/app-wt/gone", true, OLD));
+        shell.ppid = 50; // an Okena pane shell, child of the daemon
+        shell.name = "zsh".into();
+        let mut editor = tty(orphan(21, "/code/app-wt/gone", true, OLD));
+        editor.ppid = 20;
+        editor.name = "vim".into();
+        let mut server = orphan(22, "/code/app-wt/gone/dist", true, OLD);
+        server.ppid = 20; // `python -m http.server &` from that shell
+        let s = snap(vec![proc_(1, 0, "launchd", None), shell, editor, server]);
+        assert!(select(&s).is_empty(), "{:?}", select(&s));
+    }
+
+    #[test]
+    fn only_processes_reparented_to_a_reaper_or_the_daemon_are_orphans() {
+        let mut systemd = proc_(5, 1, "systemd", None);
+        systemd.argv = vec!["/lib/systemd/systemd".into(), "--user".into()];
+        let mut under_systemd = orphan(20, "/code/app-wt/gone", true, OLD);
+        under_systemd.ppid = 5;
+        let mut under_daemon = orphan(21, "/code/app-wt/gone", true, OLD);
+        under_daemon.ppid = 50;
+        // A live, unprotected, detached parent that does not qualify itself.
+        let host = proc_(30, 1, "electron-app", Some("/home/u"));
+        let mut under_host = orphan(31, "/code/app-wt/gone", true, OLD);
+        under_host.ppid = 30;
+        // A parent outside the snapshot (another user's) is no proof.
+        let mut under_foreign = orphan(41, "/code/app-wt/gone", true, OLD);
+        under_foreign.ppid = 40;
+        let s = snap(vec![
+            proc_(1, 0, "launchd", None),
+            systemd,
+            under_systemd,
+            under_daemon,
+            host,
+            under_host,
+            under_foreign,
+        ]);
+        assert_eq!(select(&s), vec![20, 21]);
     }
 
     #[test]
     fn linux_stat_and_cwd_parsing() {
         let stat =
             "123 (my (odd) prog) S 1 120 120 0 -1 4194560 0 0 0 0 0 0 0 0 20 0 1 0 98765 0 0";
-        assert_eq!(parse_stat_fields(stat), Some((1, 120, b'S', 98765)));
+        assert_eq!(
+            parse_stat_fields(stat),
+            Some(StatFields {
+                ppid: 1,
+                pgid: 120,
+                state: b'S',
+                tty_nr: 0,
+                start_ticks: 98765,
+            })
+        );
+        let with_tty = "7 (zsh) S 6 7 7 34817 7 4194560 0 0 0 0 0 0 0 0 20 0 1 0 555 0 0";
+        assert_eq!(parse_stat_fields(with_tty).map(|f| f.tty_nr), Some(34817));
         assert_eq!(split_deleted_suffix("/a/b (deleted)"), ("/a/b", true));
         assert_eq!(split_deleted_suffix("/a/b"), ("/a/b", false));
     }
@@ -1079,12 +1359,21 @@ mod tests {
     // ── Real processes (spawned by the test itself) ──────────────────────
 
     #[cfg(any(target_os = "macos", target_os = "linux"))]
+    /// `sleep 30` in `dir`, in a session of its own (no controlling
+    /// terminal, like a job whose terminal was closed), so it is selectable
+    /// whether or not the test runs in a terminal.
     fn spawn_sleep(dir: &Path) -> std::process::Child {
-        std::process::Command::new("sleep")
-            .arg("30")
-            .current_dir(dir)
-            .spawn()
-            .expect("spawn sleep")
+        use std::os::unix::process::CommandExt;
+        let mut command = std::process::Command::new("sleep");
+        command.arg("30").current_dir(dir);
+        // SAFETY: `setsid` is async-signal-safe and touches no Rust state.
+        unsafe {
+            command.pre_exec(|| {
+                libc::setsid();
+                Ok(())
+            });
+        }
+        command.spawn().expect("spawn sleep")
     }
 
     #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -1118,6 +1407,7 @@ mod tests {
 
         let before = wait_for_cwd(pid);
         assert!(!before.cwd_deleted);
+        assert!(!before.has_tty, "a setsid'd process has no terminal");
         assert!(path_is_inside(
             before.cwd.as_deref().unwrap(),
             &std::fs::canonicalize(&dir).unwrap()
@@ -1141,6 +1431,37 @@ mod tests {
 
         child.kill().unwrap();
         child.wait().unwrap();
+    }
+
+    /// A process in a pty session has a controlling terminal; the snapshot
+    /// reports it, so it counts as attached.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn a_process_on_a_pty_has_a_terminal() {
+        use portable_pty::{CommandBuilder, PtySize, native_pty_system};
+        let pair = native_pty_system()
+            .openpty(PtySize::default())
+            .expect("open pty");
+        let mut command = CommandBuilder::new("sleep");
+        command.arg("30");
+        let mut child = pair.slave.spawn_command(command).expect("spawn on pty");
+        let pid = child.process_id().expect("pid") as i32;
+        let mut seen = None;
+        for _ in 0..100 {
+            seen = snapshot()
+                .unwrap()
+                .processes
+                .into_iter()
+                .find(|p| p.pid == pid && p.name.contains("sleep"));
+            if seen.is_some() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+        let seen = seen.expect("sleep in the snapshot");
+        assert!(seen.has_tty, "{seen:?}");
     }
 
     #[cfg(any(target_os = "macos", target_os = "linux"))]

@@ -46,7 +46,7 @@ Per-project hooks are set through the project settings UI and persisted in `work
 
 **Async hooks** run in the background and do not block the UI. Failures produce a toast notification.
 
-**Headless hooks** run without a visible terminal (via `sh -c` on Unix, `cmd /C` on Windows). These are used for hooks that fire during teardown when creating a PTY terminal is not practical.
+**Headless hooks** run without a visible terminal (via `sh -c` on Unix, `cmd /C` on Windows). These are used for hooks that fire during teardown when creating a PTY terminal is not practical. On Unix they get the same `PATH` as hook terminals (the inherited one plus the usual user tool directories: Homebrew, `/usr/local/bin`, `~/.cargo/bin`, `~/.local/bin`, …) unless the hook's environment sets `PATH` itself, so a hook that works in a terminal also works headless when Okena was started from the Dock or a desktop entry.
 
 ### before_worktree_remove
 
@@ -58,13 +58,18 @@ down the worktree's terminals and services:
 - **Close Worktree** (dialog, sidebar): in a hook terminal you can watch. The
   removal continues when it exits 0; any other exit cancels the close and
   shows a toast.
-- **`okena worktree rm`** and **force-remove**: headless (`sh -c`), right after
-  the uncommitted-changes check and before the check that no Compose
-  container still uses the checkout. A non-zero exit or the 5-minute timeout
-  fails the removal with `before_worktree_remove hook failed: Hook failed
-  (exit N): <last lines of stderr, or of stdout when stderr is empty>`; the
-  checkout, its terminals and its project row stay. Force-remove skips the
-  hook when the project directory no longer exists.
+- **`okena worktree rm`**: headless (`sh -c`, with the same extended `PATH`
+  as a hook terminal), right after the uncommitted-changes check and before
+  the check that no Compose container still uses the checkout. A non-zero
+  exit or the 5-minute timeout fails the removal with
+  `before_worktree_remove hook failed: Hook failed (exit N): <last lines of
+  stderr, or of stdout when stderr is empty>`; the checkout, its terminals
+  and its project row stay.
+- **Force-remove** of a checkout Git no longer tracks: headless the same way,
+  but best effort. It is the only way to remove such a row, and a hook that
+  runs Git fails in that checkout, so a failure is only logged and toasted
+  and the removal goes on. The hook is skipped when the project directory no
+  longer exists.
 
 ## Hook Terminals
 

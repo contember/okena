@@ -170,8 +170,9 @@ The `before_worktree_remove` hook runs before anything is torn down, on every
 route that deletes a checkout: in a hook terminal for Close Worktree,
 headless for `okena worktree rm` and force-remove (there before the check for
 Compose containers still using the checkout, so the hook can stop them). A
-non-zero exit or a timeout keeps the worktree, its terminals and its row; see
-[hooks](hooks.md#before_worktree_remove).
+non-zero exit or a timeout keeps the worktree, its terminals and its row,
+except on force-remove of a checkout Git no longer tracks, where a failure is
+reported and the removal goes on; see [hooks](hooks.md#before_worktree_remove).
 
 Before deleting the checkout, Okena kills the worktree's terminals and waits up
 to 5 s for their processes to exit. If it cannot confirm that, the worktree is
@@ -181,11 +182,13 @@ a few seconds.
 
 Processes that escaped the terminals (a dev server a hook started with
 `& disown`) are stopped next: after the close hooks and before Git touches the
-checkout, every unprotected process whose working directory is inside the
-checkout gets `SIGTERM`, then `SIGKILL` after 3 s, with its descendants and
-process group. Okena, Claude, Codex, Docker and the programs listed in
-`process_sweep.protected_names` are never touched, and a failure here does not
-block the removal. See
+checkout, every process whose own working directory is inside the checkout
+gets `SIGTERM`, then `SIGKILL` after 3 s. Never touched: processes attached to
+a live terminal (a shell or editor of yours sitting in the checkout), apps
+from an `.app` bundle outside it, Okena, the agents, Docker, terminal
+multiplexers, editors, browsers and the programs listed in
+`process_sweep.protected_names`. A failure here does not block the removal.
+See
 [process sweep](process-sweep.md#worktree-removal).
 
 ## Monorepo Support

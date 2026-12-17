@@ -22,6 +22,13 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+/// `(project_path, compose_file)` → the project's container statuses.
+type DockerStatusSource = Arc<
+    dyn Fn(&str, &str) -> crate::ServiceResult<Vec<crate::docker_compose::DockerServiceStatus>>
+        + Send
+        + Sync,
+>;
+
 fn take_generation(next_generation: &mut u64) -> u64 {
     let generation = (*next_generation).max(1);
     *next_generation = generation.wrapping_add(1).max(1);
@@ -49,6 +56,9 @@ pub struct ServiceManager {
     docker_pollers: HashMap<String, docker::DockerPoller>,
     docker_mutations: DockerMutationQueue,
     docker_mutation_runner: Arc<dyn commands::DockerMutationRunner>,
+    /// Reads a compose project's container statuses for the status poller
+    /// (`docker_compose::poll_status`; replaced in tests).
+    docker_status_source: DockerStatusSource,
     /// Services currently undergoing port detection.
     pub(super) port_detection_active: HashMap<(String, String), PortDetectionState>,
     /// Whether the centralized port detection poller task is running.
@@ -501,6 +511,7 @@ impl ServiceManager {
             docker_pollers: HashMap::new(),
             docker_mutations: DockerMutationQueue::default(),
             docker_mutation_runner: Arc::new(commands::CommandDockerMutationRunner),
+            docker_status_source: Arc::new(crate::docker_compose::poll_status),
             port_detection_active: HashMap::new(),
             port_detection_running: false,
         }

@@ -207,6 +207,9 @@ pub struct BsdProcessInfo {
     /// Start time, seconds since the Unix epoch.
     pub start_secs: u64,
     pub zombie: bool,
+    /// The process has a controlling terminal (`e_tdev` is not `NODEV`).
+    /// Measured: a job whose session leader exited reports none.
+    pub has_tty: bool,
 }
 
 /// One `proc_pidinfo(PROC_PIDTBSDINFO)` call, `None` when the process is gone
@@ -219,6 +222,8 @@ pub fn process_bsd_info(pid: u32) -> Option<BsdProcessInfo> {
         uid: info.pbi_uid,
         start_secs: info.pbi_start_tvsec,
         zombie: info.pbi_status == libc::SZOMB,
+        // `NODEV` is `(dev_t)-1`.
+        has_tty: info.e_tdev != u32::MAX,
     })
 }
 

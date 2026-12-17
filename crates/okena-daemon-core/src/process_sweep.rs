@@ -8,15 +8,18 @@
 //!
 //! A process is killed only when all of these hold (pure rules in
 //! `okena_terminal::process_sweep::select_orphans`):
-//! - it is not protected (Okena, Claude, Codex, Docker, plus
-//!   `process_sweep.protected_names`, see `ProtectedNames`);
+//! - it is not protected (Okena, the agents, Docker, multiplexers, editors,
+//!   browsers, plus `process_sweep.protected_names`, see `ProtectedNames`),
+//!   not attached to a live terminal, not an `.app` outside the roots;
 //! - its cwd was deleted: a cwd that still exists never qualifies;
-//! - that cwd lay under a development root: the parent directory of every
-//!   tracked project and worktree checkout, and every checkout (plus its
+//! - that cwd lay under a development root: every tracked project, the
+//!   directory holding each worktree checkout, and every checkout (plus its
 //!   parent) removed during this daemon's life;
+//! - it is an orphan: its parent is init/launchd, the user's service
+//!   manager, the daemon, or a process that qualifies itself;
 //! - it is at least 60 s old.
 //!
-//! Its descendants and process group go with it. Settings:
+//! Nothing is taken because its parent or group was. Settings:
 //! `process_sweep.enabled` / `process_sweep.interval_secs` /
 //! `process_sweep.protected_names`, read every pass.
 
@@ -170,28 +173,44 @@ fn sweep_blocking(
     })
 }
 
-/// Every tracked project path and worktree checkout path.
-fn tracked_paths(workspace: &Workspace) -> Vec<PathBuf> {
-    let mut paths = Vec::new();
+/// The paths a workspace tracks, split by what they contribute to the roots.
+#[derive(Debug, Default)]
+struct TrackedPaths {
+    /// Every project's own directory (a worktree project's may be a
+    /// subdirectory of its checkout).
+    projects: Vec<PathBuf>,
+    /// Every worktree checkout.
+    checkouts: Vec<PathBuf>,
+}
+
+fn tracked_paths(workspace: &Workspace) -> TrackedPaths {
+    let mut paths = TrackedPaths::default();
     for project in &workspace.data().projects {
-        paths.push(PathBuf::from(&project.path));
+        paths.projects.push(PathBuf::from(&project.path));
         if project.worktree_info.is_some() {
-            paths.push(worktree_checkout_path(project).to_path_buf());
+            paths
+                .checkouts
+                .push(worktree_checkout_path(project).to_path_buf());
         }
     }
     paths
 }
 
-/// Development roots: the parent of every tracked path, and every removed
-/// checkout with its parent. Roots too broad to sweep (`/`, `$HOME` and its
-/// ancestors) are dropped, as are relative paths.
-fn dev_roots(tracked: &[PathBuf], removed: &[PathBuf], home: Option<&Path>) -> Vec<PathBuf> {
-    let parents = tracked.iter().filter_map(|path| path.parent());
+/// Development roots: every tracked project directory, the directory holding
+/// each worktree checkout (where sibling checkouts come and go), and every
+/// removed checkout with its parent. Not the parent of a plain project: that
+/// is usually the whole `~/code`, full of directories Okena knows nothing
+/// about. Roots too broad to sweep (`/`, `$HOME` and its ancestors) are
+/// dropped, as are relative paths.
+fn dev_roots(tracked: &TrackedPaths, removed: &[PathBuf], home: Option<&Path>) -> Vec<PathBuf> {
+    let projects = tracked.projects.iter().map(PathBuf::as_path);
+    let containers = tracked.checkouts.iter().filter_map(|path| path.parent());
     let removed = removed
         .iter()
         .flat_map(|path| std::iter::once(path.as_path()).chain(path.parent()));
     let mut seen = HashSet::new();
-    parents
+    projects
+        .chain(containers)
         .chain(removed)
         .filter(|root| root.is_absolute())
         .filter(|root| !process_sweep::is_too_broad_root(root, home))
@@ -234,33 +253,43 @@ mod tests {
     }
 
     #[test]
-    fn dev_roots_are_parents_plus_removed_checkouts() {
+    fn dev_roots_are_projects_worktree_containers_and_removed_checkouts() {
         let roots = dev_roots(
-            &paths(&[
-                "/Users/u/code/app",
-                "/Users/u/code/app-wt/feature",
-                "/Users/u/code/app-wt/other",
-                "/Users/u/code/app-wt/mono/packages/web",
-            ]),
+            &TrackedPaths {
+                projects: paths(&[
+                    "/Users/u/code/app",
+                    "/Users/u/code/app-wt/feature",
+                    "/Users/u/code/app-wt/mono/packages/web",
+                ]),
+                checkouts: paths(&["/Users/u/code/app-wt/feature", "/Users/u/code/app-wt/mono"]),
+            },
             &paths(&["/Users/u/old/app-wt/gone"]),
             Some(Path::new("/Users/u")),
         );
         assert_eq!(
             roots,
             paths(&[
-                "/Users/u/code",
+                "/Users/u/code/app",
+                "/Users/u/code/app-wt/feature",
+                "/Users/u/code/app-wt/mono/packages/web",
                 "/Users/u/code/app-wt",
-                "/Users/u/code/app-wt/mono/packages",
                 "/Users/u/old/app-wt/gone",
                 "/Users/u/old/app-wt",
             ])
+        );
+        assert!(
+            !roots.contains(&PathBuf::from("/Users/u/code")),
+            "a plain project's parent is not a root"
         );
     }
 
     #[test]
     fn dev_roots_drop_home_root_and_relative_paths() {
         let roots = dev_roots(
-            &paths(&["/Users/u/project", "/Users/u", "/top", "relative/x"]),
+            &TrackedPaths {
+                projects: paths(&["/Users/u", "/", "relative/x"]),
+                checkouts: paths(&["/Users/u/wt", "/top"]),
+            },
             &paths(&["/Users/u"]),
             Some(Path::new("/Users/u")),
         );

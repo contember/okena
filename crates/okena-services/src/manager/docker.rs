@@ -21,6 +21,13 @@ const DOCKER_POLL_INTERVAL: Duration = Duration::from_secs(5);
 /// only containers changed outside Okena wait this long to show up.
 const DOCKER_IDLE_POLL_INTERVAL: Duration = Duration::from_secs(60);
 
+/// Polls a new poller makes on the short cadence before it may go idle
+/// (about two minutes). A project's stack is often started by Okena itself
+/// right as the poller starts, through a hook (`on_project_open`,
+/// `after_worktree_create`: `docker compose up -d`) rather than the service
+/// panel, and its containers appear only after images are pulled and built.
+const DOCKER_STARTUP_POLLS: u32 = 24;
+
 /// How long after an Okena mutation finishes the poller stays on
 /// [`DOCKER_POLL_INTERVAL`], so a container that settles (or falls over)
 /// shortly after `compose up` / `stop` is seen promptly.
@@ -42,13 +49,16 @@ struct PollActivity {
     snapshot_pending: bool,
     /// Polls that failed in a row (0 after a success).
     consecutive_failures: u32,
+    /// Polls made since the poller started.
+    polls_done: u32,
 }
 
 /// Delay before the next docker status poll:
 /// - after failures, back off 5 s → 10 s → 20 s → 40 s → 60 s (cap);
-/// - [`DOCKER_POLL_INTERVAL`] while a service is active, an Okena mutation
-///   is in flight or finished less than [`DOCKER_MUTATION_SETTLE`] ago, or
-///   the last poll found no snapshot yet;
+/// - [`DOCKER_POLL_INTERVAL`] for the first [`DOCKER_STARTUP_POLLS`] polls,
+///   while a service is active, an Okena mutation is in flight or finished
+///   less than [`DOCKER_MUTATION_SETTLE`] ago, or the last poll found no
+///   snapshot yet;
 /// - [`DOCKER_IDLE_POLL_INTERVAL`] otherwise.
 fn next_poll_delay(activity: PollActivity) -> Duration {
     if activity.consecutive_failures > 0 {
@@ -59,7 +69,8 @@ fn next_poll_delay(activity: PollActivity) -> Duration {
     let settling = activity
         .since_mutation_finished
         .is_some_and(|since| since < DOCKER_MUTATION_SETTLE);
-    if activity.any_service_active
+    if activity.polls_done < DOCKER_STARTUP_POLLS
+        || activity.any_service_active
         || activity.mutation_in_flight
         || activity.snapshot_pending
         || settling
@@ -87,6 +98,12 @@ impl DockerPoller {
     /// Poll now instead of at the end of the current wait.
     pub(super) fn wake(&self) {
         let _ = self.wake.try_send(());
+    }
+
+    /// Whether the poller task has ended (it dropped its doorbell).
+    #[cfg(test)]
+    pub(super) fn has_exited(&self) -> bool {
+        self.wake.is_closed()
     }
 }
 
@@ -499,7 +516,7 @@ impl ServiceManager {
     /// Start a background poller that updates Docker service statuses, every
     /// 5 s while something runs and every 60 s while nothing does (see
     /// [`next_poll_delay`]). [`Self::wake_docker_poller`] cuts a wait short.
-    fn start_docker_status_poller(
+    pub(super) fn start_docker_status_poller(
         &mut self,
         project_id: &str,
         project_path: &str,
@@ -525,6 +542,7 @@ impl ServiceManager {
         let pid = project_id.to_string();
         let path = project_path.to_string();
         let file = compose_file.to_string();
+        let poll_status = self.docker_status_source.clone();
 
         cx.spawn_main(async move |this, cx| {
             // Small initial delay, spread across the poll window so N projects
@@ -576,12 +594,14 @@ impl ServiceManager {
 
                 let path_clone = path.clone();
                 let file_clone = file.clone();
+                let poll_status = poll_status.clone();
                 let result = smol::unblock(move || {
                     okena_core::process::with_lane(okena_core::process::Lane::Poll, || {
-                        docker_compose::poll_status(&path_clone, &file_clone)
+                        poll_status(&path_clone, &file_clone)
                     })
                 })
                 .await;
+                activity.polls_done = activity.polls_done.saturating_add(1);
 
                 if cancel.load(Ordering::Relaxed) {
                     return;
@@ -798,7 +818,18 @@ mod tests {
 
     #[test]
     fn poll_delay_is_short_while_active_and_long_while_idle() {
-        let idle = PollActivity::default();
+        let starting = PollActivity::default();
+        assert_eq!(next_poll_delay(starting), DOCKER_POLL_INTERVAL);
+        let last_startup_poll = PollActivity {
+            polls_done: DOCKER_STARTUP_POLLS - 1,
+            ..starting
+        };
+        assert_eq!(next_poll_delay(last_startup_poll), DOCKER_POLL_INTERVAL);
+
+        let idle = PollActivity {
+            polls_done: DOCKER_STARTUP_POLLS,
+            ..starting
+        };
         assert_eq!(next_poll_delay(idle), DOCKER_IDLE_POLL_INTERVAL);
         assert_eq!(DOCKER_IDLE_POLL_INTERVAL, Duration::from_secs(60));
 

@@ -295,7 +295,8 @@ fn spawn_content_search(
 }
 
 /// Run an owned physical-project operation (checkout removal, directory rename)
-/// as its own LocalSet task and reply when it finishes.
+/// or another long command (a killing process sweep) as its own LocalSet task
+/// and reply when it finishes.
 ///
 /// There is one bridge consumer: awaiting a multi-second checkout removal in the
 /// loop body queues every unrelated key and resize behind it. The operation keeps
@@ -1696,24 +1697,29 @@ where
     // after the dirty refusal (a refused removal runs nothing) and before the
     // Compose preflight, because stopping the checkout's containers is what
     // the hook is typically for. Headless, so nothing new opens a terminal in
-    // a checkout about to be torn down. A failure leaves everything as it was.
+    // a checkout about to be torn down. On the standard route a failure leaves
+    // everything as it was. Force-remove of an orphaned checkout is the only
+    // way out of a row Git no longer knows, and a hook that runs Git fails
+    // there by construction, so there a failure is only reported.
     let hook_plan = plan.clone();
     let hook_globals = global_hooks.clone();
     let hook_monitor_blocking = hook_monitor.clone();
-    match runtime
+    let hook_result = match runtime
         .spawn_blocking(move || {
             hook_plan.fire_before_remove_headless(&hook_globals, hook_monitor_blocking.as_ref())
         })
         .await
     {
-        Ok(Ok(())) => {}
-        Ok(Err(error)) => {
+        Ok(result) => result,
+        Err(error) => Err(format!("before_worktree_remove hook task failed: {error}")),
+    };
+    if let Err(error) = hook_result {
+        if plan.is_orphaned() {
+            // The hook monitor already toasts the failure itself.
+            log::warn!("force-removing orphaned worktree {project_id} anyway: {error}");
+        } else {
             release_owned_project_claim(workspace, &project_id);
             return CommandResult::Err(format!("{error}; worktree not removed"));
-        }
-        Err(error) => {
-            release_owned_project_claim(workspace, &project_id);
-            return CommandResult::Err(format!("before_worktree_remove hook task failed: {error}"));
         }
     }
     let safety_targets = {
@@ -3214,15 +3220,22 @@ pub async fn daemon_command_loop(
                     }
 
                     // ── Processes ────────────────────────────────────────────────
+                    // Detached: a killing pass waits up to 3 s + 1 s for its
+                    // targets to exit, and the loop must keep serving meanwhile.
                     ActionRequest::SweepProcesses { dry_run } => {
                         let protected = settings.lock().process_sweep.protection();
-                        crate::process_sweep::sweep_action(
-                            &workspace,
-                            hook_monitor.as_ref(),
-                            protected,
-                            dry_run,
-                        )
-                        .await
+                        let workspace = workspace.clone();
+                        let hook_monitor = hook_monitor.clone();
+                        spawn_owned_project_operation(reply, async move {
+                            crate::process_sweep::sweep_action(
+                                &workspace,
+                                hook_monitor.as_ref(),
+                                protected,
+                                dry_run,
+                            )
+                            .await
+                        });
+                        continue;
                     }
 
                     // Session parsing, migration, and worktree validation touch
@@ -10130,6 +10143,74 @@ mod tests {
         assert!(
             events.lock().is_empty(),
             "no terminal teardown before the hook"
+        );
+        std::fs::remove_dir_all(fixture).expect("remove fixture");
+    }
+
+    /// Force-remove is the only way out of an orphaned row, and a hook that
+    /// runs Git fails in such a checkout: its failure must not block it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn failing_before_remove_hook_does_not_block_orphaned_force_remove() {
+        let (fixture, workspace) = direct_removal_fixture("before-remove-orphan");
+        let marker = fixture.join("hook-ran");
+        // Git forgets the checkout; its directory and `.git` pointer remain.
+        std::fs::remove_dir_all(fixture.join("main/.git/worktrees/worktree"))
+            .expect("drop the worktree's Git metadata");
+        let plan = {
+            let mut ws = workspace.lock();
+            claim_owned_project_operation(&mut ws, "wt1").expect("claim");
+            ws.begin_orphaned_worktree_removal("wt1")
+                .expect("orphaned plan")
+        };
+        assert!(plan.is_orphaned());
+        let project_path = fixture.join("worktree").to_string_lossy().into_owned();
+        let backend: Arc<dyn TerminalBackend> = Arc::new(RenameRecordingBackend {
+            events: Arc::new(Mutex::new(Vec::new())),
+            next_id: std::sync::atomic::AtomicUsize::new(1),
+            fail_after: None,
+        });
+        let terminals: TerminalsRegistry = Arc::new(Mutex::new(HashMap::new()));
+        let service_manager = Arc::new(Mutex::new(ServiceManager::new(
+            backend.clone(),
+            terminals.clone(),
+        )));
+        let (workspace_tick, _) = watch::channel(0u64);
+        let (service_tick, _) = watch::channel(0u64);
+        let deadlines: SoftCloseDeadlines = Default::default();
+        let mut focus_manager = FocusManager::new();
+        // Fails because Git cannot use the checkout; the marker proves it ran
+        // and failed.
+        let hook = format!(
+            "git rev-parse --git-dir >/dev/null 2>&1 && exit 0; touch '{}'; exit 7",
+            marker.display()
+        );
+
+        let result = run_worktree_removal_plan(
+            plan,
+            project_path,
+            true,
+            before_remove_hooks(hook),
+            &workspace,
+            &workspace_tick,
+            &None,
+            &None,
+            &mut focus_manager,
+            &backend,
+            &terminals,
+            &default_settings(),
+            &service_manager,
+            &service_tick,
+            &deadlines,
+            &tokio::runtime::Handle::current(),
+            |_| Err("reached the preflight".to_string()),
+            |_plan, _force| panic!("physical removal must not run"),
+        )
+        .await;
+
+        assert!(marker.exists(), "the hook ran and failed");
+        assert!(
+            matches!(result, CommandResult::Err(ref error) if error.contains("reached the preflight")),
+            "the failed hook must not stop force-remove: {result:?}"
         );
         std::fs::remove_dir_all(fixture).expect("remove fixture");
     }

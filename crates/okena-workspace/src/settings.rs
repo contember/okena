@@ -137,7 +137,7 @@ pub struct ProcessSweepSettings {
     )]
     pub interval_secs: u32,
     /// Program names protected on top of the built-in ones (Okena, Claude,
-    /// Codex, Docker), matched case-insensitively as whole words (see
+    /// Codex, Docker, terminal multiplexers, editors, browsers), matched case-insensitively as whole words (see
     /// `okena_terminal::process_sweep::ProtectedNames`). Applies to the sweep
     /// and to the process stop of every worktree removal. Default: empty.
     #[serde(default)]

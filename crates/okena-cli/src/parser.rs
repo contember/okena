@@ -584,13 +584,16 @@ pub enum AiCmd {
 
 #[derive(Subcommand)]
 pub enum ProcessesCmd {
-    /// Orphaned processes whose deleted working directory lay under a
-    /// project's or worktree's parent directory (dry run by default)
+    /// Orphaned processes whose deleted working directory lay in a project,
+    /// a worktree directory or a removed checkout (dry run by default)
     ///
     /// One tab-separated line per process: pid, name, cwd, argv. With
     /// `--kill`: pid, outcome (`terminated`, `killed`, `survived`, `gone`,
-    /// `skipped`), name, cwd, argv. Processes younger than 60 s and protected
-    /// ones (agents, Okena, Docker, browsers) are never listed.
+    /// `skipped`), name, cwd, argv. Only detached processes whose parent is
+    /// gone qualify; never listed: processes younger than 60 s, ones attached
+    /// to a live terminal, apps from an `.app` bundle, and protected programs
+    /// (Okena, Claude, Codex, Docker, terminal multiplexers, editors,
+    /// browsers, and `process_sweep.protected_names`).
     Orphans {
         /// Stop them: SIGTERM, then SIGKILL after 3 s
         #[arg(long)]
