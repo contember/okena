@@ -79,6 +79,11 @@ fn filesystem_object_identity(path: &Path) -> Option<FilesystemObjectIdentity> {
 pub struct VerifiedWorktree {
     parent_path: PathBuf,
     checkout_path: PathBuf,
+    /// Where `checkout_path` led: a checkout moved away and replaced by a
+    /// symlink to it keeps its identity, but not this.
+    canonical_path: PathBuf,
+    /// The checkout's `<common dir>/worktrees/<name>`.
+    admin_dir: PathBuf,
     identity: FilesystemObjectIdentity,
 }
 
@@ -90,6 +95,65 @@ impl VerifiedWorktree {
     pub fn parent_path(&self) -> &Path {
         &self.parent_path
     }
+
+    /// Check again that the path still leads to the checkout that was verified.
+    pub fn revalidate(&self) -> GitResult<()> {
+        revalidate_verified_worktree(self)
+    }
+
+    /// Refuse a locked worktree, as `git worktree remove` does even with one
+    /// `--force`.
+    pub fn check_unlocked(&self) -> GitResult<()> {
+        let reason = match std::fs::read(self.admin_dir.join("locked")) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => {
+                return Err(unsafe_worktree(
+                    &self.checkout_path,
+                    format!("could not tell whether the worktree is locked: {error}"),
+                ));
+            }
+            Ok(reason) => String::from_utf8_lossy(&reason).trim().to_string(),
+        };
+        let reason = if reason.is_empty() {
+            String::new()
+        } else {
+            format!(" ({reason})")
+        };
+        Err(unsafe_worktree(
+            &self.checkout_path,
+            format!("the worktree is locked{reason}; run `git worktree unlock` on it first"),
+        ))
+    }
+
+    /// Refuse a checkout with populated submodules, by the same rule as
+    /// `git worktree remove` without `--force`.
+    pub fn check_no_submodules(&self) -> GitResult<()> {
+        let refused = || {
+            Err(unsafe_worktree(
+                &self.checkout_path,
+                "the worktree contains submodules; pass force=true to remove it",
+            ))
+        };
+        if self.admin_dir.join("modules").is_dir() {
+            return refused();
+        }
+        let repo = fresh_repo(&self.checkout_path)?;
+        // An index gix cannot read is left for Git itself to judge.
+        let Ok(index) = repo.index_or_empty() else {
+            return Ok(());
+        };
+        let populated = index.entries().iter().any(|entry| {
+            entry.mode == gix::index::entry::Mode::COMMIT
+                && gix::path::try_from_bstr(entry.path(&index))
+                    .is_ok_and(|path| self.checkout_path.join(path).join(".git").exists())
+        });
+        if populated { refused() } else { Ok(()) }
+    }
+}
+
+fn canonical_checkout(path: &Path) -> GitResult<PathBuf> {
+    std::fs::canonicalize(path)
+        .map_err(|error| unsafe_worktree(path, format!("checkout cannot be resolved: {error}")))
 }
 
 fn unsafe_worktree(path: &Path, reason: impl Into<String>) -> GitError {
@@ -159,6 +223,8 @@ pub fn verify_linked_worktree_fresh(
 
     Ok(VerifiedWorktree {
         parent_path: parent_path.to_path_buf(),
+        canonical_path: canonical_checkout(&checkout_root)?,
+        admin_dir: checkout_repo.git_dir().to_path_buf(),
         checkout_path: checkout_root,
         identity,
     })
@@ -166,7 +232,7 @@ pub fn verify_linked_worktree_fresh(
 
 fn revalidate_verified_worktree(verified: &VerifiedWorktree) -> GitResult<()> {
     let current = verify_linked_worktree_fresh(&verified.parent_path, &verified.checkout_path)?;
-    if current.identity != verified.identity {
+    if current.identity != verified.identity || current.canonical_path != verified.canonical_path {
         return Err(unsafe_worktree(
             &verified.checkout_path,
             "checkout directory identity changed",
@@ -187,6 +253,8 @@ fn revalidate_verified_worktree(verified: &VerifiedWorktree) -> GitResult<()> {
 pub struct OrphanedWorktree {
     parent_path: PathBuf,
     checkout_path: PathBuf,
+    /// See [`VerifiedWorktree`].
+    canonical_path: PathBuf,
     /// The pruned `<parent common dir>/worktrees/<name>` the `.git` file names.
     gitdir: PathBuf,
     identity: FilesystemObjectIdentity,
@@ -199,6 +267,11 @@ impl OrphanedWorktree {
 
     pub fn parent_path(&self) -> &Path {
         &self.parent_path
+    }
+
+    /// Check again that the path still leads to the checkout that was verified.
+    pub fn revalidate(&self) -> GitResult<()> {
+        revalidate_orphaned_worktree(self)
     }
 }
 
@@ -285,6 +358,7 @@ pub fn verify_orphaned_worktree(
     Ok(OrphanedWorktree {
         parent_path: parent_path.to_path_buf(),
         checkout_path: checkout_path.to_path_buf(),
+        canonical_path: canonical_checkout(checkout_path)?,
         gitdir,
         identity,
     })
@@ -292,7 +366,10 @@ pub fn verify_orphaned_worktree(
 
 fn revalidate_orphaned_worktree(orphaned: &OrphanedWorktree) -> GitResult<()> {
     let current = verify_orphaned_worktree(&orphaned.parent_path, &orphaned.checkout_path)?;
-    if current.identity != orphaned.identity || current.gitdir != orphaned.gitdir {
+    if current.identity != orphaned.identity
+        || current.canonical_path != orphaned.canonical_path
+        || current.gitdir != orphaned.gitdir
+    {
         return Err(unsafe_worktree(
             &orphaned.checkout_path,
             "orphaned checkout changed since it was verified",
@@ -730,6 +807,7 @@ pub fn remove_worktree(verified: &VerifiedWorktree, force: bool) -> GitResult<()
 /// prune stale worktree metadata.
 /// Much faster than `git worktree remove` which does expensive status checks.
 /// Only safe when the caller has already handled dirty state (stash/discard).
+/// A locked worktree is refused, as by `git worktree remove`.
 ///
 /// Note: `git worktree prune` removes ALL stale entries (not just the one we deleted).
 /// This is safe because prune only acts on entries whose directories no longer exist,
@@ -743,6 +821,7 @@ fn remove_worktree_fast_with(
     remove_dir_all: impl FnMut(&Path) -> std::io::Result<()>,
 ) -> GitResult<()> {
     revalidate_verified_worktree(verified)?;
+    verified.check_unlocked()?;
     quarantine_and_delete(
         &verified.checkout_path,
         &verified.identity,
