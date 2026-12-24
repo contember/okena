@@ -26,6 +26,8 @@ pub struct ProjectLifecycleTracker {
     /// Pending worktree close operations waiting for a hook terminal to exit.
     /// Keyed by hook terminal_id.
     pending_worktree_closes: HashMap<String, PendingWorktreeClose>,
+    /// The checkout each of those closes was decided for, by project id.
+    closing_checkouts: HashMap<String, okena_git::VerifiedWorktree>,
 }
 
 impl ProjectLifecycleTracker {
@@ -63,6 +65,7 @@ impl ProjectLifecycleTracker {
 
     pub fn finish_closing(&mut self, project_id: &str) {
         self.closing.remove(project_id);
+        self.closing_checkouts.remove(project_id);
     }
 
     pub fn is_closing(&self, project_id: &str) -> bool {
@@ -107,6 +110,7 @@ impl ProjectLifecycleTracker {
     /// their local flag so an aborted close doesn't strand the row "Closing…".
     pub fn retain_closing(&mut self, keep: &HashSet<String>) {
         self.closing.retain(|id| keep.contains(id));
+        self.closing_checkouts.retain(|id, _| keep.contains(id));
     }
 
     // === worktree removal ===
@@ -126,8 +130,16 @@ impl ProjectLifecycleTracker {
     // === pending worktree closes ===
 
     /// Register a pending worktree close and mark the project as closing.
-    pub fn register_pending_close(&mut self, pending: PendingWorktreeClose) {
+    pub fn register_pending_close(
+        &mut self,
+        pending: PendingWorktreeClose,
+        checkout: Option<okena_git::VerifiedWorktree>,
+    ) {
         self.closing.insert(pending.project_id.clone());
+        if let Some(checkout) = checkout {
+            self.closing_checkouts
+                .insert(pending.project_id.clone(), checkout);
+        }
         self.pending_worktree_closes
             .insert(pending.hook_terminal_id.clone(), pending);
     }
@@ -144,12 +156,20 @@ impl ProjectLifecycleTracker {
         self.pending_worktree_closes.remove(hook_terminal_id)
     }
 
+    /// Take the checkout the project's close was decided for.
+    pub fn take_closing_checkout(
+        &mut self,
+        project_id: &str,
+    ) -> Option<okena_git::VerifiedWorktree> {
+        self.closing_checkouts.remove(project_id)
+    }
+
     /// Cancel a pending worktree close: remove it and unmark the project as
     /// closing. Returns the affected project id (if any) so the caller can clear
     /// the wire-facing `is_closing` marker too.
     pub fn cancel_pending_close(&mut self, hook_terminal_id: &str) -> Option<String> {
         let pending = self.take_pending_close(hook_terminal_id)?;
-        self.closing.remove(&pending.project_id);
+        self.finish_closing(&pending.project_id);
         Some(pending.project_id)
     }
 }
@@ -200,14 +220,14 @@ mod tests {
     #[test]
     fn pending_close_marks_project_closing() {
         let mut tracker = ProjectLifecycleTracker::new();
-        tracker.register_pending_close(pending("p1", "hook1"));
+        tracker.register_pending_close(pending("p1", "hook1"), None);
         assert!(tracker.is_closing("p1"));
     }
 
     #[test]
     fn take_pending_close_removes_entry() {
         let mut tracker = ProjectLifecycleTracker::new();
-        tracker.register_pending_close(pending("p1", "hook1"));
+        tracker.register_pending_close(pending("p1", "hook1"), None);
         let taken = tracker.take_pending_close("hook1");
         assert!(taken.is_some());
         assert!(tracker.take_pending_close("hook1").is_none());
@@ -218,7 +238,7 @@ mod tests {
     #[test]
     fn cancel_pending_close_clears_closing() {
         let mut tracker = ProjectLifecycleTracker::new();
-        tracker.register_pending_close(pending("p1", "hook1"));
+        tracker.register_pending_close(pending("p1", "hook1"), None);
         tracker.cancel_pending_close("hook1");
         assert!(!tracker.is_closing("p1"));
     }
@@ -226,8 +246,8 @@ mod tests {
     #[test]
     fn pending_close_terminal_ids_is_a_snapshot() {
         let mut tracker = ProjectLifecycleTracker::new();
-        tracker.register_pending_close(pending("p1", "hook1"));
-        tracker.register_pending_close(pending("p2", "hook2"));
+        tracker.register_pending_close(pending("p1", "hook1"), None);
+        tracker.register_pending_close(pending("p2", "hook2"), None);
         let mut ids = tracker.pending_close_terminal_ids();
         ids.sort();
         assert_eq!(ids, ["hook1", "hook2"]);

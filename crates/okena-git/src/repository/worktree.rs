@@ -70,6 +70,39 @@ fn filesystem_object_identity(path: &Path) -> Option<FilesystemObjectIdentity> {
     }
 }
 
+/// A directory's filesystem identity, held open on Unix so that it cannot pass
+/// to another directory: a deleted checkout's inode is reused at once when the
+/// path is created again. Windows file ids carry a reuse counter instead, and
+/// an open handle there would block the removal.
+#[derive(Clone, Debug)]
+struct PinnedDirectory {
+    identity: FilesystemObjectIdentity,
+    #[cfg(unix)]
+    _handle: std::sync::Arc<std::fs::File>,
+}
+
+impl PinnedDirectory {
+    #[cfg(unix)]
+    fn open(path: &Path) -> Option<Self> {
+        use std::os::unix::fs::MetadataExt as _;
+
+        let handle = std::fs::File::open(path).ok()?;
+        let metadata = handle.metadata().ok()?;
+        Some(Self {
+            identity: FilesystemObjectIdentity::Unix {
+                device: metadata.dev(),
+                inode: metadata.ino(),
+            },
+            _handle: std::sync::Arc::new(handle),
+        })
+    }
+
+    #[cfg(not(unix))]
+    fn open(path: &Path) -> Option<Self> {
+        filesystem_object_identity(path).map(|identity| Self { identity })
+    }
+}
+
 /// Freshly verified ownership of one linked worktree checkout.
 ///
 /// This token is intentionally produced without the status-path repository
@@ -84,7 +117,7 @@ pub struct VerifiedWorktree {
     canonical_path: PathBuf,
     /// The checkout's `<common dir>/worktrees/<name>`.
     admin_dir: PathBuf,
-    identity: FilesystemObjectIdentity,
+    directory: PinnedDirectory,
 }
 
 impl VerifiedWorktree {
@@ -137,16 +170,27 @@ impl VerifiedWorktree {
         if self.admin_dir.join("modules").is_dir() {
             return refused();
         }
-        let repo = fresh_repo(&self.checkout_path)?;
-        // An index gix cannot read is left for Git itself to judge.
-        let Ok(index) = repo.index_or_empty() else {
-            return Ok(());
-        };
-        let populated = index.entries().iter().any(|entry| {
-            entry.mode == gix::index::entry::Mode::COMMIT
-                && gix::path::try_from_bstr(entry.path(&index))
+        let root = path_str(&self.checkout_path)?;
+        let output = safe_output(command("git").args(["-C", root, "ls-files", "--stage", "-z"]))?;
+        if !output.status.success() {
+            return Err(unsafe_worktree(
+                &self.checkout_path,
+                format!(
+                    "could not tell whether the worktree contains submodules: {}",
+                    String::from_utf8_lossy(&output.stderr).trim()
+                ),
+            ));
+        }
+        // `<mode> <object> <stage>\t<path>`; mode 160000 is a submodule.
+        let populated = output
+            .stdout
+            .split(|byte| *byte == 0)
+            .filter(|entry| entry.starts_with(b"160000 "))
+            .filter_map(|entry| entry.splitn(2, |byte| *byte == b'\t').nth(1))
+            .any(|path| {
+                gix::path::try_from_byte_slice(path)
                     .is_ok_and(|path| self.checkout_path.join(path).join(".git").exists())
-        });
+            });
         if populated { refused() } else { Ok(()) }
     }
 }
@@ -182,7 +226,7 @@ pub fn verify_linked_worktree_fresh(
         .workdir()
         .ok_or_else(|| unsafe_worktree(checkout_path, "checkout repository has no work directory"))?
         .to_path_buf();
-    let identity = filesystem_object_identity(&checkout_root).ok_or_else(|| {
+    let directory = PinnedDirectory::open(&checkout_root).ok_or_else(|| {
         unsafe_worktree(
             &checkout_root,
             "checkout filesystem identity is unavailable",
@@ -213,7 +257,7 @@ pub fn verify_linked_worktree_fresh(
         .into_iter()
         .filter_map(|proxy| proxy.base().ok())
         .filter_map(|path| filesystem_object_identity(&path))
-        .any(|registered| registered == identity);
+        .any(|registered| registered == directory.identity);
     if !registered {
         return Err(unsafe_worktree(
             checkout_path,
@@ -226,13 +270,15 @@ pub fn verify_linked_worktree_fresh(
         canonical_path: canonical_checkout(&checkout_root)?,
         admin_dir: checkout_repo.git_dir().to_path_buf(),
         checkout_path: checkout_root,
-        identity,
+        directory,
     })
 }
 
 fn revalidate_verified_worktree(verified: &VerifiedWorktree) -> GitResult<()> {
     let current = verify_linked_worktree_fresh(&verified.parent_path, &verified.checkout_path)?;
-    if current.identity != verified.identity || current.canonical_path != verified.canonical_path {
+    if current.directory.identity != verified.directory.identity
+        || current.canonical_path != verified.canonical_path
+    {
         return Err(unsafe_worktree(
             &verified.checkout_path,
             "checkout directory identity changed",
@@ -257,7 +303,7 @@ pub struct OrphanedWorktree {
     canonical_path: PathBuf,
     /// The pruned `<parent common dir>/worktrees/<name>` the `.git` file names.
     gitdir: PathBuf,
-    identity: FilesystemObjectIdentity,
+    directory: PinnedDirectory,
 }
 
 impl OrphanedWorktree {
@@ -351,7 +397,7 @@ pub fn verify_orphaned_worktree(
         ));
     }
 
-    let identity = filesystem_object_identity(checkout_path).ok_or_else(|| {
+    let directory = PinnedDirectory::open(checkout_path).ok_or_else(|| {
         unsafe_worktree(checkout_path, "checkout filesystem identity is unavailable")
     })?;
 
@@ -360,13 +406,13 @@ pub fn verify_orphaned_worktree(
         checkout_path: checkout_path.to_path_buf(),
         canonical_path: canonical_checkout(checkout_path)?,
         gitdir,
-        identity,
+        directory,
     })
 }
 
 fn revalidate_orphaned_worktree(orphaned: &OrphanedWorktree) -> GitResult<()> {
     let current = verify_orphaned_worktree(&orphaned.parent_path, &orphaned.checkout_path)?;
-    if current.identity != orphaned.identity
+    if current.directory.identity != orphaned.directory.identity
         || current.canonical_path != orphaned.canonical_path
         || current.gitdir != orphaned.gitdir
     {
@@ -389,7 +435,7 @@ pub fn remove_orphaned_worktree(orphaned: &OrphanedWorktree) -> GitResult<()> {
     revalidate_orphaned_worktree(orphaned)?;
     quarantine_and_delete(
         &orphaned.checkout_path,
-        &orphaned.identity,
+        &orphaned.directory.identity,
         &orphaned.parent_path,
         |path| std::fs::remove_dir_all(path),
     )
@@ -824,7 +870,7 @@ fn remove_worktree_fast_with(
     verified.check_unlocked()?;
     quarantine_and_delete(
         &verified.checkout_path,
-        &verified.identity,
+        &verified.directory.identity,
         &verified.parent_path,
         remove_dir_all,
     )

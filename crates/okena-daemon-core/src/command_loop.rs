@@ -1741,6 +1741,17 @@ where
         release_owned_project_claim(workspace, &project_id);
         return CommandResult::Err(error);
     }
+    // The hook can change what the first preflight saw (new files, a lock,
+    // another checkout at the path). Refuse while the runtimes still run.
+    let recheck_plan = plan.clone();
+    let recheck = runtime
+        .spawn_blocking(move || recheck_plan.preflight_remove(force))
+        .await
+        .unwrap_or_else(|error| Err(format!("worktree removal preflight failed: {error}")));
+    if let Err(error) = recheck {
+        release_owned_project_claim(workspace, &project_id);
+        return CommandResult::Err(error);
+    }
     release_owned_project_claim(workspace, &project_id);
     let quiesced = match begin_project_runtimes_quiesce(
         std::slice::from_ref(&project_id),
@@ -10288,6 +10299,136 @@ mod tests {
         );
         assert!(events.lock().is_empty(), "no terminal teardown");
         std::fs::remove_dir_all(fixture).expect("remove fixture");
+    }
+
+    /// What the hook changed is seen before the terminals and services stop.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn checkout_changed_by_the_before_remove_hook_is_refused_before_teardown() {
+        let lock = "git worktree lock .";
+        #[cfg(windows)]
+        let write = "echo x> new.txt";
+        #[cfg(not(windows))]
+        let write = "echo x > new.txt";
+
+        for (label, hook, force) in [("hook-writes", write, false), ("hook-locks", lock, true)] {
+            let (fixture, workspace) = direct_removal_fixture(label);
+            let worktree = fixture.join("worktree");
+            let before = serde_json::to_value(workspace.lock().data()).expect("snapshot workspace");
+            let events = Arc::new(Mutex::new(Vec::new()));
+            let backend: Arc<dyn TerminalBackend> = Arc::new(RenameRecordingBackend {
+                events: events.clone(),
+                next_id: std::sync::atomic::AtomicUsize::new(1),
+                fail_after: None,
+            });
+            let terminals: TerminalsRegistry = Arc::new(Mutex::new(HashMap::new()));
+            let service_manager = Arc::new(Mutex::new(ServiceManager::new(
+                backend.clone(),
+                terminals.clone(),
+            )));
+            let (workspace_tick, _) = watch::channel(0u64);
+            let (service_tick, _) = watch::channel(0u64);
+            let deadlines: SoftCloseDeadlines = Default::default();
+            let mut focus_manager = FocusManager::new();
+
+            let result = remove_worktree_project_off_reactor_with(
+                "wt1".to_string(),
+                force,
+                before_remove_hooks(hook.to_string()),
+                &workspace,
+                &workspace_tick,
+                &None,
+                &None,
+                &mut focus_manager,
+                &backend,
+                &terminals,
+                &default_settings(),
+                &service_manager,
+                &service_tick,
+                &deadlines,
+                &tokio::runtime::Handle::current(),
+                |_| Ok(()),
+                |_plan, _force| Err("reached the physical removal".to_string()),
+            )
+            .await;
+
+            assert!(
+                matches!(result, CommandResult::Err(ref error)
+                    if !error.contains("reached the physical removal")),
+                "{label}: {result:?}"
+            );
+            assert!(events.lock().is_empty(), "{label}: no terminal teardown");
+            assert!(worktree.is_dir(), "{label}: the checkout survives");
+            assert!(
+                !workspace.lock().is_project_closing("wt1"),
+                "{label}: claim released"
+            );
+            assert_eq!(
+                serde_json::to_value(workspace.lock().data()).expect("snapshot workspace"),
+                before
+            );
+            std::fs::remove_dir_all(fixture).expect("remove fixture");
+        }
+    }
+
+    /// The close plans its removal only after the hook exits, but for the
+    /// checkout it was asked to close.
+    #[test]
+    fn close_refuses_a_checkout_created_again_while_its_hook_ran() {
+        for replaced in [false, true] {
+            let (fixture, workspace) = direct_removal_fixture("close-replaced");
+            let worktree = fixture.join("worktree");
+            let backend: Arc<dyn TerminalBackend> = Arc::new(RenameRecordingBackend {
+                events: Default::default(),
+                next_id: std::sync::atomic::AtomicUsize::new(1),
+                fail_after: None,
+            });
+            let terminals: TerminalsRegistry = Arc::new(Mutex::new(HashMap::new()));
+            let hook_runner = Some(okena_hooks::HookRunner::new(backend, terminals));
+            let (workspace_tick, _) = watch::channel(0u64);
+            let mut cx = DaemonWorkspaceCx::new(&workspace_tick, &hook_runner, &None);
+            let hooks = before_remove_hooks("exit 0".to_string());
+            let mut ws = workspace.lock();
+            ws.close_worktree_after_merge(
+                &mut FocusManager::new(),
+                "wt1",
+                false,
+                false,
+                false,
+                false,
+                false,
+                false,
+                &hooks,
+                &Default::default(),
+                &mut cx,
+            )
+            .expect("the close starts and waits for its hook");
+            let pending = ws.pending_worktree_close_terminal_ids();
+            assert_eq!(pending.len(), 1, "one close waits for its hook");
+
+            if replaced {
+                let path = worktree.to_str().expect("utf-8 worktree path");
+                for args in [
+                    &["branch", "second"][..],
+                    &["worktree", "remove", path],
+                    &["worktree", "add", "-q", path, "second"],
+                ] {
+                    let output = std::process::Command::new("git")
+                        .args(args)
+                        .current_dir(fixture.join("main"))
+                        .output()
+                        .expect("run git");
+                    assert!(output.status.success(), "git {args:?}: {output:?}");
+                }
+            }
+            ws.take_pending_worktree_close(&pending[0])
+                .expect("the hook exit claims the close");
+
+            let plan = ws.begin_worktree_removal("wt1", &hooks, &mut cx);
+            assert_eq!(plan.is_err(), replaced, "{:?}", plan.err());
+            assert!(worktree.is_dir());
+            drop(ws);
+            std::fs::remove_dir_all(fixture).expect("remove fixture");
+        }
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

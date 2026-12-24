@@ -165,18 +165,18 @@ impl WorktreeRemovalPlan {
         matches!(self.target, WorktreeRemovalTarget::Orphaned(_))
     }
 
-    /// Reject standard-remove failures that can be known before runtimes are
-    /// disturbed. Git refuses a locked worktree always, and a dirty checkout or
-    /// one with submodules unless the caller passes force.
+    /// Reject removal failures that can be known before runtimes are disturbed:
+    /// a checkout that is not the planned one any more, and what Git refuses (a
+    /// locked worktree always, a dirty checkout or one with submodules unless
+    /// the caller passes force).
     pub fn preflight_remove(&self, force: bool) -> Result<(), String> {
+        self.revalidate_target()
+            .map_err(|error| error.to_string())?;
         // An orphan has no Git to consult about its state, and reaching this
         // plan already required an explicit force-remove.
         let WorktreeRemovalTarget::Linked(verified) = &self.target else {
             return Ok(());
         };
-        verified
-            .check_unlocked()
-            .map_err(|error| error.to_string())?;
         if force {
             return Ok(());
         }
@@ -217,6 +217,7 @@ impl WorktreeRemovalPlan {
         protected: &process_sweep::ProtectedNames,
     ) -> Result<(), String> {
         self.preflight_remove(force)?;
+        // Once more: the status walk above can take seconds.
         self.revalidate_target()
             .map_err(|error| error.to_string())?;
         self.kill_leftover_processes(protected);
@@ -1278,7 +1279,13 @@ impl Workspace {
         self.ensure_worktree_removal_entry_allowed(project_id)?;
         // For monorepos the project path is a subdirectory inside the checkout;
         // resolve the actual worktree root so `git worktree remove` gets it right.
-        let verified = self.verified_worktree(project_id)?;
+        let mut verified = self.verified_worktree(project_id)?;
+        // A close decided about the checkout before its hook ran; it must not
+        // remove whatever the hook left at the path.
+        if let Some(checkout) = self.lifecycle.take_closing_checkout(project_id) {
+            checkout.revalidate().map_err(|error| error.to_string())?;
+            verified = checkout;
+        }
         let root = verified.checkout_path().to_path_buf();
         self.plan_worktree_removal(project_id, root, WorktreeRemovalTarget::Linked(verified))
     }
@@ -1617,7 +1624,8 @@ impl Workspace {
         if self.lifecycle.is_closing(project_id) {
             return Err("worktree is already closing".to_string());
         }
-        self.ensure_worktree_removal_claim_allowed(project_id)?;
+        let checkout = self.verified_worktree(project_id)?;
+        self.ensure_worktree_root_exclusively_owned(project_id, checkout.checkout_path())?;
         // Recompute the git-derived values authoritatively (don't trust the client).
         let project = self
             .project(project_id)
@@ -1729,14 +1737,17 @@ impl Workspace {
                 self.register_hook_results(hook_results, cx);
 
                 // Register pending close — PTY exit handler will complete it
-                self.register_pending_worktree_close(PendingWorktreeClose {
-                    project_id: project_id.to_string(),
-                    hook_terminal_id,
-                    branch: branch.clone(),
-                    main_repo_path: main_repo_path.clone(),
-                    did_stash,
-                    delete_branch: delete_branch_enabled,
-                });
+                self.register_pending_worktree_close(
+                    PendingWorktreeClose {
+                        project_id: project_id.to_string(),
+                        hook_terminal_id,
+                        branch: branch.clone(),
+                        main_repo_path: main_repo_path.clone(),
+                        did_stash,
+                        delete_branch: delete_branch_enabled,
+                    },
+                    Some(checkout),
+                );
                 Ok(())
             } else {
                 // Hook terminal failed to spawn — abort, don't remove
@@ -1762,6 +1773,7 @@ impl Workspace {
             {
                 return Err(format!("before_worktree_remove hook failed: {}", e));
             }
+            checkout.revalidate().map_err(|error| error.to_string())?;
 
             // Fire on_dirty_worktree_close hook when closing dirty worktree without stash
             if force_remove {
@@ -3111,6 +3123,39 @@ mod removal_order_tests {
         assert_replaced_checkout_is_refused(|fixture| {
             std::os::unix::fs::symlink(fixture.path("moved"), fixture.path("worktree")).unwrap()
         });
+    }
+
+    /// ext4 gives the new directory the inode of the deleted one, so only a
+    /// plan that holds the old directory open can tell them apart.
+    #[test]
+    fn a_checkout_created_again_at_the_same_path_is_refused() {
+        let mut fixture = Fixture::new();
+        let plan = fixture.linked_plan();
+        fixture.git("main", &["branch", "second"]);
+        fixture.git("main", &["worktree", "remove", "../worktree"]);
+        fixture.git("main", &["worktree", "add", "-q", "../worktree", "second"]);
+        let child = fixture.spawn_in(&fixture.path("worktree"));
+
+        assert!(plan.preflight_remove(true).is_err(), "before teardown");
+        let results = removals(&plan);
+        assert!(fixture.is_running(child), "a refused removal stops nothing");
+        assert!(results.iter().all(Result::is_err), "{results:?}");
+        assert!(fixture.path("worktree/.git").is_file());
+    }
+
+    #[test]
+    fn submodules_that_cannot_be_ruled_out_are_refused() {
+        let fixture = Fixture::new();
+        let WorktreeRemovalTarget::Linked(verified) = fixture.linked_plan().target else {
+            panic!("a linked plan");
+        };
+        verified.check_no_submodules().unwrap();
+        std::fs::write(
+            fixture.path("main/.git/worktrees/worktree/index"),
+            "not an index ".repeat(8),
+        )
+        .unwrap();
+        assert!(verified.check_no_submodules().is_err());
     }
 }
 
