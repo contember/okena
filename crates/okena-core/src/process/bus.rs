@@ -32,6 +32,58 @@ use std::sync::mpsc::{Receiver, SyncSender};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
+/// Most bytes of each stream a [`ProcessTimeout`] keeps.
+const TIMEOUT_OUTPUT_BYTES: usize = 16 * 1024;
+
+/// The payload of the `TimedOut` error of [`super::run`]: the end of what the
+/// process printed before it was killed. Its message and `Debug` leave the
+/// output out: callers log them, and output can hold secrets.
+pub struct ProcessTimeout {
+    stdout: Vec<u8>,
+    stderr: Vec<u8>,
+}
+
+impl ProcessTimeout {
+    fn new(stdout: Vec<u8>, stderr: Vec<u8>) -> Self {
+        let tail = |mut bytes: Vec<u8>| {
+            bytes.drain(..bytes.len().saturating_sub(TIMEOUT_OUTPUT_BYTES));
+            bytes.shrink_to_fit();
+            bytes
+        };
+        Self {
+            stdout: tail(stdout),
+            stderr: tail(stderr),
+        }
+    }
+
+    /// The timeout behind an error of [`super::run`], if it was one.
+    pub fn from_error(error: &std::io::Error) -> Option<&Self> {
+        error.get_ref()?.downcast_ref()
+    }
+
+    pub fn stdout(&self) -> &[u8] {
+        &self.stdout
+    }
+
+    pub fn stderr(&self) -> &[u8] {
+        &self.stderr
+    }
+}
+
+impl std::fmt::Display for ProcessTimeout {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("process timed out")
+    }
+}
+
+impl std::fmt::Debug for ProcessTimeout {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ProcessTimeout").finish_non_exhaustive()
+    }
+}
+
+impl std::error::Error for ProcessTimeout {}
+
 /// Execution lane. Each lane is an independent bounded worker pool, so work in
 /// one lane can never consume the permits another lane needs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -667,11 +719,11 @@ fn spawn_and_collect(spec: &CommandSpec, ctl: &Arc<JobControl>) -> std::io::Resu
             && Instant::now() >= deadline
         {
             terminate_and_reap(&tree, &mut child);
-            let _ = out_reader.join();
-            let _ = err_reader.join();
+            let stdout = out_reader.join().unwrap_or_default();
+            let stderr = err_reader.join().unwrap_or_default();
             return Err(std::io::Error::new(
                 std::io::ErrorKind::TimedOut,
-                "process timed out",
+                ProcessTimeout::new(stdout, stderr),
             ));
         }
 

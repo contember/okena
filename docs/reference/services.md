@@ -92,6 +92,7 @@ How often a project polls depends on what its last poll showed:
 | The poller started less than 24 polls (about 2 min) ago | 5 s |
 | A compose service of the project is running, starting or restarting | 5 s |
 | An Okena start/stop/restart of one of its services is queued or running, or finished less than 30 s ago | 5 s |
+| The poll got an outdated snapshot, because another project's poll was just refreshing it | 5 s |
 | None of its services is running | 60 s |
 | The poll failed | 10 s, 20 s, 40 s, then every 60 s until one succeeds |
 

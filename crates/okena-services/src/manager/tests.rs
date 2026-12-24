@@ -12,7 +12,7 @@ use std::future::{Future, ready};
 use std::path::PathBuf;
 use std::rc::{Rc, Weak};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
 
 #[derive(Clone)]
@@ -1877,6 +1877,8 @@ struct PollerFixture {
     executor: Rc<smol::LocalExecutor<'static>>,
     handle: ExecutingHandle,
     polls: Arc<AtomicUsize>,
+    stale: Arc<AtomicBool>,
+    fail_next: Arc<AtomicBool>,
     delays: Rc<RefCell<Vec<Duration>>>,
 }
 
@@ -1889,10 +1891,20 @@ fn poller_fixture(runner: Arc<dyn commands::DockerMutationRunner>) -> PollerFixt
     let polls = Arc::new(AtomicUsize::new(0));
     let mut service_manager = manager();
     service_manager.docker_mutation_runner = runner;
-    let counted = polls.clone();
+    let stale = Arc::new(AtomicBool::new(false));
+    let fail_next = Arc::new(AtomicBool::new(false));
+    let (counted, reported_stale, fails) = (polls.clone(), stale.clone(), fail_next.clone());
     service_manager.docker_status_source = Arc::new(move |_, _| {
         counted.fetch_add(1, Ordering::SeqCst);
-        Ok(Vec::new())
+        if fails.swap(false, Ordering::SeqCst) {
+            return Err(crate::ServiceError::CommandFailed(std::io::Error::other(
+                "simulated Docker failure",
+            )));
+        }
+        Ok(crate::docker_compose::StatusPoll {
+            services: Vec::new(),
+            stale: reported_stale.load(Ordering::SeqCst),
+        })
     });
     service_manager
         .project_paths
@@ -1914,6 +1926,8 @@ fn poller_fixture(runner: Arc<dyn commands::DockerMutationRunner>) -> PollerFixt
         executor,
         handle,
         polls,
+        stale,
+        fail_next,
         delays,
     }
 }
@@ -1961,6 +1975,44 @@ impl Drop for PollerFixture {
     fn drop(&mut self) {
         FAKE_TIMER.with(|fake| *fake.borrow_mut() = None);
     }
+}
+
+#[test]
+fn idle_docker_poller_retries_a_stale_snapshot_on_the_short_cadence() {
+    let (events_tx, _events_rx) = async_channel::unbounded();
+    let fixture = poller_fixture(Arc::new(TimeoutDockerRunner { events: events_tx }));
+    let executor = fixture.executor.clone();
+    smol::block_on(executor.run(async {
+        let mut cx = ExecutingCx {
+            handle: fixture.handle.clone(),
+        };
+        fixture.start_poller(&mut cx);
+        fixture.until_idle().await;
+        let idle_waits = fixture.delays.borrow().len();
+
+        fixture.stale.store(true, Ordering::SeqCst);
+        fixture.manager.borrow().wake_docker_poller(POLLER_PROJECT);
+        fixture
+            .until("a stale poll", |f| f.delays.borrow().len() > idle_waits)
+            .await;
+        assert_eq!(fixture.delays.borrow()[idle_waits], Duration::from_secs(5));
+
+        // After a failure, old data does not end the backoff.
+        let backoff = Duration::from_secs(10);
+        fixture.fail_next.store(true, Ordering::SeqCst);
+        let failed_poll = |f: &PollerFixture| f.delays.borrow().iter().position(|d| *d == backoff);
+        fixture
+            .until("a stale poll after a failed one", |f| {
+                failed_poll(f).is_some_and(|failed| f.delays.borrow().len() > failed + 1)
+            })
+            .await;
+        let failed = failed_poll(&fixture).expect("the failed poll");
+        assert_eq!(fixture.delays.borrow()[failed + 1], backoff);
+
+        // A fresh snapshot sends it back to the idle interval.
+        fixture.stale.store(false, Ordering::SeqCst);
+        fixture.until_idle().await;
+    }));
 }
 
 #[test]

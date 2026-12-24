@@ -63,8 +63,9 @@ down the worktree's terminals and services:
   the check that no Compose container still uses the checkout. A non-zero
   exit or the 5-minute timeout fails the removal with
   `before_worktree_remove hook failed: Hook failed (exit N): <last lines of
-  stderr, or of stdout when stderr is empty>`; the checkout, its terminals
-  and its project row stay.
+  stderr, or of stdout when stderr is empty>` (a timeout reads `Failed to
+  execute hook '<command>': process timed out: <the same lines>`); the
+  checkout, its terminals and its project row stay.
 - **Force-remove** of a checkout Git no longer tracks: headless the same way,
   but best effort. It is the only way to remove such a row, and a hook that
   runs Git fails in that checkout, so a failure is only logged and toasted
