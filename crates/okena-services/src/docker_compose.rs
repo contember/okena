@@ -556,11 +556,11 @@ fn refresh_ps_snapshot() -> crate::ServiceResult<Vec<ContainerSnapshot>> {
     Ok(containers)
 }
 
-/// Get the shared container snapshot, refreshing it if older than the TTL.
-/// Refreshes are single-flighted: concurrent callers that find the cache stale
-/// block on `PS_REFRESH_LOCK`, then re-check and reuse the snapshot the winner
-/// just stored, so only one `docker ps` runs per refresh window.
-fn ps_snapshot() -> crate::ServiceResult<Vec<ContainerSnapshot>> {
+/// Get the shared container snapshot, refreshing it if older than the TTL, and
+/// whether it is stale. Refreshes are single-flighted, so only one `docker ps`
+/// runs per refresh window: a caller that finds the cache old while another
+/// refreshes it gets the old snapshot at once, marked stale.
+fn ps_snapshot() -> crate::ServiceResult<(Vec<ContainerSnapshot>, bool)> {
     let fresh_cached = || {
         PS_SNAPSHOT.lock().ok().and_then(|g| {
             g.as_ref()
@@ -578,7 +578,7 @@ fn ps_snapshot() -> crate::ServiceResult<Vec<ContainerSnapshot>> {
     };
 
     if let Some(snap) = fresh_cached() {
-        return Ok(snap);
+        return Ok((snap, false));
     }
 
     // Stale: one caller refreshes, the rest carry on with what they have.
@@ -591,17 +591,17 @@ fn ps_snapshot() -> crate::ServiceResult<Vec<ContainerSnapshot>> {
     // spawns a week — all of them waiting to read a value one of them was
     // already fetching.
     let Ok(_flight) = PS_REFRESH_LOCK.try_lock() else {
-        // Serve the stale snapshot; it is at most one refresh out of date, and
-        // a container's state does not change meaningfully within one tick.
+        // It can be as old as the longest wait between polls, so the poller
+        // must ask again soon instead of trusting it for an idle interval.
         return match cached_snapshot() {
-            Some(snap) => Ok(snap),
+            Some(snap) => Ok((snap, true)),
             // Nothing cached yet (first poll after boot, or just invalidated).
             // The winner will store one shortly.
             None => Err(crate::error::ServiceError::RefreshInFlight),
         };
     };
     if let Some(snap) = fresh_cached() {
-        return Ok(snap);
+        return Ok((snap, false));
     }
 
     let generation = PS_SNAPSHOT_GENERATION.load(Ordering::Acquire);
@@ -612,7 +612,16 @@ fn ps_snapshot() -> crate::ServiceResult<Vec<ContainerSnapshot>> {
     if PS_SNAPSHOT_GENERATION.load(Ordering::Acquire) == generation {
         *guard = Some((Instant::now(), fresh.clone()));
     }
-    Ok(fresh)
+    Ok((fresh, false))
+}
+
+/// What one status poll of a compose project found.
+#[derive(Clone, Debug, Default)]
+pub struct StatusPoll {
+    pub services: Vec<DockerServiceStatus>,
+    /// The statuses come from an outdated snapshot another project's poll is
+    /// just replacing: poll again soon.
+    pub stale: bool,
 }
 
 /// Poll status of all services in the compose project.
@@ -620,16 +629,13 @@ fn ps_snapshot() -> crate::ServiceResult<Vec<ContainerSnapshot>> {
 /// Reads from the shared `docker ps -a` snapshot and filters to the containers
 /// whose compose project working-dir matches `project_path` — so no per-project
 /// `docker compose ps` spawn.
-pub fn poll_status(
-    project_path: &str,
-    _compose_file: &str,
-) -> crate::ServiceResult<Vec<DockerServiceStatus>> {
+pub fn poll_status(project_path: &str, _compose_file: &str) -> crate::ServiceResult<StatusPoll> {
     let project_canon = std::path::Path::new(project_path)
         .canonicalize()
         .unwrap_or_else(|_| std::path::PathBuf::from(project_path));
 
-    let snapshot = ps_snapshot()?;
-    Ok(snapshot
+    let (snapshot, stale) = ps_snapshot()?;
+    let services = snapshot
         .into_iter()
         .filter(|c| {
             c.working_dir.as_ref().is_some_and(|w| {
@@ -643,7 +649,8 @@ pub fn poll_status(
             exit_code: c.exit_code,
             ports: c.ports,
         })
-        .collect())
+        .collect();
+    Ok(StatusPoll { services, stale })
 }
 
 /// Parse the output of `docker compose ps --format json`.
@@ -1024,10 +1031,18 @@ mod tests {
         ));
         let held = PS_REFRESH_LOCK.lock().unwrap_or_else(|e| e.into_inner());
 
-        let snapshot = ps_snapshot().expect("stale data beats parking a thread");
+        let (snapshot, stale) = ps_snapshot().expect("stale data beats parking a thread");
+        assert!(stale, "the poller must learn that it got old data");
 
         assert_eq!(snapshot.len(), 1);
         assert_eq!(snapshot[0].service, "web");
+
+        // The same snapshot within its TTL is fresh, refresh running or not.
+        if let Some((taken, _)) = PS_SNAPSHOT.lock().unwrap().as_mut() {
+            *taken = Instant::now();
+        }
+        let (_, stale) = ps_snapshot().expect("cached snapshot");
+        assert!(!stale);
         drop(held);
         *PS_SNAPSHOT.lock().unwrap() = None;
     }

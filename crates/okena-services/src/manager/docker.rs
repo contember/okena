@@ -44,8 +44,8 @@ struct PollActivity {
     mutation_in_flight: bool,
     /// Time since the poller last saw an Okena mutation finish, if it did.
     since_mutation_finished: Option<Duration>,
-    /// The last poll found the shared `docker ps` snapshot mid-refresh with
-    /// nothing cached (not a failure): retry on the short cadence.
+    /// The last poll found the shared `docker ps` snapshot mid-refresh and got
+    /// an outdated one or none (not a failure): retry on the short cadence.
     snapshot_pending: bool,
     /// Polls that failed in a row (0 after a success).
     consecutive_failures: u32,
@@ -57,8 +57,8 @@ struct PollActivity {
 /// - after failures, back off 5 s → 10 s → 20 s → 40 s → 60 s (cap);
 /// - [`DOCKER_POLL_INTERVAL`] for the first [`DOCKER_STARTUP_POLLS`] polls,
 ///   while a service is active, an Okena mutation is in flight or finished
-///   less than [`DOCKER_MUTATION_SETTLE`] ago, or the last poll found no
-///   snapshot yet;
+///   less than [`DOCKER_MUTATION_SETTLE`] ago, or the last poll got
+///   no snapshot or an outdated one;
 /// - [`DOCKER_IDLE_POLL_INTERVAL`] otherwise.
 fn next_poll_delay(activity: PollActivity) -> Duration {
     if activity.consecutive_failures > 0 {
@@ -609,8 +609,9 @@ impl ServiceManager {
 
                 activity.snapshot_pending = false;
                 match result {
-                    Ok(statuses) => {
+                    Ok(poll) => {
                         activity.consecutive_failures = 0;
+                        activity.snapshot_pending = poll.stale;
                         let should_stop = this
                             .update(cx, |this, cx| {
                                 if !this.is_project_incarnation_current(&pid, &incarnation) {
@@ -621,7 +622,7 @@ impl ServiceManager {
                                     &this.docker_mutations,
                                     &pid,
                                     &file,
-                                    &statuses,
+                                    &poll.services,
                                     &protected_at_probe,
                                     completed_generation_at_probe,
                                 ) else {

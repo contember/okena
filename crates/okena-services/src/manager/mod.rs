@@ -24,9 +24,7 @@ use std::sync::Arc;
 
 /// `(project_path, compose_file)` → the project's container statuses.
 type DockerStatusSource = Arc<
-    dyn Fn(&str, &str) -> crate::ServiceResult<Vec<crate::docker_compose::DockerServiceStatus>>
-        + Send
-        + Sync,
+    dyn Fn(&str, &str) -> crate::ServiceResult<crate::docker_compose::StatusPoll> + Send + Sync,
 >;
 
 fn take_generation(next_generation: &mut u64) -> u64 {
