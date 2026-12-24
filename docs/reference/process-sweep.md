@@ -13,7 +13,8 @@ places:
 
 Both live in `okena_terminal::process_sweep` (the selection rules are pure
 functions over a process snapshot) and log under the `[process-sweep]` prefix
-in the daemon log.
+in the daemon log. They work on macOS and Linux only: on Windows nothing is
+stopped, and the periodic sweep does not run.
 
 ## What is never touched
 

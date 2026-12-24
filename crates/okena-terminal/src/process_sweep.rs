@@ -759,6 +759,9 @@ pub fn kill_processes_under(
 
 // ── Snapshot (syscall layer) ─────────────────────────────────────────────
 
+/// Whether [`snapshot`] can read the process table on this platform.
+pub const SUPPORTED: bool = cfg!(any(target_os = "macos", target_os = "linux"));
+
 /// Seconds since the Unix epoch.
 pub fn now_epoch_secs() -> u64 {
     std::time::SystemTime::now()
