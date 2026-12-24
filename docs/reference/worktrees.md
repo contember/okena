@@ -194,9 +194,12 @@ a live terminal (a shell or editor of yours sitting in the checkout), apps
 from an `.app` bundle outside it, Okena, the agents, Docker, terminal
 multiplexers, editors, browsers and the programs listed in
 `process_sweep.protected_names`. A failure here does not block the removal.
-Right before this step Okena checks again that the path still leads to the
-checkout it planned to remove and that it is not locked. If a hook moved or
-replaced it (also by a symlink), the removal fails and stops nothing.
+A `before_worktree_remove` hook can change what the first checks saw. After it,
+and before terminals and services stop, Okena checks again that the path still
+leads to the checkout the removal was asked for and that Git would not refuse
+it; the first of these and the lock are checked once more right before this
+step. A checkout that the hook moved, replaced (also by a symlink) or created
+again at the same path is refused with nothing stopped.
 See
 [process sweep](process-sweep.md#worktree-removal).
 

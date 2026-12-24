@@ -3125,17 +3125,29 @@ mod removal_order_tests {
         });
     }
 
-    /// ext4 gives the new directory the inode of the deleted one, so only a
-    /// plan that holds the old directory open can tell them apart.
     #[test]
     fn a_checkout_created_again_at_the_same_path_is_refused() {
         let mut fixture = Fixture::new();
-        let plan = fixture.linked_plan();
         fixture.git("main", &["branch", "second"]);
+        let plan = fixture.linked_plan();
         fixture.git("main", &["worktree", "remove", "../worktree"]);
+
+        // ext4 gives a freed inode to one of the next new entries. Unless the
+        // plan keeps the deleted directory open, that can be the new checkout,
+        // which then passes for the old one.
+        #[cfg(target_os = "linux")]
+        {
+            let deleted = format!("{} (deleted)", fixture.path("worktree").display());
+            let held = std::fs::read_dir("/proc/self/fd")
+                .unwrap()
+                .flatten()
+                .filter_map(|fd| std::fs::read_link(fd.path()).ok())
+                .any(|target| target == Path::new(&deleted));
+            assert!(held, "the plan holds the deleted checkout");
+        }
+
         fixture.git("main", &["worktree", "add", "-q", "../worktree", "second"]);
         let child = fixture.spawn_in(&fixture.path("worktree"));
-
         assert!(plan.preflight_remove(true).is_err(), "before teardown");
         let results = removals(&plan);
         assert!(fixture.is_running(child), "a refused removal stops nothing");
