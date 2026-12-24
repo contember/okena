@@ -165,12 +165,19 @@ impl WorktreeRemovalPlan {
         matches!(self.target, WorktreeRemovalTarget::Orphaned(_))
     }
 
-    /// Reject standard-remove failures that can be known before runtimes are
-    /// disturbed. Git refuses a dirty checkout unless the caller passes force.
+    /// Reject removal failures that can be known before runtimes are disturbed:
+    /// a checkout that is not the planned one any more, and what Git refuses (a
+    /// locked worktree always, a dirty checkout or one with submodules unless
+    /// the caller passes force).
     pub fn preflight_remove(&self, force: bool) -> Result<(), String> {
-        // An orphan has no Git to consult about dirty state, and reaching this
+        self.revalidate_target()
+            .map_err(|error| error.to_string())?;
+        // An orphan has no Git to consult about its state, and reaching this
         // plan already required an explicit force-remove.
-        if self.is_orphaned() || force {
+        let WorktreeRemovalTarget::Linked(verified) = &self.target else {
+            return Ok(());
+        };
+        if force {
             return Ok(());
         }
         match okena_git::uncommitted_changes(&self.worktree_path) {
@@ -181,20 +188,38 @@ impl WorktreeRemovalPlan {
                 "could not determine whether the worktree has uncommitted changes; refusing to remove it"
                     .to_string(),
             ),
-            _ => Ok(()),
+            _ => verified
+                .check_no_submodules()
+                .map_err(|error| error.to_string()),
+        }
+    }
+
+    /// Check that the checkout is still the one this plan was made for. Hooks
+    /// that run for minutes sit between the plan and the removal, and the
+    /// processes of whatever took its place are not ours to stop.
+    fn revalidate_target(&self) -> okena_git::GitResult<()> {
+        match &self.target {
+            WorktreeRemovalTarget::Linked(verified) => {
+                verified.revalidate()?;
+                verified.check_unlocked()
+            }
+            WorktreeRemovalTarget::Orphaned(orphaned) => orphaned.revalidate(),
         }
     }
 
     /// Delete the checkout through Git (or outright for an orphan). Stops the
     /// processes still running inside it first ([`Self::kill_leftover_processes`],
-    /// sparing `protected`), after re-checking the dirty refusal so a refused
-    /// removal costs nothing.
+    /// sparing `protected`), after re-checking what Git refuses and the
+    /// checkout's identity, so a refused removal costs nothing.
     pub fn remove(
         &self,
         force: bool,
         protected: &process_sweep::ProtectedNames,
     ) -> Result<(), String> {
         self.preflight_remove(force)?;
+        // Once more: the status walk above can take seconds.
+        self.revalidate_target()
+            .map_err(|error| error.to_string())?;
         self.kill_leftover_processes(protected);
         match &self.target {
             WorktreeRemovalTarget::Linked(verified) => okena_git::remove_worktree(verified, force),
@@ -210,11 +235,13 @@ impl WorktreeRemovalPlan {
     /// Quarantine-rename and delete the checkout. Stops the processes still
     /// running inside it first (sparing `protected`), while it still has its
     /// own path: after the rename their cwd follows the checkout to
-    /// `.okena-removing-<uuid>`.
+    /// `.okena-removing-<uuid>`. Refuses a locked worktree and a checkout
+    /// that was replaced since the plan before it stops anything.
     pub fn remove_fast(
         &self,
         protected: &process_sweep::ProtectedNames,
     ) -> okena_git::GitResult<()> {
+        self.revalidate_target()?;
         self.kill_leftover_processes(protected);
         match &self.target {
             WorktreeRemovalTarget::Linked(verified) => okena_git::remove_worktree_fast(verified),
@@ -254,6 +281,14 @@ impl WorktreeRemovalPlan {
             if process.outcome == process_sweep::KillOutcome::Survived {
                 log::warn!(
                     "[process-sweep] worktree {}: pid {} ({}) survived SIGKILL: {}",
+                    root.display(),
+                    process.pid,
+                    process.name,
+                    process.args
+                );
+            } else if process.outcome == process_sweep::KillOutcome::MovedAway {
+                log::info!(
+                    "[process-sweep] worktree {}: pid {} ({}) left it after SIGTERM, not killed: {}",
                     root.display(),
                     process.pid,
                     process.name,
@@ -1244,7 +1279,13 @@ impl Workspace {
         self.ensure_worktree_removal_entry_allowed(project_id)?;
         // For monorepos the project path is a subdirectory inside the checkout;
         // resolve the actual worktree root so `git worktree remove` gets it right.
-        let verified = self.verified_worktree(project_id)?;
+        let mut verified = self.verified_worktree(project_id)?;
+        // A close decided about the checkout before its hook ran; it must not
+        // remove whatever the hook left at the path.
+        if let Some(checkout) = self.lifecycle.take_closing_checkout(project_id) {
+            checkout.revalidate().map_err(|error| error.to_string())?;
+            verified = checkout;
+        }
         let root = verified.checkout_path().to_path_buf();
         self.plan_worktree_removal(project_id, root, WorktreeRemovalTarget::Linked(verified))
     }
@@ -1387,6 +1428,10 @@ impl Workspace {
             &checkout_query,
         )
         .map_err(|error| error.to_string())?;
+        // Refused here, before any hook, merge or teardown of a removal runs.
+        verified
+            .check_unlocked()
+            .map_err(|error| error.to_string())?;
         if !metadata.worktree_path.is_empty()
             && Self::physical_path_identity(verified.checkout_path())
                 != Self::physical_path_identity(std::path::Path::new(&metadata.worktree_path))
@@ -1579,7 +1624,8 @@ impl Workspace {
         if self.lifecycle.is_closing(project_id) {
             return Err("worktree is already closing".to_string());
         }
-        self.ensure_worktree_removal_claim_allowed(project_id)?;
+        let checkout = self.verified_worktree(project_id)?;
+        self.ensure_worktree_root_exclusively_owned(project_id, checkout.checkout_path())?;
         // Recompute the git-derived values authoritatively (don't trust the client).
         let project = self
             .project(project_id)
@@ -1691,14 +1737,17 @@ impl Workspace {
                 self.register_hook_results(hook_results, cx);
 
                 // Register pending close — PTY exit handler will complete it
-                self.register_pending_worktree_close(PendingWorktreeClose {
-                    project_id: project_id.to_string(),
-                    hook_terminal_id,
-                    branch: branch.clone(),
-                    main_repo_path: main_repo_path.clone(),
-                    did_stash,
-                    delete_branch: delete_branch_enabled,
-                });
+                self.register_pending_worktree_close(
+                    PendingWorktreeClose {
+                        project_id: project_id.to_string(),
+                        hook_terminal_id,
+                        branch: branch.clone(),
+                        main_repo_path: main_repo_path.clone(),
+                        did_stash,
+                        delete_branch: delete_branch_enabled,
+                    },
+                    Some(checkout),
+                );
                 Ok(())
             } else {
                 // Hook terminal failed to spawn — abort, don't remove
@@ -1724,6 +1773,7 @@ impl Workspace {
             {
                 return Err(format!("before_worktree_remove hook failed: {}", e));
             }
+            checkout.revalidate().map_err(|error| error.to_string())?;
 
             // Fire on_dirty_worktree_close hook when closing dirty worktree without stash
             if force_remove {
@@ -2822,6 +2872,302 @@ mod merge_pipeline_tests {
         assert!(error.contains("could not determine"), "{error}");
         // An explicit force is the user's own decision and still passes.
         assert_eq!(plan.preflight_remove(true), Ok(()));
+    }
+}
+
+/// Removal must refuse before it stops anything. Every process here is a child
+/// of the test, in a temporary directory.
+#[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
+mod removal_order_tests {
+    use super::{WorktreeRemovalPlan, WorktreeRemovalTarget};
+    use crate::settings::HooksConfig;
+    use okena_terminal::process_sweep::ProtectedNames;
+    use std::path::{Path, PathBuf};
+    use std::process::{Child, Command};
+
+    struct Fixture {
+        root: PathBuf,
+        children: Vec<Child>,
+    }
+
+    impl Fixture {
+        /// `main`, its linked worktree `worktree`, and an unrelated `other`.
+        fn new() -> Self {
+            let root = std::env::temp_dir()
+                .join(format!("okena-removal-order-test-{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir_all(root.join("other")).unwrap();
+            // A symlinked temp dir (macOS) must not hide a cwd comparison.
+            let root = std::fs::canonicalize(root).unwrap();
+            let fixture = Self {
+                root,
+                children: Vec::new(),
+            };
+            fixture.git("", &["init", "-q", "-b", "main", "main"]);
+            for (key, value) in [
+                ("user.email", "okena@example.invalid"),
+                ("user.name", "Okena Test"),
+                ("commit.gpgsign", "false"),
+            ] {
+                fixture.git("main", &["config", key, value]);
+            }
+            fixture.git("main", &["commit", "-q", "--allow-empty", "-m", "base"]);
+            fixture.git(
+                "main",
+                &["worktree", "add", "-q", "-b", "feature", "../worktree"],
+            );
+            fixture
+        }
+
+        fn path(&self, name: &str) -> PathBuf {
+            self.root.join(name)
+        }
+
+        fn git(&self, cwd: &str, args: &[&str]) {
+            let output = Command::new("git")
+                .args(args)
+                .current_dir(self.path(cwd))
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "git {args:?} failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+
+        /// `sleep` in `dir` without a controlling terminal, so that nothing
+        /// but the order of the checks protects it.
+        fn spawn_in(&mut self, dir: &Path) -> usize {
+            use std::os::unix::process::CommandExt;
+            let mut command = Command::new("sleep");
+            command.arg("60").current_dir(dir);
+            // SAFETY: `setsid` is async-signal-safe and touches no Rust state.
+            unsafe {
+                command.pre_exec(|| {
+                    libc::setsid();
+                    Ok(())
+                });
+            }
+            self.children.push(command.spawn().expect("spawn sleep"));
+            self.children.len() - 1
+        }
+
+        fn is_running(&mut self, child: usize) -> bool {
+            self.children[child].try_wait().unwrap().is_none()
+        }
+
+        fn plan(&self, target: WorktreeRemovalTarget) -> WorktreeRemovalPlan {
+            WorktreeRemovalPlan {
+                project_id: "p1".to_string(),
+                root_project_id: "main".to_string(),
+                worktree_path: self.path("worktree"),
+                main_repo_path: self.path("main").to_string_lossy().into_owned(),
+                target,
+                branch: "feature".to_string(),
+                project_hooks: HooksConfig::default(),
+                project_name: "Project".to_string(),
+                project_path: self.path("worktree").to_string_lossy().into_owned(),
+                folder_id: None,
+                folder_name: None,
+            }
+        }
+
+        fn linked_plan(&self) -> WorktreeRemovalPlan {
+            let verified =
+                okena_git::verify_linked_worktree_fresh(&self.path("main"), &self.path("worktree"))
+                    .unwrap();
+            self.plan(WorktreeRemovalTarget::Linked(verified))
+        }
+
+        fn orphaned_plan(&self) -> WorktreeRemovalPlan {
+            std::fs::remove_dir_all(self.path("main/.git/worktrees/worktree")).unwrap();
+            let orphaned =
+                okena_git::verify_orphaned_worktree(&self.path("main"), &self.path("worktree"))
+                    .unwrap();
+            self.plan(WorktreeRemovalTarget::Orphaned(orphaned))
+        }
+    }
+
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            for child in &mut self.children {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+            let _ = std::fs::remove_dir_all(&self.root);
+        }
+    }
+
+    /// Every removal route: standard, forced and fast.
+    fn removals(plan: &WorktreeRemovalPlan) -> [Result<(), String>; 3] {
+        let protected = ProtectedNames::default();
+        [
+            plan.remove(false, &protected),
+            plan.remove(true, &protected),
+            plan.remove_fast(&protected)
+                .map_err(|error| error.to_string()),
+        ]
+    }
+
+    #[test]
+    fn a_locked_worktree_is_refused_before_its_processes_are_stopped() {
+        let mut fixture = Fixture::new();
+        let plan = fixture.linked_plan();
+        let child = fixture.spawn_in(&fixture.path("worktree"));
+        fixture.git(
+            "main",
+            &["worktree", "lock", "--reason", "on a disk", "../worktree"],
+        );
+
+        let results = removals(&plan);
+        assert!(fixture.is_running(child), "a refused removal stops nothing");
+        for result in results {
+            let error = result.expect_err("a locked worktree must stay");
+            assert!(error.contains("locked (on a disk)"), "{error}");
+        }
+        assert!(
+            plan.preflight_remove(true).is_err(),
+            "known before teardown"
+        );
+        assert!(fixture.path("worktree").is_dir());
+
+        // Nothing else protected the process or the checkout.
+        fixture.git("main", &["worktree", "unlock", "../worktree"]);
+        plan.remove_fast(&ProtectedNames::default()).unwrap();
+        assert!(!fixture.is_running(child));
+        assert!(!fixture.path("worktree").exists());
+    }
+
+    #[test]
+    fn submodules_are_refused_without_force_before_processes_are_stopped() {
+        let mut fixture = Fixture::new();
+        fixture.git("other", &["init", "-q"]);
+        for (key, value) in [("user.email", "a@example.invalid"), ("user.name", "A")] {
+            fixture.git("other", &["config", key, value]);
+        }
+        fixture.git("other", &["config", "commit.gpgsign", "false"]);
+        fixture.git("other", &["commit", "-q", "--allow-empty", "-m", "sub"]);
+        fixture.git(
+            "worktree",
+            &[
+                "-c",
+                "protocol.file.allow=always",
+                "submodule",
+                "add",
+                "-q",
+                "../other",
+                "sub",
+            ],
+        );
+        fixture.git("worktree", &["commit", "-q", "-m", "add a submodule"]);
+        let plan = fixture.linked_plan();
+        let child = fixture.spawn_in(&fixture.path("worktree"));
+        let protected = ProtectedNames::default();
+
+        let error = plan
+            .remove(false, &protected)
+            .expect_err("Git refuses a checkout with submodules");
+        assert!(error.contains("submodules"), "{error}");
+        assert!(fixture.is_running(child));
+
+        // Without Git's `modules` directory the index still tells.
+        let modules = fixture.path("main/.git/worktrees/worktree/modules");
+        std::fs::rename(&modules, fixture.path("modules")).unwrap();
+        let error = plan.preflight_remove(false).unwrap_err();
+        assert!(error.contains("submodules"), "{error}");
+        std::fs::rename(fixture.path("modules"), &modules).unwrap();
+
+        plan.remove(true, &protected).unwrap();
+        assert!(!fixture.is_running(child));
+        assert!(!fixture.path("worktree").exists());
+    }
+
+    /// The checkout moves away while a hook runs and `replace` puts something
+    /// else at its path.
+    fn assert_replaced_checkout_is_refused(replace: fn(&Fixture)) {
+        for orphaned in [false, true] {
+            let mut fixture = Fixture::new();
+            let plan = if orphaned {
+                fixture.orphaned_plan()
+            } else {
+                fixture.linked_plan()
+            };
+            std::fs::rename(fixture.path("worktree"), fixture.path("moved")).unwrap();
+            replace(&fixture);
+            let child = fixture.spawn_in(&fixture.path("worktree"));
+
+            let results = removals(&plan);
+            assert!(fixture.is_running(child), "orphaned {orphaned}: stopped");
+            assert!(results.iter().all(Result::is_err), "{results:?}");
+            assert!(fixture.path("moved/.git").is_file(), "orphaned {orphaned}");
+            assert!(fixture.path("worktree").exists(), "orphaned {orphaned}");
+        }
+    }
+
+    #[test]
+    fn a_checkout_replaced_by_a_directory_is_refused_before_processes_are_stopped() {
+        assert_replaced_checkout_is_refused(|fixture| {
+            std::fs::create_dir(fixture.path("worktree")).unwrap()
+        });
+    }
+
+    #[test]
+    fn a_checkout_replaced_by_a_symlink_elsewhere_is_refused_before_processes_are_stopped() {
+        assert_replaced_checkout_is_refused(|fixture| {
+            std::os::unix::fs::symlink(fixture.path("other"), fixture.path("worktree")).unwrap()
+        });
+    }
+
+    #[test]
+    fn a_checkout_replaced_by_a_symlink_to_itself_is_refused_before_processes_are_stopped() {
+        assert_replaced_checkout_is_refused(|fixture| {
+            std::os::unix::fs::symlink(fixture.path("moved"), fixture.path("worktree")).unwrap()
+        });
+    }
+
+    #[test]
+    fn a_checkout_created_again_at_the_same_path_is_refused() {
+        let mut fixture = Fixture::new();
+        fixture.git("main", &["branch", "second"]);
+        let plan = fixture.linked_plan();
+        fixture.git("main", &["worktree", "remove", "../worktree"]);
+
+        // ext4 gives a freed inode to one of the next new entries. Unless the
+        // plan keeps the deleted directory open, that can be the new checkout,
+        // which then passes for the old one.
+        #[cfg(target_os = "linux")]
+        {
+            let deleted = format!("{} (deleted)", fixture.path("worktree").display());
+            let held = std::fs::read_dir("/proc/self/fd")
+                .unwrap()
+                .flatten()
+                .filter_map(|fd| std::fs::read_link(fd.path()).ok())
+                .any(|target| target == Path::new(&deleted));
+            assert!(held, "the plan holds the deleted checkout");
+        }
+
+        fixture.git("main", &["worktree", "add", "-q", "../worktree", "second"]);
+        let child = fixture.spawn_in(&fixture.path("worktree"));
+        assert!(plan.preflight_remove(true).is_err(), "before teardown");
+        let results = removals(&plan);
+        assert!(fixture.is_running(child), "a refused removal stops nothing");
+        assert!(results.iter().all(Result::is_err), "{results:?}");
+        assert!(fixture.path("worktree/.git").is_file());
+    }
+
+    #[test]
+    fn submodules_that_cannot_be_ruled_out_are_refused() {
+        let fixture = Fixture::new();
+        let WorktreeRemovalTarget::Linked(verified) = fixture.linked_plan().target else {
+            panic!("a linked plan");
+        };
+        verified.check_no_submodules().unwrap();
+        std::fs::write(
+            fixture.path("main/.git/worktrees/worktree/index"),
+            "not an index ".repeat(8),
+        )
+        .unwrap();
+        assert!(verified.check_no_submodules().is_err());
     }
 }
 

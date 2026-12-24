@@ -610,6 +610,9 @@ pub enum KillOutcome {
     Killed,
     /// Still alive after `SIGKILL`.
     Survived,
+    /// Left the checkout after `SIGTERM` (or its cwd became unreadable), so it
+    /// got no `SIGKILL`. Only [`kill_processes_under`] reports this.
+    MovedAway,
     /// Gone (or its pid reused) before the first signal; never signalled.
     Gone,
     /// No start marker to revalidate the pid with; never signalled.
@@ -637,8 +640,18 @@ impl KilledProcess {
 /// poll up to `term_grace` for them to exit, `SIGKILL` the survivors and wait
 /// up to `kill_grace`. Every signal is preceded by a start-marker check, so a
 /// pid that was reused since the snapshot is never hit.
-#[cfg(unix)]
 pub fn kill_processes(targets: &[ProcessEntry], options: KillOptions) -> Vec<KilledProcess> {
+    kill_processes_while(targets, options, |_| true)
+}
+
+/// [`kill_processes`], but a survivor of `SIGTERM` gets `SIGKILL` only when
+/// `still_targeted` holds for it at that moment.
+#[cfg(unix)]
+fn kill_processes_while(
+    targets: &[ProcessEntry],
+    options: KillOptions,
+    still_targeted: impl Fn(&ProcessEntry) -> bool,
+) -> Vec<KilledProcess> {
     use crate::session_backend::{TrackedProcess, same_process_is_alive};
 
     let report = |p: &ProcessEntry, outcome| KilledProcess {
@@ -695,6 +708,17 @@ pub fn kill_processes(targets: &[ProcessEntry], options: KillOptions) -> Vec<Kil
             results[*index] = Some(report(&targets[*index], KillOutcome::Terminated));
         }
     }
+    let (survivors, moved_away): (Vec<_>, Vec<_>) = survivors
+        .into_iter()
+        .partition(|(index, _)| still_targeted(&targets[*index]));
+    for (index, process) in &moved_away {
+        let outcome = if same_process_is_alive(*process) {
+            KillOutcome::MovedAway
+        } else {
+            KillOutcome::Terminated
+        };
+        results[*index] = Some(report(&targets[*index], outcome));
+    }
     for (_, process) in &survivors {
         signal(*process, libc::SIGKILL);
     }
@@ -723,7 +747,11 @@ fn wait_until_gone<T: Copy>(set: &[T], grace: Duration, alive: impl Fn(&[T]) -> 
 }
 
 #[cfg(not(unix))]
-pub fn kill_processes(targets: &[ProcessEntry], _options: KillOptions) -> Vec<KilledProcess> {
+fn kill_processes_while(
+    targets: &[ProcessEntry],
+    _options: KillOptions,
+    _still_targeted: impl Fn(&ProcessEntry) -> bool,
+) -> Vec<KilledProcess> {
     targets
         .iter()
         .map(|p| KilledProcess {
@@ -737,8 +765,9 @@ pub fn kill_processes(targets: &[ProcessEntry], _options: KillOptions) -> Vec<Ki
 }
 
 /// Stop every process [`select_under_roots`] picks for `root` (any spelling,
-/// see [`resolve_root_aliases`]). Call it while `root` still exists, so its canonical form resolves. Refuses
-/// a root [`is_too_broad_root`] rejects.
+/// see [`resolve_root_aliases`]). Call it while `root` still exists, so its
+/// canonical form resolves. A process that leaves `root` after `SIGTERM` gets
+/// no `SIGKILL`. Refuses a root [`is_too_broad_root`] rejects.
 pub fn kill_processes_under(
     root: &Path,
     names: &ProtectedNames,
@@ -754,7 +783,26 @@ pub fn kill_processes_under(
     if targets.is_empty() {
         return Ok(Vec::new());
     }
-    Ok(kill_processes(&targets, options))
+    Ok(kill_processes_while(&targets, options, |process| {
+        current_cwd(process.pid).is_some_and(|cwd| inside_any(&cwd, &roots))
+    }))
+}
+
+/// The cwd `pid` has now, `None` when it cannot be read.
+fn current_cwd(pid: i32) -> Option<PathBuf> {
+    #[cfg(target_os = "macos")]
+    {
+        crate::macos_proc::process_cwd(u32::try_from(pid).ok()?).map(|cwd| cwd.path)
+    }
+    #[cfg(target_os = "linux")]
+    {
+        linux_cwd(Path::new(&format!("/proc/{pid}"))).map(|(cwd, _)| cwd)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        let _ = pid;
+        None
+    }
 }
 
 // ── Snapshot (syscall layer) ─────────────────────────────────────────────
@@ -877,6 +925,28 @@ fn split_deleted_suffix(target: &str) -> (&str, bool) {
     }
 }
 
+/// The cwd of the process at `/proc/<pid>` and whether it was deleted.
+#[cfg(target_os = "linux")]
+fn linux_cwd(proc_dir: &Path) -> Option<(PathBuf, bool)> {
+    use std::os::unix::fs::MetadataExt;
+    let link = proc_dir.join("cwd");
+    let target = std::fs::read_link(&link).ok()?;
+    let identity = std::fs::metadata(&link).ok().map(|m| (m.dev(), m.ino()));
+    // A live directory may itself be named `… (deleted)`: the
+    // suffix counts only when the full target is not the cwd.
+    let live_at_target = identity.is_some()
+        && std::fs::metadata(&target).ok().map(|m| (m.dev(), m.ino())) == identity;
+    let target = target.to_string_lossy().into_owned();
+    let (path, marked) = if live_at_target {
+        (target.as_str(), false)
+    } else {
+        split_deleted_suffix(&target)
+    };
+    let path = PathBuf::from(path);
+    let deleted = cwd_is_deleted(&path, identity, marked);
+    Some((path, deleted))
+}
+
 #[cfg(target_os = "linux")]
 pub fn snapshot() -> Result<ProcessSnapshot, String> {
     use std::os::unix::fs::MetadataExt;
@@ -934,26 +1004,9 @@ pub fn snapshot() -> Result<ProcessSnapshot, String> {
                     .collect()
             })
             .unwrap_or_default();
-        let (cwd, cwd_deleted) = match std::fs::read_link(dir.join("cwd")) {
-            Ok(target) => {
-                let identity = std::fs::metadata(dir.join("cwd"))
-                    .ok()
-                    .map(|m| (m.dev(), m.ino()));
-                // A live directory may itself be named `… (deleted)`: the
-                // suffix counts only when the full target is not the cwd.
-                let live_at_target = identity.is_some()
-                    && std::fs::metadata(&target).ok().map(|m| (m.dev(), m.ino())) == identity;
-                let target = target.to_string_lossy().into_owned();
-                let (path, marked) = if live_at_target {
-                    (target.as_str(), false)
-                } else {
-                    split_deleted_suffix(&target)
-                };
-                let path = PathBuf::from(path);
-                let deleted = cwd_is_deleted(&path, identity, marked);
-                (Some(path), deleted)
-            }
-            Err(_) => (None, false),
+        let (cwd, cwd_deleted) = match linux_cwd(&dir) {
+            Some((path, deleted)) => (Some(path), deleted),
+            None => (None, false),
         };
         // The marker comes from the `stat` read before the cwd; a pid reused
         // since then would pair this cwd with another process's marker.
@@ -1438,9 +1491,31 @@ mod tests {
     /// terminal, like a job whose terminal was closed), so it is selectable
     /// whether or not the test runs in a terminal.
     fn spawn_sleep(dir: &Path) -> std::process::Child {
-        use std::os::unix::process::CommandExt;
         let mut command = std::process::Command::new("sleep");
         command.arg("30").current_dir(dir);
+        spawn_detached(command)
+    }
+
+    /// `script` in `dir`, detached like [`spawn_sleep`], once it created `ready`.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    fn spawn_script(dir: &Path, script: &str, ready: &Path) -> std::process::Child {
+        let mut command = std::process::Command::new("/bin/sh");
+        command.args(["-c", script]).current_dir(dir);
+        let mut child = spawn_detached(command);
+        for _ in 0..250 {
+            if ready.exists() {
+                return child;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+        panic!("the script never got ready");
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    fn spawn_detached(mut command: std::process::Command) -> std::process::Child {
+        use std::os::unix::process::CommandExt;
         // SAFETY: `setsid` is async-signal-safe and touches no Rust state.
         unsafe {
             command.pre_exec(|| {
@@ -1448,7 +1523,86 @@ mod tests {
                 Ok(())
             });
         }
-        command.spawn().expect("spawn sleep")
+        command.spawn().expect("spawn the process")
+    }
+
+    /// One process walks out of the checkout on `SIGTERM`, the other ignores
+    /// it and stays: only the second may be `SIGKILL`ed.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn a_process_that_left_the_root_after_sigterm_is_not_killed() {
+        let base = tempfile::tempdir().unwrap();
+        let checkout = base.path().join("wt");
+        std::fs::create_dir(&checkout).unwrap();
+        let mut leaving = spawn_script(
+            &checkout,
+            "trap 'cd ..' TERM; : > ../leaving; while :; do sleep 0.05; done",
+            &base.path().join("leaving"),
+        );
+        let mut staying = spawn_script(
+            &checkout,
+            "trap '' TERM; : > ../staying; while :; do sleep 0.05; done",
+            &base.path().join("staying"),
+        );
+
+        let report = kill_processes_under(
+            &checkout,
+            &builtin(),
+            KillOptions {
+                term_grace: Duration::from_secs(1),
+                kill_grace: Duration::from_secs(1),
+            },
+        )
+        .unwrap();
+        let leaving_alive = leaving.try_wait().unwrap().is_none();
+        for child in [&mut leaving, &mut staying] {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+
+        let outcome = |child: &std::process::Child| {
+            report
+                .iter()
+                .find(|k| k.pid == child.id() as i32)
+                .map(|k| k.outcome)
+        };
+        assert!(leaving_alive, "{report:?}");
+        assert_eq!(outcome(&leaving), Some(KillOutcome::MovedAway));
+        assert_eq!(outcome(&staying), Some(KillOutcome::Killed));
+    }
+
+    /// The orphan sweep's kill has no root to check: its targets' cwd is gone.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn a_process_in_a_deleted_cwd_is_still_killed() {
+        let base = tempfile::tempdir().unwrap();
+        let checkout = base.path().join("wt");
+        std::fs::create_dir(&checkout).unwrap();
+        let mut stubborn = spawn_script(
+            &checkout,
+            "trap '' TERM; : > ../ready; while :; do sleep 0.05; done",
+            &base.path().join("ready"),
+        );
+        std::fs::remove_dir(&checkout).unwrap();
+        let pid = stubborn.id() as i32;
+        let target = snapshot()
+            .unwrap()
+            .processes
+            .into_iter()
+            .find(|p| p.pid == pid)
+            .expect("the script in the snapshot");
+        assert!(target.cwd_deleted);
+
+        let report = kill_processes(
+            &[target],
+            KillOptions {
+                term_grace: Duration::from_millis(200),
+                kill_grace: Duration::from_secs(1),
+            },
+        );
+        let _ = stubborn.kill();
+        let _ = stubborn.wait();
+        assert_eq!(report[0].outcome, KillOutcome::Killed);
     }
 
     #[cfg(any(target_os = "macos", target_os = "linux"))]

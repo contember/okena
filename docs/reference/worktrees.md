@@ -166,6 +166,12 @@ If any step fails, the operation stops and displays an error. Failed rebases are
 
 Worktree removal uses a fast path: it deletes the directory directly and runs `git worktree prune`, which is significantly faster than `git worktree remove` (which performs expensive status checks).
 
+A locked worktree (`git worktree lock`) is refused on every route, also with
+force, before any hook, merge or teardown runs; the error names the lock
+reason. Run `git worktree unlock` first. `okena worktree rm` without `--force`
+also refuses a checkout with uncommitted changes or with submodules, as Git
+does.
+
 The `before_worktree_remove` hook runs before anything is torn down, on every
 route that deletes a checkout: in a hook terminal for Close Worktree,
 headless for `okena worktree rm` and force-remove (there before the check for
@@ -188,6 +194,12 @@ a live terminal (a shell or editor of yours sitting in the checkout), apps
 from an `.app` bundle outside it, Okena, the agents, Docker, terminal
 multiplexers, editors, browsers and the programs listed in
 `process_sweep.protected_names`. A failure here does not block the removal.
+A `before_worktree_remove` hook can change what the first checks saw. After it,
+and before terminals and services stop, Okena checks again that the path still
+leads to the checkout the removal was asked for and that Git would not refuse
+it; the first of these and the lock are checked once more right before this
+step. A checkout that the hook moved, replaced (also by a symlink) or created
+again at the same path is refused with nothing stopped.
 See
 [process sweep](process-sweep.md#worktree-removal).
 

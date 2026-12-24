@@ -1258,14 +1258,17 @@ mod tests {
             main_window: Default::default(),
             extra_windows: Vec::new(),
         });
-        workspace.register_pending_worktree_close(PendingWorktreeClose {
-            project_id: "wt1".into(),
-            hook_terminal_id: hook_terminal_id.into(),
-            branch: "feature".into(),
-            main_repo_path: main_repo.to_string_lossy().into_owned(),
-            did_stash,
-            delete_branch: false,
-        });
+        workspace.register_pending_worktree_close(
+            PendingWorktreeClose {
+                project_id: "wt1".into(),
+                hook_terminal_id: hook_terminal_id.into(),
+                branch: "feature".into(),
+                main_repo_path: main_repo.to_string_lossy().into_owned(),
+                did_stash,
+                delete_branch: false,
+            },
+            None,
+        );
         workspace
     }
 

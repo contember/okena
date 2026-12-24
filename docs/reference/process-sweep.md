@@ -78,12 +78,13 @@ and the close hooks, and before Git deletes or renames the checkout:
 2. Send `SIGTERM` (and `SIGCONT`, so a stopped process can act on it), wait up
    to 3 s, `SIGKILL` the survivors and wait up to 1 s more. Each pid is
    revalidated against its start time before every signal, so a reused pid is
-   never hit.
+   never hit. A process that has left the checkout since gets no `SIGKILL`.
 
 Each stopped process is logged at info level with the worktree path. A failure
-to inspect processes is a warning and never blocks the removal. A standard
-(non-force) removal checks the dirty refusal first, so a removal Git would
-refuse stops nothing.
+to inspect processes is a warning and never blocks the removal. The removal
+first checks what Git would refuse (a locked worktree; without force also
+uncommitted changes and submodules) and that the path still leads to the
+checkout the removal was planned for, so a refused removal stops nothing.
 
 ## Orphan sweep
 

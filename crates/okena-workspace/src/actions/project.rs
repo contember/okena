@@ -3356,6 +3356,32 @@ mod gpui_tests {
         let _ = std::fs::remove_dir_all(&fixture);
     }
 
+    /// The Close Worktree route asks this before its hooks and merge run.
+    #[gpui::test]
+    fn a_locked_worktree_is_refused_before_a_close_starts(cx: &mut gpui::TestAppContext) {
+        let (fixture, main_repo, worktree, data) = worktree_fixture("locked-close");
+        let set_lock = |action| {
+            git(&[
+                "-C",
+                path_str(&main_repo),
+                "worktree",
+                action,
+                path_str(&worktree),
+            ])
+        };
+        let workspace = cx.new(|_| Workspace::new(data));
+        let claim = |cx: &mut gpui::TestAppContext| {
+            workspace.read_with(cx, |ws, _| ws.ensure_worktree_removal_claim_allowed("wt1"))
+        };
+
+        set_lock("lock");
+        let error = claim(cx).expect_err("a locked worktree cannot be removed");
+        assert!(error.contains("locked"), "{error}");
+        set_lock("unlock");
+        assert_eq!(claim(cx), Ok(()));
+        let _ = std::fs::remove_dir_all(&fixture);
+    }
+
     /// Orphan the checkout the way a blanket `git worktree prune` does: drop the
     /// main repo's metadata entry and leave the directory with a dangling `.git`.
     fn prune_worktree_metadata(main_repo: &Path) {
