@@ -15,8 +15,8 @@
 mod bus;
 
 pub use bus::{
-    CommandBus, CommandCancellation, CommandHandle, CommandSpec, Lane, StderrSink, current_lane,
-    with_lane,
+    CommandBus, CommandCancellation, CommandHandle, CommandSpec, Lane, ProcessTimeout, StderrSink,
+    current_lane, with_lane,
 };
 
 /// Create a [`std::process::Command`] that does **not** flash a console
@@ -644,6 +644,26 @@ mod tests {
             .timeout(Duration::from_millis(100));
         let err = run(spec).expect_err("should time out");
         assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn timeout_error_carries_the_end_of_the_output_but_does_not_print_it() {
+        let _g = guard();
+        let err = run(CommandSpec::new("sh")
+            .args([
+                "-c",
+                "echo out-start; yes filler | head -n 20000; echo out-end; echo to-stderr >&2; sleep 30",
+            ])
+            .timeout(Duration::from_secs(1)))
+        .expect_err("should time out");
+        assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
+        assert_eq!(err.to_string(), "process timed out");
+        assert!(!format!("{err:?}").contains("out-end"), "{err:?}");
+        let timeout = ProcessTimeout::from_error(&err).expect("timeout payload");
+        assert_eq!(timeout.stderr(), b"to-stderr\n");
+        assert_eq!(timeout.stdout().len(), 16 * 1024);
+        assert!(timeout.stdout().ends_with(b"filler\nout-end\n"));
     }
 
     #[cfg(unix)]

@@ -677,14 +677,10 @@ fn run_hook(
                 }
             }
             Err(e) => {
-                log::error!("Failed to execute hook command '{}': {}", command, e);
+                let message = describe_run_error(&e);
+                log::error!("Failed to execute hook command '{}': {}", command, message);
                 if let (Some(monitor), Some(id)) = (&monitor_clone, exec_id) {
-                    monitor.record_finish(
-                        id,
-                        HookStatus::SpawnError {
-                            message: e.to_string(),
-                        },
-                    );
+                    monitor.record_finish(id, HookStatus::SpawnError { message });
                 }
             }
         }
@@ -784,25 +780,39 @@ fn run_hook_sync(
     }
 
     // Fallback: headless execution
+    run_headless_hook_sync(
+        command,
+        &env_vars,
+        monitor,
+        hook_type,
+        project_name,
+        std::time::Duration::from_secs(okena_core::api::SYNC_HOOK_TIMEOUT_SECS),
+    )?;
+    Ok(None)
+}
+
+/// The headless half of [`run_hook_sync`].
+fn run_headless_hook_sync(
+    command: &str,
+    env_vars: &HashMap<String, String>,
+    monitor: Option<&HookMonitor>,
+    hook_type: &'static str,
+    project_name: &str,
+    timeout: std::time::Duration,
+) -> Result<(), String> {
     let exec_id = monitor.map(|m| m.record_start(hook_type, command, project_name, None));
     let start = Instant::now();
 
-    let cmd = build_headless_command(command, &env_vars);
+    let cmd = build_headless_command(command, env_vars);
     let spec = okena_core::process::CommandSpec::from_command(&cmd)
         .lane(okena_core::process::Lane::Long)
         .label("hook")
-        .timeout(std::time::Duration::from_secs(
-            okena_core::api::SYNC_HOOK_TIMEOUT_SECS,
-        ));
+        .timeout(timeout);
     let output = okena_core::process::run(spec).map_err(|e| {
-        let msg = format!("Failed to execute hook '{}': {}", command, e);
+        let message = describe_run_error(&e);
+        let msg = format!("Failed to execute hook '{command}': {message}");
         if let (Some(monitor), Some(id)) = (monitor, exec_id) {
-            monitor.record_finish(
-                id,
-                HookStatus::SpawnError {
-                    message: e.to_string(),
-                },
-            );
+            monitor.record_finish(id, HookStatus::SpawnError { message });
         }
         msg
     })?;
@@ -812,7 +822,7 @@ fn run_hook_sync(
         if let (Some(monitor), Some(id)) = (monitor, exec_id) {
             monitor.record_finish(id, HookStatus::Succeeded { duration });
         }
-        Ok(None)
+        Ok(())
     } else {
         let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
         let exit_code = output.status.code().unwrap_or(-1);
@@ -828,6 +838,24 @@ fn run_hook_sync(
         }
         let tail = output_tail(&stderr, &String::from_utf8_lossy(&output.stdout));
         Err(format!("Hook failed (exit {exit_code}): {tail}"))
+    }
+}
+
+/// Why a hook could not run to its end, with the [`output_tail`] of one that
+/// was killed at its timeout.
+fn describe_run_error(error: &std::io::Error) -> String {
+    let tail = okena_core::process::ProcessTimeout::from_error(error)
+        .map(|timeout| {
+            output_tail(
+                &String::from_utf8_lossy(timeout.stderr()),
+                &String::from_utf8_lossy(timeout.stdout()),
+            )
+        })
+        .unwrap_or_default();
+    if tail.is_empty() {
+        error.to_string()
+    } else {
+        format!("{error}: {tail}")
     }
 }
 
@@ -2014,6 +2042,33 @@ mod tests {
         assert!(
             error.contains("to-stderr") && !error.contains("noise"),
             "{error}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn timed_out_headless_hook_error_carries_the_output_tail() {
+        let monitor = HookMonitor::new();
+        let error = run_headless_hook_sync(
+            "yes filler | head -n 20000; echo waiting-for-db; sleep 30",
+            &HashMap::new(),
+            Some(&monitor),
+            "before_worktree_remove",
+            "app",
+            std::time::Duration::from_secs(1),
+        )
+        .expect_err("the hook outlives its timeout");
+        assert!(
+            error.contains("timed out") && error.ends_with("waiting-for-db"),
+            "{error}"
+        );
+        assert!(error.len() < 2500, "{} bytes", error.len());
+        let history = monitor.history();
+        assert!(
+            matches!(&history[0].status, HookStatus::SpawnError { message }
+                if message.contains("timed out") && message.contains("waiting-for-db")),
+            "{:?}",
+            history[0].status
         );
     }
 
