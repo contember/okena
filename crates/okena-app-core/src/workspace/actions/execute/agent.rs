@@ -172,9 +172,15 @@ mod tests {
             ActionResult::Err(_)
         ));
         assert!(ws.data().agent_session_history.is_empty());
+        // Only a path that is absolute on this platform is recorded.
+        let transcript = if cfg!(windows) {
+            r"C:\t\first.jsonl"
+        } else {
+            "/t/first.jsonl"
+        };
         let with_path = serde_json::json!({
             "hook_event_name":"SessionStart", "session_id":FIRST,
-            "transcript_path":"/t/first.jsonl"
+            "transcript_path":transcript
         });
         for event in [&with_path, &event] {
             assert!(matches!(
@@ -191,7 +197,7 @@ mod tests {
         assert_eq!(info["attached"], false);
         assert_eq!(info["session"]["session_id"], FIRST);
         assert_eq!(
-            info["session"]["transcript_path"], "/t/first.jsonl",
+            info["session"]["transcript_path"], transcript,
             "a repeat report without a path keeps the known one"
         );
         assert!(terminals.lock().is_empty());

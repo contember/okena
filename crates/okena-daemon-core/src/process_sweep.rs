@@ -276,8 +276,17 @@ pub async fn sweep_action(
 mod tests {
     use super::*;
 
+    /// `/…` on this platform: Windows needs a drive to call a path absolute.
+    fn path(path: &str) -> PathBuf {
+        if cfg!(windows) && path.starts_with('/') {
+            PathBuf::from(format!("C:{path}"))
+        } else {
+            PathBuf::from(path)
+        }
+    }
+
     fn paths(list: &[&str]) -> Vec<PathBuf> {
-        list.iter().map(PathBuf::from).collect()
+        list.iter().copied().map(path).collect()
     }
 
     #[test]
@@ -292,7 +301,7 @@ mod tests {
                 checkouts: paths(&["/Users/u/code/app-wt/feature", "/Users/u/code/app-wt/mono"]),
             },
             &paths(&["/Users/u/old/app-wt/gone"]),
-            Some(Path::new("/Users/u")),
+            Some(&path("/Users/u")),
         );
         assert_eq!(
             roots,
@@ -306,7 +315,7 @@ mod tests {
             ])
         );
         assert!(
-            !roots.contains(&PathBuf::from("/Users/u/code")),
+            !roots.contains(&path("/Users/u/code")),
             "a plain project's parent is not a root"
         );
     }
@@ -319,7 +328,7 @@ mod tests {
                 checkouts: paths(&["/Users/u/code/app-feature"]),
             },
             &paths(&["/Users/u/code/app-gone"]),
-            Some(Path::new("/Users/u")),
+            Some(&path("/Users/u")),
         );
         assert_eq!(
             roots,
@@ -339,7 +348,7 @@ mod tests {
                 checkouts: paths(&["/Users/u/wt", "/top"]),
             },
             &paths(&["/Users/u"]),
-            Some(Path::new("/Users/u")),
+            Some(&path("/Users/u")),
         );
         assert!(roots.is_empty(), "{roots:?}");
     }
@@ -364,6 +373,8 @@ mod tests {
         );
     }
 
+    // `process_sweep::snapshot` reads the process table only on these two.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn dry_run_lists_without_killing() {
         let workspace = Arc::new(Mutex::new(Workspace::new(

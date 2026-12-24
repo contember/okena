@@ -1990,14 +1990,25 @@ mod tests {
 
     #[test]
     fn failed_sync_hook_error_carries_the_output_tail() {
-        let error = run_hook_sync_bare("echo to-stdout; exit 3", HashMap::new())
+        let (stdout_hook, stderr_hook) = if cfg!(windows) {
+            (
+                "echo to-stdout& exit 3",
+                "echo noise& echo to-stderr 1>&2& exit 4",
+            )
+        } else {
+            (
+                "echo to-stdout; exit 3",
+                "echo noise; echo to-stderr >&2; exit 4",
+            )
+        };
+        let error = run_hook_sync_bare(stdout_hook, HashMap::new())
             .err()
             .expect("exit 3 fails");
         assert!(
             error.contains("exit 3") && error.contains("to-stdout"),
             "{error}"
         );
-        let error = run_hook_sync_bare("echo noise; echo to-stderr >&2; exit 4", HashMap::new())
+        let error = run_hook_sync_bare(stderr_hook, HashMap::new())
             .err()
             .expect("exit 4 fails");
         assert!(

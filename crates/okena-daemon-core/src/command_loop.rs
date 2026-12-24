@@ -10100,16 +10100,18 @@ mod tests {
         let (service_tick, _) = watch::channel(0u64);
         let deadlines: SoftCloseDeadlines = Default::default();
         let mut focus_manager = FocusManager::new();
-        let hook = format!(
-            "printf '%s|%s' \"$OKENA_BRANCH\" \"$(pwd -P)\" > '{}'",
-            marker.display()
-        );
+        // Hooks run in the checkout, a sibling of the marker.
+        let hook = if cfg!(windows) {
+            r"(echo %OKENA_BRANCH%& cd)> ..\hook-ran"
+        } else {
+            r#"{ echo "$OKENA_BRANCH"; pwd -P; } > ../hook-ran"#
+        };
         let marker_at_preflight = marker.clone();
 
         let result = remove_worktree_project_off_reactor_with(
             "wt1".to_string(),
             true,
-            before_remove_hooks(hook),
+            before_remove_hooks(hook.to_string()),
             &workspace,
             &workspace_tick,
             &None,
@@ -10138,8 +10140,12 @@ mod tests {
             "{result:?}"
         );
         let recorded = std::fs::read_to_string(&marker).expect("hook wrote its marker");
-        let canonical = std::fs::canonicalize(&worktree).expect("canonical worktree");
-        assert_eq!(recorded, format!("feature|{}", canonical.display()));
+        let (branch, cwd) = recorded.split_once('\n').expect("branch and cwd");
+        assert_eq!(branch.trim_end(), "feature");
+        assert_eq!(
+            std::fs::canonicalize(cwd.trim_end()).expect("canonical hook cwd"),
+            std::fs::canonicalize(&worktree).expect("canonical worktree")
+        );
         assert!(
             events.lock().is_empty(),
             "no terminal teardown before the hook"
@@ -10180,16 +10186,17 @@ mod tests {
         let mut focus_manager = FocusManager::new();
         // Fails because Git cannot use the checkout; the marker proves it ran
         // and failed.
-        let hook = format!(
-            "git rev-parse --git-dir >/dev/null 2>&1 && exit 0; touch '{}'; exit 7",
-            marker.display()
-        );
+        let hook = if cfg!(windows) {
+            r"git rev-parse --git-dir >NUL 2>&1 || (echo ran> ..\hook-ran& exit 7)"
+        } else {
+            "git rev-parse --git-dir >/dev/null 2>&1 && exit 0; touch ../hook-ran; exit 7"
+        };
 
         let result = run_worktree_removal_plan(
             plan,
             project_path,
             true,
-            before_remove_hooks(hook),
+            before_remove_hooks(hook.to_string()),
             &workspace,
             &workspace_tick,
             &None,
@@ -10235,11 +10242,16 @@ mod tests {
         let (service_tick, _) = watch::channel(0u64);
         let deadlines: SoftCloseDeadlines = Default::default();
         let mut focus_manager = FocusManager::new();
+        let hook = if cfg!(windows) {
+            "echo containers-still-up 1>&2& exit 3"
+        } else {
+            "echo containers-still-up >&2; exit 3"
+        };
 
         let result = remove_worktree_project_off_reactor_with(
             "wt1".to_string(),
             true,
-            before_remove_hooks("echo containers-still-up >&2; exit 3".to_string()),
+            before_remove_hooks(hook.to_string()),
             &workspace,
             &workspace_tick,
             &None,
