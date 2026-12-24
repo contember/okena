@@ -677,10 +677,14 @@ fn run_hook(
                 }
             }
             Err(e) => {
-                let message = describe_run_error(&e);
-                log::error!("Failed to execute hook command '{}': {}", command, message);
+                log::error!("Failed to execute hook command '{}': {}", command, e);
                 if let (Some(monitor), Some(id)) = (&monitor_clone, exec_id) {
-                    monitor.record_finish(id, HookStatus::SpawnError { message });
+                    monitor.record_finish(
+                        id,
+                        HookStatus::SpawnError {
+                            message: e.to_string(),
+                        },
+                    );
                 }
             }
         }

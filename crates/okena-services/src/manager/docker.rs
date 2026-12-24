@@ -610,8 +610,11 @@ impl ServiceManager {
                 activity.snapshot_pending = false;
                 match result {
                     Ok(poll) => {
-                        activity.consecutive_failures = 0;
                         activity.snapshot_pending = poll.stale;
+                        // Old data says nothing about Docker answering now.
+                        if !poll.stale {
+                            activity.consecutive_failures = 0;
+                        }
                         let should_stop = this
                             .update(cx, |this, cx| {
                                 if !this.is_project_incarnation_current(&pid, &incarnation) {
