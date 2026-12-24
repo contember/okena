@@ -73,6 +73,9 @@ pub async fn run_process_sweep(
     settings: Arc<Mutex<AppSettings>>,
     hook_monitor: Option<HookMonitor>,
 ) {
+    if !process_sweep::SUPPORTED {
+        return;
+    }
     let mut last_pass = Instant::now();
     loop {
         tokio::time::sleep(SETTINGS_POLL).await;
