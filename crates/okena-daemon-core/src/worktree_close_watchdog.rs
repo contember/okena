@@ -144,10 +144,8 @@ mod tests {
             okena_state::PendingWorktreeClose {
                 project_id: "worktree".into(),
                 hook_terminal_id: terminal_id.into(),
-                branch: "feature".into(),
-                main_repo_path: std::env::temp_dir().to_string_lossy().into_owned(),
                 did_stash: false,
-                delete_branch: false,
+                branch_to_delete: None,
             },
             None,
         );
@@ -215,10 +213,8 @@ mod tests {
             okena_state::PendingWorktreeClose {
                 project_id: "worktree".into(),
                 hook_terminal_id: "hook-retry".into(),
-                branch: "feature".into(),
-                main_repo_path: std::env::temp_dir().to_string_lossy().into_owned(),
                 did_stash: false,
-                delete_branch: false,
+                branch_to_delete: None,
             },
             None,
         );

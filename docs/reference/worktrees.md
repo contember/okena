@@ -157,12 +157,17 @@ The close workflow runs these steps in order:
 3. Rebase onto default branch in the worktree (if merge enabled)
 4. Checkout default branch in main repo and merge (if merge enabled)
 5. Push the default branch (if enabled)
-6. Delete the local and remote branch (if enabled)
-7. Run the `worktree_closing` hook (if configured)
-8. Remove the worktree directory and prune git metadata
+6. Run the `before_worktree_remove` hook (if configured)
+7. Remove the worktree directory and prune git metadata
+8. Delete the merged branch, local and remote (if enabled)
 9. Run the `worktree_removed` hook (if configured)
 
 If any step fails, the operation stops and displays an error. Failed rebases are automatically aborted. Failed stashes are popped to restore the working state.
+
+The checkout to remove is fixed when the close starts. If a hook, or anything
+else, puts another checkout at its path meanwhile, the close is refused and that
+checkout stays. Only the branch that was merged is deleted, also when a hook
+switched the checkout to another one; a close without a merge deletes none.
 
 Worktree removal uses a fast path: it deletes the directory directly and runs `git worktree prune`, which is significantly faster than `git worktree remove` (which performs expensive status checks).
 

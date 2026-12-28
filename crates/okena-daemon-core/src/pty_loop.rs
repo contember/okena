@@ -425,7 +425,7 @@ fn resolve_osc_worktree_closes(
                         plan,
                         operation_epoch,
                         pending.did_stash,
-                        pending.delete_branch,
+                        pending.branch_to_delete,
                         std::slice::from_ref(terminal_id),
                         &global_hooks,
                         &reactor.workspace,
@@ -872,7 +872,7 @@ fn handle_hook_terminal_exits(
                             plan,
                             operation_epoch,
                             pending.did_stash,
-                            pending.delete_branch,
+                            pending.branch_to_delete,
                             std::slice::from_ref(&tid),
                             &global_hooks,
                             &context.reactor.workspace,
@@ -1262,10 +1262,8 @@ mod tests {
             PendingWorktreeClose {
                 project_id: "wt1".into(),
                 hook_terminal_id: hook_terminal_id.into(),
-                branch: "feature".into(),
-                main_repo_path: main_repo.to_string_lossy().into_owned(),
                 did_stash,
-                delete_branch: false,
+                branch_to_delete: None,
             },
             None,
         );
@@ -2080,6 +2078,17 @@ mod tests {
             pty_manager.clone(),
         );
         let workspace = reactor.workspace.clone();
+        // The close was asked to delete the branch it merged; its hook then
+        // switched the checkout to another one.
+        {
+            let mut ws = workspace.lock();
+            let mut pending = ws
+                .take_pending_worktree_close(&hook_terminal_id)
+                .expect("pending close");
+            pending.branch_to_delete = Some("feature".to_string());
+            ws.register_pending_worktree_close(pending, None);
+        }
+        run_git(&worktree, &["switch", "-q", "-c", "other"]);
         let terminals: TerminalsRegistry = Arc::new(Mutex::new(Default::default()));
         let terminal = Arc::new(Terminal::new(
             hook_terminal_id.clone(),
@@ -2133,6 +2142,11 @@ mod tests {
 
         assert!(!worktree.exists(), "checkout was physically removed once");
         assert!(workspace.lock().project("wt1").is_none());
+        let branch_exists = |branch: &str| {
+            okena_git::repository::list_branches(&repo).contains(&branch.to_string())
+        };
+        assert!(!branch_exists("feature"), "the merged branch is deleted");
+        assert!(branch_exists("other"), "the hook's branch survives");
         std::fs::remove_dir_all(repo).ok();
     }
 
