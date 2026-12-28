@@ -413,7 +413,7 @@ pub fn terminal_hook_env(
     env
 }
 
-/// Build a `std::process::Command` for headless hook execution.
+/// Build the command for headless hook execution.
 /// Handles platform dispatch (sh -c / cmd /C), env vars, and cwd.
 ///
 /// On Unix the hook gets the same extended `PATH` as a hook run in a
@@ -428,10 +428,11 @@ fn build_headless_command(command: &str, env_vars: &HashMap<String, String>) -> 
         spec = spec.env("PATH", okena_terminal::session_backend::get_extended_path());
     }
 
-    // `/S` strips the outer pair of quotes and leaves the command as written.
+    // `cmd` strips the outer pair of quotes and leaves the command as written.
+    // No `/S`: it would strip them also around a bare path with a space.
     #[cfg(windows)]
     let mut spec = CommandSpec::new("cmd")
-        .args(["/D", "/S", "/C"])
+        .arg("/C")
         .raw_arg(format!("\"{command}\""));
 
     for (key, value) in env_vars {
@@ -2057,6 +2058,14 @@ mod tests {
         // `echo` of `cmd` prints the quotes, the one of `sh` never sees them.
         let expected = if cfg!(windows) { "\"a  b\"" } else { "a  b" };
         assert_eq!(written.trim_end(), expected);
+
+        #[cfg(windows)]
+        {
+            let script = dir.join("clean up.bat");
+            std::fs::write(&script, "@exit /b 0\r\n").expect("write the script");
+            run_hook_sync_bare(&script.display().to_string(), HashMap::new())
+                .expect("a bare path with a space runs without quotes");
+        }
         std::fs::remove_dir_all(&dir).expect("remove the directory");
     }
 
