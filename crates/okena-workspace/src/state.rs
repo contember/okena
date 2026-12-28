@@ -3333,10 +3333,8 @@ mod workspace_tests {
             crate::state::PendingWorktreeClose {
                 project_id: "wt1".into(),
                 hook_terminal_id: "hook-1".into(),
-                branch: "feature".into(),
-                main_repo_path: "/tmp".into(),
                 did_stash: false,
-                delete_branch: false,
+                branch_to_delete: None,
             },
             None,
         );

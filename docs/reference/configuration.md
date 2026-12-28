@@ -355,7 +355,7 @@ Controls default behavior when creating and closing git worktrees:
 | `worktree.default_stash` | bool | `false` | Stash changes on close |
 | `worktree.default_fetch` | bool | `true` | Fetch from remote on close |
 | `worktree.default_push` | bool | `false` | Push branch on close |
-| `worktree.default_delete_branch` | bool | `false` | Delete branch after close |
+| `worktree.default_delete_branch` | bool | `false` | Delete the merged branch after a close with merge |
 | `worktree.auto_track` | bool | `false` | Opt-in. Add worktrees created outside Okena to the sidebar. See [worktrees](worktrees.md#worktrees-created-outside-okena) |
 | `worktree.auto_track_ignore` | string[] | `[".claude/worktrees/agent-*"]` | Globs that discovery leaves alone, over the checkout path relative to the repository root |
 | `worktree.show_hidden_when_focused` | bool | `false` | Clicking a project also shows its worktrees hidden with the eye toggle. Off: the zoom shows only the visible ones. See [worktrees](worktrees.md#sidebar-integration) |

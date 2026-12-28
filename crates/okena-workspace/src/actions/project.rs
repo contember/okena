@@ -3371,7 +3371,9 @@ mod gpui_tests {
         };
         let workspace = cx.new(|_| Workspace::new(data));
         let claim = |cx: &mut gpui::TestAppContext| {
-            workspace.read_with(cx, |ws, _| ws.ensure_worktree_removal_claim_allowed("wt1"))
+            workspace.read_with(cx, |ws, _| {
+                ws.verify_worktree_removal_claim("wt1").map(|_| ())
+            })
         };
 
         set_lock("lock");

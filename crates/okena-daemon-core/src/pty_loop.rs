@@ -42,6 +42,7 @@ use okena_services::manager::ServiceManager;
 use okena_terminal::TerminalsRegistry;
 use okena_terminal::backend::TerminalBackend;
 use okena_terminal::pty_manager::{PtyEvent, PtyGeneration, PtyManager};
+use okena_workspace::actions::worktree::with_stash_hint;
 use okena_workspace::context::WorkspaceCx;
 use okena_workspace::persistence::AppSettings;
 use okena_workspace::state::{HookTerminalStatus, Workspace};
@@ -425,7 +426,7 @@ fn resolve_osc_worktree_closes(
                         plan,
                         operation_epoch,
                         pending.did_stash,
-                        pending.delete_branch,
+                        pending.branch_to_delete,
                         std::slice::from_ref(terminal_id),
                         &global_hooks,
                         &reactor.workspace,
@@ -449,7 +450,8 @@ fn resolve_osc_worktree_closes(
                     cx.notify();
                     if let Some(monitor) = reactor.hook_monitor.as_ref() {
                         monitor.push_toast(okena_state::Toast::error(format!(
-                            "\"{project_name}\" was not closed: {error}"
+                            "\"{project_name}\" was not closed: {}",
+                            with_stash_hint(error, pending.did_stash)
                         )));
                     }
                 }
@@ -459,7 +461,16 @@ fn resolve_osc_worktree_closes(
             cx.notify();
             // `process_osc_hook_exits` already completed the HookMonitor with
             // this authoritative nonzero code, which queues its single failure
-            // toast. Do not enqueue a second toast for the same hook result.
+            // toast. Do not enqueue a second toast for the same hook result, only
+            // for the stash that one does not know about.
+            if pending.did_stash
+                && let Some(monitor) = reactor.hook_monitor.as_ref()
+            {
+                monitor.push_toast(okena_state::Toast::warning(with_stash_hint(
+                    "The worktree was not closed".to_string(),
+                    true,
+                )));
+            }
         }
     }
 }
@@ -872,7 +883,7 @@ fn handle_hook_terminal_exits(
                             plan,
                             operation_epoch,
                             pending.did_stash,
-                            pending.delete_branch,
+                            pending.branch_to_delete,
                             std::slice::from_ref(&tid),
                             &global_hooks,
                             &context.reactor.workspace,
@@ -906,7 +917,8 @@ fn handle_hook_terminal_exits(
                         cx.notify();
                         if let Some(hm) = context.reactor.hook_monitor.as_ref() {
                             hm.push_toast(okena_state::Toast::error(format!(
-                                "\"{project_name}\" was not closed: {e}"
+                                "\"{project_name}\" was not closed: {}",
+                                with_stash_hint(e, pending.did_stash)
                             )));
                         }
                         drop(ws);
@@ -930,8 +942,11 @@ fn handle_hook_terminal_exits(
                 ws.finish_closing_project(&pending.project_id);
                 cx.notify();
                 if let Some(hm) = context.reactor.hook_monitor.as_ref() {
-                    hm.push_toast(okena_state::Toast::error(format!(
-                        "before_worktree_remove hook failed — \"{project_name}\" was not closed"
+                    hm.push_toast(okena_state::Toast::error(with_stash_hint(
+                        format!(
+                            "before_worktree_remove hook failed — \"{project_name}\" was not closed"
+                        ),
+                        pending.did_stash,
                     )));
                 }
             }
@@ -1262,10 +1277,8 @@ mod tests {
             PendingWorktreeClose {
                 project_id: "wt1".into(),
                 hook_terminal_id: hook_terminal_id.into(),
-                branch: "feature".into(),
-                main_repo_path: main_repo.to_string_lossy().into_owned(),
                 did_stash,
-                delete_branch: false,
+                branch_to_delete: None,
             },
             None,
         );
@@ -2080,6 +2093,17 @@ mod tests {
             pty_manager.clone(),
         );
         let workspace = reactor.workspace.clone();
+        // The close was asked to delete the branch it merged; its hook then
+        // switched the checkout to another one.
+        {
+            let mut ws = workspace.lock();
+            let mut pending = ws
+                .take_pending_worktree_close(&hook_terminal_id)
+                .expect("pending close");
+            pending.branch_to_delete = Some("feature".to_string());
+            ws.register_pending_worktree_close(pending, None);
+        }
+        run_git(&worktree, &["switch", "-q", "-c", "other"]);
         let terminals: TerminalsRegistry = Arc::new(Mutex::new(Default::default()));
         let terminal = Arc::new(Terminal::new(
             hook_terminal_id.clone(),
@@ -2133,6 +2157,11 @@ mod tests {
 
         assert!(!worktree.exists(), "checkout was physically removed once");
         assert!(workspace.lock().project("wt1").is_none());
+        let branch_exists = |branch: &str| {
+            okena_git::repository::list_branches(&repo).contains(&branch.to_string())
+        };
+        assert!(!branch_exists("feature"), "the merged branch is deleted");
+        assert!(branch_exists("other"), "the hook's branch survives");
         std::fs::remove_dir_all(repo).ok();
     }
 
@@ -2141,7 +2170,7 @@ mod tests {
         let repo = std::env::temp_dir().join("okena-hook-failure-main");
         let worktree = std::env::temp_dir().join("okena-hook-failure-worktree");
         let reactor = test_reactor(
-            workspace_with_pending_close(&repo, &worktree, "hook-1", false),
+            workspace_with_pending_close(&repo, &worktree, "hook-1", true),
             AppSettings::default(),
         );
         let workspace = reactor.workspace.clone();
@@ -2167,7 +2196,13 @@ mod tests {
             HookTerminalStatus::Failed { exit_code: 7 }
         ));
         drop(workspace_guard);
-        assert_eq!(hook_monitor.drain_pending_toasts().len(), 1);
+        let toasts = hook_monitor.drain_pending_toasts();
+        assert_eq!(toasts.len(), 1);
+        assert!(
+            toasts[0].message.contains("git stash"),
+            "the user learns where the stashed changes are: {}",
+            toasts[0].message
+        );
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

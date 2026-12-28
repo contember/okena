@@ -242,6 +242,20 @@ pub fn delete_local_branch(repo_path: &Path, branch: &str) -> GitResult<()> {
     require_success(output)
 }
 
+/// Whether everything on the local `branch` is part of what `repo_path` has
+/// checked out. Unlike `git branch -d`, never satisfied by the branch's upstream.
+pub fn is_branch_merged(repo_path: &Path, branch: &str) -> GitResult<bool> {
+    crate::validate_git_ref(branch)?;
+    let p = path_str(repo_path)?;
+    let tip = format!("refs/heads/{branch}");
+    let output =
+        safe_output(command("git").args(["-C", p, "merge-base", "--is-ancestor", &tip, "HEAD"]))?;
+    match output.status.code() {
+        Some(1) => Ok(false),
+        _ => require_success(output).map(|()| true),
+    }
+}
+
 /// Delete a remote branch.
 pub fn delete_remote_branch(repo_path: &Path, branch: &str) -> GitResult<()> {
     crate::validate_git_ref(branch)?;

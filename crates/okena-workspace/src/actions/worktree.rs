@@ -155,11 +155,6 @@ impl WorktreeRemovalPlan {
         &self.worktree_path
     }
 
-    /// The branch the removed checkout held.
-    pub fn branch(&self) -> &str {
-        &self.branch
-    }
-
     /// Whether this plan deletes a checkout Git no longer tracks.
     pub fn is_orphaned(&self) -> bool {
         matches!(self.target, WorktreeRemovalTarget::Orphaned(_))
@@ -418,6 +413,17 @@ pub enum CloseWorktreeGitOutcome {
     Err(String),
 }
 
+/// What a close fixed before a merge phase that ran off the reactor. Hooks ran
+/// since, and any of them may have replaced the checkout or switched its branch.
+pub struct FinishedMergePhase {
+    /// The checkout the close was asked for; the removal refuses any other.
+    pub checkout: okena_git::VerifiedWorktree,
+    /// The branch that phase worked on, the only one the close may delete.
+    pub branch: String,
+    /// The phase's real stash outcome.
+    pub did_stash: bool,
+}
+
 /// Restore a stash after a failed merge step (best-effort; a failed pop only warns).
 fn stash_pop_recover(did_stash: bool, project_path: &str, branch: &str, step: &str) {
     if did_stash && let Err(pop_err) = okena_git::stash_pop(std::path::Path::new(project_path)) {
@@ -581,8 +587,20 @@ pub fn close_worktree_merge_git(
 /// Only ever call this once the checkout is gone: `git branch -d` refuses a
 /// branch a worktree still holds. Returns what survived so the caller can tell
 /// the user the branch outlived the close they asked it to end.
+///
+/// Deletes neither when a hook committed to the branch after its merge: `git
+/// branch -d` would accept that once pushed, and the remote deletion never asks.
 pub fn delete_closed_worktree_branch(main_repo_path: &str, branch: &str) -> Result<(), String> {
     let repo = std::path::Path::new(main_repo_path);
+    match okena_git::is_branch_merged(repo, branch) {
+        Ok(true) => {}
+        Ok(false) => {
+            return Err(format!(
+                "local: it has commits that are not merged into the branch checked out at {main_repo_path}"
+            ));
+        }
+        Err(e) => return Err(format!("local: could not tell whether it is merged: {e}")),
+    }
     let mut survived = Vec::new();
 
     if let Err(e) = okena_git::delete_local_branch(repo, branch) {
@@ -609,6 +627,16 @@ pub fn delete_closed_worktree_branch(main_repo_path: &str, branch: &str) -> Resu
 fn nothing_to_delete_on_remote(error: &str) -> bool {
     error.contains("remote ref does not exist")
         || error.contains("does not appear to be a git repository")
+}
+
+/// `error` of a close that was refused after its merge phase, from where nothing
+/// pops the stash any more.
+pub fn with_stash_hint(error: String, did_stash: bool) -> String {
+    if did_stash {
+        format!("{error}; your uncommitted changes are in `git stash list`")
+    } else {
+        error
+    }
 }
 
 /// Warning, not error: the close itself succeeded, only the branch is left.
@@ -1237,10 +1265,22 @@ impl Workspace {
         cx: &mut impl WorkspaceCx,
     ) -> Result<(), String> {
         let plan = self.begin_worktree_removal(project_id, global_hooks, cx)?;
+        self.run_worktree_removal(focus_manager, &plan, force, global_hooks, protected, cx)
+    }
+
+    fn run_worktree_removal(
+        &mut self,
+        focus_manager: &mut FocusManager,
+        plan: &WorktreeRemovalPlan,
+        force: bool,
+        global_hooks: &HooksConfig,
+        protected: &process_sweep::ProtectedNames,
+        cx: &mut impl WorkspaceCx,
+    ) -> Result<(), String> {
         let monitor = cx.hook_monitor();
         plan.fire_close_hooks_headless(global_hooks, monitor.as_ref());
         plan.remove(force, protected)?;
-        self.finish_worktree_removal(focus_manager, &plan, global_hooks, cx);
+        self.finish_worktree_removal(focus_manager, plan, global_hooks, cx);
         Ok(())
     }
 
@@ -1277,17 +1317,30 @@ impl Workspace {
         _cx: &mut impl WorkspaceCx,
     ) -> Result<WorktreeRemovalPlan, String> {
         self.ensure_worktree_removal_entry_allowed(project_id)?;
-        // For monorepos the project path is a subdirectory inside the checkout;
-        // resolve the actual worktree root so `git worktree remove` gets it right.
-        let mut verified = self.verified_worktree(project_id)?;
         // A close decided about the checkout before its hook ran; it must not
         // remove whatever the hook left at the path.
         if let Some(checkout) = self.lifecycle.take_closing_checkout(project_id) {
-            checkout.revalidate().map_err(|error| error.to_string())?;
-            verified = checkout;
+            return self.begin_worktree_removal_of(project_id, checkout);
         }
+        // For monorepos the project path is a subdirectory inside the checkout;
+        // resolve the actual worktree root so `git worktree remove` gets it right.
+        let verified = self.verified_worktree(project_id)?;
         let root = verified.checkout_path().to_path_buf();
         self.plan_worktree_removal(project_id, root, WorktreeRemovalTarget::Linked(verified))
+    }
+
+    /// [`begin_worktree_removal`](Self::begin_worktree_removal) for a checkout
+    /// verified earlier: refuses when the project's path holds another one now.
+    pub fn begin_worktree_removal_of(
+        &mut self,
+        project_id: &str,
+        checkout: okena_git::VerifiedWorktree,
+    ) -> Result<WorktreeRemovalPlan, String> {
+        self.ensure_worktree_removal_entry_allowed(project_id)?;
+        self.verified_worktree(project_id)?;
+        checkout.revalidate().map_err(|error| error.to_string())?;
+        let root = checkout.checkout_path().to_path_buf();
+        self.plan_worktree_removal(project_id, root, WorktreeRemovalTarget::Linked(checkout))
     }
 
     /// Phase 1 for a worktree Git no longer tracks — its metadata entry was
@@ -1450,16 +1503,16 @@ impl Workspace {
         Ok(verified)
     }
 
-    fn worktree_root_path(&self, project_id: &str) -> Result<std::path::PathBuf, String> {
-        self.verified_worktree(project_id)
-            .map(|verified| verified.checkout_path().to_path_buf())
-    }
-
-    /// Validate that deleting this checkout cannot remove another project's
-    /// working directory. Used before hooks/merge as well as at deletion time.
-    pub fn ensure_worktree_removal_claim_allowed(&self, project_id: &str) -> Result<(), String> {
-        let root = self.worktree_root_path(project_id)?;
-        self.ensure_worktree_root_exclusively_owned(project_id, &root)
+    /// Verify the project's checkout and that deleting it cannot remove another
+    /// project's working directory. A close calls this before its hooks and
+    /// merge, and removes only the checkout it got here.
+    pub fn verify_worktree_removal_claim(
+        &self,
+        project_id: &str,
+    ) -> Result<okena_git::VerifiedWorktree, String> {
+        let checkout = self.verified_worktree(project_id)?;
+        self.ensure_worktree_root_exclusively_owned(project_id, checkout.checkout_path())?;
+        Ok(checkout)
     }
 
     /// Keep the authoritative project row while a daemon removal runs, but stop
@@ -1586,7 +1639,7 @@ impl Workspace {
             fetch,
             push,
             delete_branch,
-            false,
+            None,
             global_hooks,
             protected,
             cx,
@@ -1594,10 +1647,10 @@ impl Workspace {
     }
 
     /// [`close_worktree`](Self::close_worktree) for a close whose merge phase
-    /// already ran elsewhere: `did_stash` is that phase's real stash outcome.
-    /// This pass runs with `merge` off and so cannot recompute it, and a stash
-    /// the pass cannot see would drop the post-stash guard that protects
-    /// changes made after it.
+    /// already ran elsewhere and left `merge_phase`. This pass runs with `merge`
+    /// off and cannot recompute any of it: a stash it cannot see would drop the
+    /// post-stash guard that protects changes made after it, and a hook may have
+    /// changed which checkout and branch the project's path holds.
     #[allow(clippy::too_many_arguments)] // cohesive close-pipeline toggle flags
     pub fn close_worktree_after_merge(
         &mut self,
@@ -1608,7 +1661,7 @@ impl Workspace {
         fetch: bool,
         push: bool,
         delete_branch: bool,
-        did_stash: bool,
+        merge_phase: Option<FinishedMergePhase>,
         global_hooks: &HooksConfig,
         protected: &process_sweep::ProtectedNames,
         cx: &mut impl WorkspaceCx,
@@ -1624,8 +1677,18 @@ impl Workspace {
         if self.lifecycle.is_closing(project_id) {
             return Err("worktree is already closing".to_string());
         }
-        let checkout = self.verified_worktree(project_id)?;
-        self.ensure_worktree_root_exclusively_owned(project_id, checkout.checkout_path())?;
+        let mut checkout = self.verify_worktree_removal_claim(project_id)?;
+        let mut merged_branch = None;
+        let mut did_stash = false;
+        if let Some(phase) = merge_phase {
+            phase
+                .checkout
+                .revalidate()
+                .map_err(|error| error.to_string())?;
+            checkout = phase.checkout;
+            merged_branch = Some(phase.branch);
+            did_stash = phase.did_stash;
+        }
         // Recompute the git-derived values authoritatively (don't trust the client).
         let project = self
             .project(project_id)
@@ -1652,9 +1715,11 @@ impl Workspace {
         let fetch_enabled = fetch;
         let push_enabled = push;
         // A branch may only be deleted once its work is merged and the checkout
-        // holding it is gone: either this call merges, or a caller resuming a
-        // merge it already ran comes in with `merge` off and vouches for it.
-        let delete_branch_enabled = delete_branch && (merge_enabled || !merge);
+        // holding it is gone: either this call merges it, or an earlier phase did.
+        if merge_enabled {
+            merged_branch = Some(branch.clone());
+        }
+        let branch_to_delete = merged_branch.filter(|_| delete_branch);
 
         let folder = self.folder_for_project_or_parent(project_id);
         let folder_id = folder.map(|f| f.id.clone());
@@ -1741,10 +1806,8 @@ impl Workspace {
                     PendingWorktreeClose {
                         project_id: project_id.to_string(),
                         hook_terminal_id,
-                        branch: branch.clone(),
-                        main_repo_path: main_repo_path.clone(),
                         did_stash,
-                        delete_branch: delete_branch_enabled,
+                        branch_to_delete,
                     },
                     Some(checkout),
                 );
@@ -1796,18 +1859,22 @@ impl Workspace {
                 self.register_hook_results(hook_results, cx);
             }
 
-            // remove_worktree_project completes close hooks, removes the git
-            // worktree, and deletes the project.
-            let removed = self.remove_worktree_project(
-                focus_manager,
-                project_id,
-                force_remove,
-                global_hooks,
-                protected,
-                cx,
-            );
+            // Completes close hooks, removes the git worktree, and deletes the
+            // project.
+            let removed = self
+                .begin_worktree_removal_of(project_id, checkout)
+                .and_then(|plan| {
+                    self.run_worktree_removal(
+                        focus_manager,
+                        &plan,
+                        force_remove,
+                        global_hooks,
+                        protected,
+                        cx,
+                    )
+                });
             if removed.is_ok()
-                && delete_branch_enabled
+                && let Some(branch) = branch_to_delete
                 && let Err(error) = delete_closed_worktree_branch(&main_repo_path, &branch)
             {
                 report_surviving_branch(&branch, &error, cx);
