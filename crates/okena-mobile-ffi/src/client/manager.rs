@@ -1597,7 +1597,7 @@ mod tests {
             .as_secs() as i64
     }
 
-    /// Answers one HTTP request with `response` and returns its head; fails
+    /// Answers one HTTP request with `response` and returns the request; fails
     /// when none arrives within 10 s.
     fn serve_once(
         listener: std::net::TcpListener,
@@ -1634,12 +1634,21 @@ mod tests {
                 let read = stream.read(&mut buffer).unwrap();
                 request.extend_from_slice(&buffer[..read]);
                 if let Some(end) = request.windows(4).position(|w| w == b"\r\n\r\n") {
+                    let head = String::from_utf8(request[..end].to_vec()).unwrap();
+                    let body_len = head
+                        .lines()
+                        .filter_map(|line| line.split_once(": "))
+                        .find(|(name, _)| name.eq_ignore_ascii_case("content-length"))
+                        .map_or(0, |(_, len)| len.parse::<usize>().unwrap());
+                    if request.len() < end + 4 + body_len {
+                        continue;
+                    }
                     if let Some((received, release)) = &release {
                         received.send(()).unwrap();
                         release.recv().unwrap();
                     }
                     stream.write_all(response.as_bytes()).unwrap();
-                    return String::from_utf8(request[..end].to_vec()).unwrap();
+                    return String::from_utf8(request).unwrap();
                 }
             }
         })
@@ -1688,18 +1697,16 @@ mod tests {
 
         mgr.pair(&conn_id, "K7M2-9QFP", "Android 15\n");
 
-        let head = server.join().unwrap().to_ascii_lowercase();
+        let request = server.join().unwrap();
+        let (head, body) = request.split_once("\r\n\r\n").unwrap();
+        let head = head.to_ascii_lowercase();
         assert!(head.starts_with("post /v1/pair "), "{head}");
         assert!(
             head.contains("x-okena-client: mobile; android 15\r\n"),
             "{head}"
         );
         // Servers up to 0.48.2 refuse a body with anything but the code.
-        let body = r#"{"code":"k7m2-9qfp"}"#;
-        assert!(
-            head.contains(&format!("content-length: {}", body.len())),
-            "{head}"
-        );
+        assert_eq!(body, r#"{"code":"K7M2-9QFP"}"#);
         wait_until("the token", || mgr.get_token(&conn_id).is_some());
 
         mgr.remove_connection(&conn_id);

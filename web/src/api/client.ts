@@ -28,10 +28,12 @@ function authHeaders(): Record<string, string> {
 }
 
 /** System name for the device list. Browsers freeze the version they report. */
-function osName(userAgent: string): string {
+function osName({ userAgent, maxTouchPoints }: Navigator): string {
+  // Safari on an iPad sends the user agent of a Mac.
+  if (/iPad/.test(userAgent) || (/Macintosh/.test(userAgent) && maxTouchPoints > 1)) return "iPadOS";
   const systems: [RegExp, string][] = [
     [/Android/, "Android"],
-    [/iPhone|iPad/, "iOS"],
+    [/iPhone/, "iOS"],
     [/Windows/, "Windows"],
     [/Mac OS X/, "macOS"],
     [/CrOS/, "ChromeOS"],
@@ -45,7 +47,7 @@ export async function pair(code: string): Promise<PairResponse> {
     method: "POST",
     headers: {
       "Content-Type": "application/json",
-      "X-Okena-Client": `web; ${osName(navigator.userAgent)}`,
+      "X-Okena-Client": `web; ${osName(navigator)}`,
     },
     body: JSON.stringify({ code }),
   });

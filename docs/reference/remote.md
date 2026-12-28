@@ -67,6 +67,8 @@ No auth required (has its own rate limiting).
 { "code": "K7M2-9QFP" }
 ```
 
+Optional header `X-Okena-Client: mobile; Android 15` names the device in Settings, Devices (see [above](#security)).
+
 **Response (200):**
 ```json
 { "token": "base64url-encoded-token", "expires_in": 1209600 }

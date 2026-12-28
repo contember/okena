@@ -38,10 +38,9 @@ pub fn client_header(kind: ClientKind, os: &str) -> String {
     }
 }
 
-/// Read a received header value into the text to store and show, e.g.
-/// `Mobile · Android 15`. The value is whatever the client sent, so only a
-/// known kind and a short printable ASCII system name get through. The kind
-/// always leads, so a label cannot pass for another device's `Device <id>`.
+/// Read an untrusted header value into the text to store and show, e.g.
+/// `Mobile · Android 15`. A known kind always leads, so a label cannot pass
+/// for another device's `Device <id>`.
 pub fn client_label(header: &str) -> Option<String> {
     let (kind, os) = header.split_once(';').unwrap_or((header, ""));
     let kind = ClientKind::ALL

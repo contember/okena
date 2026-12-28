@@ -4,10 +4,12 @@ use okena_terminal::backend::TerminalBackend;
 use okena_terminal::terminal::{Terminal, TerminalSize};
 
 use okena_core::api::{ApiSystemStats, ApiUsage, StateResponse};
+use okena_core::client_label::ClientKind;
 use okena_transport::client::{
     ConnectionEvent, ConnectionHandler, ConnectionStatus, RemoteClient, RemoteConnectionConfig,
     WsClientMessage, is_remote_terminal,
 };
+use okena_transport::native_client::native_client_header;
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -170,7 +172,8 @@ impl RemoteConnection {
     }
 
     pub fn pair(&mut self, code: &str) {
-        self.client.pair(code, crate::desktop_client_header());
+        self.client
+            .pair(code, native_client_header(ClientKind::Desktop));
     }
 
     pub fn disconnect(&mut self) {

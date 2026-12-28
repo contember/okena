@@ -16,6 +16,8 @@ pub mod tls;
 pub mod client;
 #[cfg(feature = "blocking-http")]
 pub mod http;
+#[cfg(feature = "native-client-header")]
+pub mod native_client;
 #[cfg(any(feature = "client", feature = "blocking-http"))]
 pub mod remote_action;
 #[cfg(any(feature = "client", feature = "blocking-http"))]

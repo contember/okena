@@ -15,6 +15,9 @@ blocking-http = ["dep:reqwest", "reqwest/blocking", "dep:rustls", "dep:rustls-pk
 # Request-cancellable blocking facade used by remote content search. It runs
 # only the HTTP future on Tokio without pulling in the WebSocket client stack.
 cancellable-http = ["blocking-http", "dep:tokio"]
+# What a desktop or terminal client says about its system when it pairs. Apart
+# from `client`, because the mobile app gets this from its platform.
+native-client-header = ["dep:sysinfo"]
 # Exposes the in-memory HTTP mock to downstream crates' tests.
 test-support = []
 
@@ -43,6 +46,7 @@ rustls-pki-types = { version = "1", optional = true }
 sha2 = { version = "0.10", optional = true }
 # Decodes gzipped /v1/state by hand so the session can count wire bytes.
 flate2 = { version = "1", optional = true }
+sysinfo = { version = "0.33", optional = true }
 
 [dev-dependencies]
 tempfile = "3"

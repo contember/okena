@@ -936,12 +936,15 @@ fn remove_persisted_token(path: &std::path::Path, id: &str) -> std::io::Result<(
     write_persisted_unlocked(path, &tokens)
 }
 
-/// Replace a token's entry in the file, if it still has one.
+/// Replace a token's entry in the file, if it still holds the same credential.
 fn update_persisted_token(path: &std::path::Path, token: PersistedToken) -> std::io::Result<()> {
     let _guard = lock_tokens_file(path)?;
     let mut tokens =
         load_persisted_unlocked(path).map_err(|error| std::io::Error::other(error.to_string()))?;
-    let Some(existing) = tokens.iter_mut().find(|existing| existing.id == token.id) else {
+    let Some(existing) = tokens
+        .iter_mut()
+        .find(|existing| existing.id == token.id && existing.token_hmac == token.token_hmac)
+    else {
         return Ok(());
     };
     *existing = token;
@@ -1616,6 +1619,23 @@ mod tests {
 
         assert!(store.list_tokens().is_empty());
         assert!(load_tokens_from(&store.tokens_path).unwrap()[0].local_desktop);
+    }
+
+    #[test]
+    fn restoring_a_label_never_brings_back_a_replaced_credential() {
+        let store = test_store();
+        let mut replacement = persisted("phone", SystemTime::now(), false);
+        replacement.token_hmac = "bmV3".to_string();
+        append_persisted_token(&store.tokens_path, replacement).unwrap();
+
+        let mut stale = persisted("phone", SystemTime::now(), false);
+        stale.name = Some("Mobile".to_string());
+        update_persisted_token(&store.tokens_path, stale).unwrap();
+
+        assert_eq!(
+            load_tokens_from(&store.tokens_path).unwrap()[0].token_hmac,
+            b"new"
+        );
     }
 
     #[test]

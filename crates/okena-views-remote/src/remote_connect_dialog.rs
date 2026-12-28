@@ -273,7 +273,9 @@ impl RemoteConnectDialog {
                             .post(format!("{}/v1/pair", base_url))
                             .header(
                                 okena_core::client_label::CLIENT_HEADER,
-                                okena_remote_client::desktop_client_header(),
+                                okena_transport::native_client::native_client_header(
+                                    okena_core::client_label::ClientKind::Desktop,
+                                ),
                             )
                             .json(&pair_body)
                             .timeout(std::time::Duration::from_secs(10))
