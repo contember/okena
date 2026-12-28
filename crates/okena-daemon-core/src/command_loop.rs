@@ -4556,7 +4556,13 @@ pub async fn daemon_command_loop(
                     .unwrap_or_default();
                 // The board the snapshot's status ids refer to. Read and
                 // released before the state locks below.
-                let status_board = settings.lock().status_board.to_api();
+                let (status_board, auto_resume) = {
+                    let settings = settings.lock();
+                    (
+                        settings.status_board.to_api(),
+                        settings.auto_resume_agent_sessions,
+                    )
+                };
                 // Lock order: workspace first, then service manager (kept
                 // consistent across the loop). The whole arm is synchronous, so
                 // both guards drop before the next `recv().await`.
@@ -4661,6 +4667,23 @@ pub async fn daemon_command_loop(
                 resp.claude_pr_links = claude_pr_links;
                 resp.live_terminal_ids = live_terminal_ids;
                 resp.status_board = Some(status_board);
+                if auto_resume {
+                    resp.agent_recovery = Some(
+                        data.projects
+                            .iter()
+                            .flat_map(|project| &project.agent_sessions)
+                            .map(|(id, session)| {
+                                (
+                                    id.clone(),
+                                    okena_core::api::ApiAgentAttachment {
+                                        agent: session.agent.clone(),
+                                        session_id: session.session_id.clone(),
+                                    },
+                                )
+                            })
+                            .collect(),
+                    );
+                }
                 resp.terminal_attention = {
                     let registry = terminals.lock();
                     registry
@@ -6888,6 +6911,51 @@ mod tests {
                 assert!(resp.windows[0].active);
 
                 // Drop the sender so `recv` errors and the loop task joins.
+                drop(bridge_tx);
+                handle.await.expect("loop task joins");
+            })
+            .await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn get_state_exposes_only_the_attachment_identity_when_auto_resume_is_on() {
+        let h = harness();
+        let mut data = workspace_with_uninitialized_terminal("/tmp");
+        let project = &mut data.projects[0];
+        let Some(LayoutNode::Terminal { terminal_id, .. }) = project.layout.as_mut() else {
+            panic!("terminal fixture")
+        };
+        *terminal_id = Some("pane".into());
+        let id = "12345678-9abc-4def-8901-234567890abc";
+        project.agent_sessions.insert(
+            "pane".into(),
+            okena_core::agent_session::AgentSession {
+                agent: "codex".into(),
+                session_id: id.into(),
+                transcript_path: Some("/private/path".into()),
+            },
+        );
+        *h.workspace.lock() = Workspace::new(data);
+        let settings = h.settings.clone();
+        let (bridge_tx, bridge_rx) = bridge_channel();
+        tokio::task::LocalSet::new()
+            .run_until(async move {
+                let handle = h.spawn_loop(bridge_rx);
+                for enabled in [false, true, false] {
+                    settings.lock().auto_resume_agent_sessions = enabled;
+                    let result = request(&bridge_tx, RemoteCommand::GetState, "GetState").await;
+                    let CommandResult::Ok(Some(value)) = result else {
+                        panic!("expected state")
+                    };
+                    if enabled {
+                        assert_eq!(
+                            value["agent_recovery"]["pane"],
+                            serde_json::json!({"agent":"codex","session_id":id})
+                        );
+                    } else {
+                        assert!(value.get("agent_recovery").is_none());
+                    }
+                }
                 drop(bridge_tx);
                 handle.await.expect("loop task joins");
             })

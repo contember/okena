@@ -27,37 +27,6 @@ use std::sync::Arc;
 // Re-export rename state from okena-ui
 pub use okena_ui::rename_state::*;
 
-/// Icon and colour of a terminal's title indicator. A bell wins, then the
-/// agent lifecycle (OSC 9001), a hook terminal, waiting for input, active.
-pub fn terminal_status_icon(
-    has_bell: bool,
-    agent_status: Option<&okena_core::agent_status::AgentStatus>,
-    is_hook: bool,
-    is_waiting: bool,
-    is_active: bool,
-    t: &okena_core::theme::ThemeColors,
-) -> (&'static str, u32) {
-    let icon = if has_bell {
-        "icons/bell.svg"
-    } else {
-        "icons/terminal.svg"
-    };
-    let color = if has_bell {
-        t.border_bell
-    } else if let Some(a) = agent_status {
-        a.lifecycle.theme_color(t)
-    } else if is_hook {
-        t.term_yellow
-    } else if is_waiting {
-        t.border_idle
-    } else if is_active {
-        t.success
-    } else {
-        t.text_muted
-    };
-    (icon, color)
-}
-
 /// Trigger that opens the adaptive terminal menu for one pane.
 ///
 /// Free-standing so the project header can render it without reaching into a
@@ -691,7 +660,7 @@ impl<D: ActionDispatch + Send + Sync> LayoutContainer<D> {
                     shell: None,
                     can_export_buffer: false,
                 }
-                .render("Start Page".to_owned(), false, cx),
+                .render("Start Page".to_owned(), false, None, cx),
             );
         } else if !in_tab_group
             && !is_zoomed

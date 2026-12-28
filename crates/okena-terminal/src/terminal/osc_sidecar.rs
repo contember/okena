@@ -425,6 +425,20 @@ impl SidecarPerform {
         // The reserved keys are session identity, not display labels. Drop them
         // so `session_id` and the absolute local `transcript_path` don't ride
         // `AgentStatus.labels` out to every paired remote / mobile client.
+        // Use the same public display hint as OSC 7501. Only project known
+        // program names, never an arbitrary value from a reserved field.
+        if let Some(agent) = labels.get("agent")
+            && okena_core::agent_session::is_valid_agent_id(agent)
+        {
+            let app = match agent.as_str() {
+                "codex" | "claude-code" | "claude" => agent.clone(),
+                _ => "other-agent".into(),
+            };
+            labels.insert("app".into(), app);
+        } else if !labels.contains_key("app") && st != "clear" {
+            // Legacy OSC 9001 reports identify an agent, even without a name.
+            labels.insert("app".into(), "other-agent".into());
+        }
         for key in RESERVED_LABEL_KEYS {
             labels.remove(key);
         }

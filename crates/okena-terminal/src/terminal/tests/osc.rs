@@ -1367,7 +1367,11 @@ fn test_agent_status_sets_lifecycle_without_notification() {
 
     assert_eq!(
         terminal.agent_status(),
-        Some(AgentStatus::new(AgentLifecycle::Working)),
+        Some(AgentStatus {
+            lifecycle: AgentLifecycle::Working,
+            custom: None,
+            labels: [("app".into(), "other-agent".into())].into(),
+        }),
     );
     assert!(terminal.take_pending_notifications().is_empty());
 }
@@ -1464,7 +1468,11 @@ fn test_agent_status_unknown_state_left_untouched() {
 
     assert_eq!(
         terminal.agent_status(),
-        Some(AgentStatus::new(AgentLifecycle::Working)),
+        Some(AgentStatus {
+            lifecycle: AgentLifecycle::Working,
+            custom: None,
+            labels: [("app".into(), "other-agent".into())].into(),
+        }),
     );
     assert!(terminal.take_pending_notifications().is_empty());
 }
@@ -1523,7 +1531,11 @@ fn test_agent_status_st_terminator() {
 
     assert_eq!(
         terminal.agent_status(),
-        Some(AgentStatus::new(AgentLifecycle::Idle)),
+        Some(AgentStatus {
+            lifecycle: AgentLifecycle::Idle,
+            custom: None,
+            labels: [("app".into(), "other-agent".into())].into(),
+        }),
     );
 }
 
@@ -1952,6 +1964,11 @@ fn test_agent_status_strips_reserved_session_keys_from_labels() {
     assert_eq!(
         status.labels.get("branch").map(String::as_str),
         Some("main")
+    );
+
+    assert_eq!(
+        status.labels.get("app").map(String::as_str),
+        Some("claude-code")
     );
 
     // ...but the session itself still captured them.

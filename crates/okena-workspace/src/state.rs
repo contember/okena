@@ -2723,6 +2723,7 @@ impl Workspace {
                 .map(|(project, pane)| (project.as_str(), pane.as_str()));
         if fullscreen_changed
             || self.project_presentation() != presentation_before
+            || outcome.recovery_changed
             || self.remote_sync.status_boards() != &boards_before
         {
             cx.refresh_views();
@@ -3110,6 +3111,7 @@ mod workspace_tests {
                 claude_pr_links: Default::default(),
                 live_terminal_ids: Vec::new(),
                 terminal_attention: Default::default(),
+                agent_recovery: None,
                 status_board: None,
             }),
         }
@@ -4955,6 +4957,7 @@ mod gpui_tests {
                 claude_pr_links: Default::default(),
                 live_terminal_ids: Vec::new(),
                 terminal_attention: Default::default(),
+                agent_recovery: None,
                 status_board: None,
             }),
         }

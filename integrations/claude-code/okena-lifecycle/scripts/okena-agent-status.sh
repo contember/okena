@@ -30,7 +30,7 @@
 state="${1:-}"
 message="${2:-}"
 # Harness id (e.g. "claude-code", "codex"), set by the per-agent hook glue. Used
-# only to tag the captured session in the optional lbl= field; empty is fine.
+# to identify live status reports even when there is no session to capture.
 agent="${OKENA_AGENT:-}"
 
 # Pane this agent runs in, stamped onto the sequence so Okena can drop a status
@@ -141,10 +141,10 @@ if [ "$state" = error ] && [ -z "$message" ]; then
     [ -n "$message" ] || message=$(simple_json_str error)
 fi
 
-# Assemble the optional lbl= JSON object only when we actually have a session id
-# (the durable bit Okena persists). Values are JSON-escaped (\\ then ").
+# Keep the agent name on live reports. Only a session-bearing event may
+# include a transcript path or change the durable pane attachment.
 lbl_json=""
-if [ -n "$session_id" ]; then
+if [ -n "$agent" ] || [ -n "$session_id" ]; then
     # Okena needs `agent` to know which harness could resume this session, and
     # drops the whole session without it. Say so rather than emitting a label
     # object Okena will silently discard.
@@ -160,8 +160,10 @@ if [ -n "$session_id" ]; then
         fi
     }
     add_kv agent "$agent"
-    add_kv session_id "$session_id"
-    add_kv transcript_path "$transcript_path"
+    if [ -n "$session_id" ]; then
+        add_kv session_id "$session_id"
+        add_kv transcript_path "$transcript_path"
+    fi
 fi
 
 # Nothing to do without a state.

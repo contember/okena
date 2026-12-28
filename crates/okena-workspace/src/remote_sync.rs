@@ -2,9 +2,19 @@
 
 use std::collections::{HashMap, HashSet};
 
-use okena_core::api::{ApiFullscreen, ApiGitStatus, ApiServiceInfo, ApiStatusBoard};
+use okena_core::api::{
+    ApiAgentAttachment, ApiFullscreen, ApiGitStatus, ApiServiceInfo, ApiStatusBoard,
+};
 use okena_layout::LayoutNode;
 use okena_state::WindowId;
+
+/// Disabled or unsupported is different from an enabled daemon reporting no ID.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AgentRecovery<'a> {
+    Unavailable,
+    Missing,
+    Attached(&'a ApiAgentAttachment),
+}
 
 /// Per-project transient remote state populated during state sync.
 ///
@@ -68,6 +78,8 @@ pub struct RemoteSyncState {
     /// connection id: the columns its projects' status ids refer to. Absent
     /// for a daemon that predates the field.
     status_boards: HashMap<String, ApiStatusBoard>,
+    /// Auto-resume enabled connections only. Never persisted on the client.
+    pub(crate) agent_recovery: HashMap<String, HashMap<String, ApiAgentAttachment>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -335,6 +347,23 @@ impl RemoteSyncState {
 
     // === snapshots ===
 
+    /// The owning daemon decides whether to show recovery information.
+    pub fn agent_recovery(&self, terminal_id: &str) -> AgentRecovery<'_> {
+        let Some((conn, id)) = terminal_id
+            .strip_prefix("remote:")
+            .and_then(|s| s.split_once(':'))
+        else {
+            return AgentRecovery::Unavailable;
+        };
+        match self.agent_recovery.get(conn) {
+            None => AgentRecovery::Unavailable,
+            Some(map) => match map.get(id) {
+                Some(attachment) => AgentRecovery::Attached(attachment),
+                None => AgentRecovery::Missing,
+            },
+        }
+    }
+
     pub fn snapshot(&self, project_id: &str) -> Option<&RemoteProjectSnapshot> {
         self.snapshots.get(project_id)
     }
@@ -488,6 +517,7 @@ impl RemoteSyncState {
             self.pending_project_visibility
                 .retain(|pending| pending.connection_id != connection_id);
             self.status_boards.remove(connection_id);
+            self.agent_recovery.remove(connection_id);
         }
 
         let mut removed: Vec<String> = removed.into_iter().collect();

@@ -55,6 +55,6 @@ impl<D: ActionDispatch + Send + Sync> TerminalPane<D> {
             shell: Some(self.shell_type.clone()),
             can_export_buffer: self.backend.supports_buffer_capture(),
         }
-        .render(title, is_hook, cx)
+        .render(title, is_hook, self.terminal.as_deref(), cx)
     }
 }

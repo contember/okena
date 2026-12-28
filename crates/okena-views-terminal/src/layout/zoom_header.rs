@@ -109,7 +109,13 @@ fn navigation_button<D: ActionDispatch>(
 }
 
 impl<D: ActionDispatch + Send + Sync> ZoomHeader<'_, D> {
-    pub fn render(&self, title: String, is_hook: bool, cx: &App) -> HeaderActionBar {
+    pub fn render(
+        &self,
+        title: String,
+        is_hook: bool,
+        terminal: Option<&okena_terminal::terminal::Terminal>,
+        cx: &App,
+    ) -> HeaderActionBar {
         let t = theme(cx);
         let id_suffix = "zoom";
         let layout = self
@@ -117,6 +123,14 @@ impl<D: ActionDispatch + Send + Sync> ZoomHeader<'_, D> {
             .read(cx)
             .project(self.project_id)
             .and_then(|p| p.layout.as_ref());
+        let indicator = super::terminal_indicator::TerminalIndicator::new(
+            self.workspace.read(cx),
+            layout.and_then(|l| l.get_at_path(self.layout_path)),
+            terminal,
+            true,
+            is_hook,
+            &t,
+        );
         let all_panes = layout
             .map(|layout| layout.collect_pane_ids())
             .unwrap_or_default();
@@ -187,13 +201,7 @@ impl<D: ActionDispatch + Send + Sync> ZoomHeader<'_, D> {
                             .flex_shrink_0()
                             .gap(px(6.0))
                             .items_center()
-                            .child(svg().path("icons/terminal.svg").size(px(12.0)).text_color(
-                                if is_hook {
-                                    rgb(t.term_yellow)
-                                } else {
-                                    rgb(t.success)
-                                },
-                            ))
+                            .child(indicator.icon(px(12.0)))
                             .child(
                                 div()
                                     .flex_shrink_0()
