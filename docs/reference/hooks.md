@@ -67,9 +67,10 @@ down the worktree's terminals and services:
   execute hook '<command>': process timed out: <the same lines>`); the
   checkout, its terminals and its project row stay.
 - **Force-remove** of a checkout Git no longer tracks: headless the same way,
-  but best effort. It is the only way to remove such a row, and a hook that
-  runs Git fails in that checkout, so a failure is only logged and toasted
-  and the removal goes on. The hook is skipped when the checkout no longer
+  and a failure keeps everything as well. A hook that runs Git always fails in
+  such a checkout, and force-remove is the only way to remove the row, so the
+  close dialog then offers **Delete Anyway**: the hook runs again and the
+  removal goes on even if it fails. The hook is skipped when the checkout no longer
   exists; when only a monorepo project's subdirectory is gone, it runs from the
   checkout root, which it also gets as the project path.
 

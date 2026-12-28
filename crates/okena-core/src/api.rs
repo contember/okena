@@ -1521,6 +1521,12 @@ pub enum ActionRequest {
     /// confirmation, and only after the standard close has already failed.
     ForceRemoveWorktreeProject {
         project_id: String,
+        /// Delete the checkout even when its `before_worktree_remove` hook fails.
+        /// Set it only on a second confirmation, given after a removal was
+        /// refused with [`BEFORE_REMOVE_HOOK_FAILED`]. Omitted when unset:
+        /// daemons that predate it reject the field.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        ignore_failed_hook: bool,
     },
     CloseWorktree {
         project_id: String,
@@ -1707,6 +1713,10 @@ impl ActionRequest {
 /// processes stopped. The tree usually exits a little later, so the request is
 /// worth retrying; the CLI exits with [`EXIT_RETRYABLE`] on it.
 pub const TEARDOWN_UNVERIFIED: &str = "could not be verified as stopped";
+
+/// Part of the error for a worktree removal its `before_worktree_remove` hook
+/// refused (non-zero exit or timeout). Nothing was removed.
+pub const BEFORE_REMOVE_HOOK_FAILED: &str = "before_worktree_remove hook failed";
 
 /// CLI exit code for a failure worth retrying (`EX_TEMPFAIL`).
 pub const EXIT_RETRYABLE: i32 = 75;
@@ -2552,6 +2562,7 @@ mod tests {
             },
             ActionRequest::ForceRemoveWorktreeProject {
                 project_id: "p1".into(),
+                ignore_failed_hook: true,
             },
             ActionRequest::AddDiscoveredWorktree {
                 parent_project_id: "p1".into(),
@@ -2710,6 +2721,18 @@ mod tests {
             panic!("expected terminal");
         };
         assert_eq!(shell_type, ShellType::Default);
+    }
+
+    #[test]
+    fn force_remove_omits_an_unset_ignore_failed_hook() {
+        let first = ActionRequest::ForceRemoveWorktreeProject {
+            project_id: "p1".into(),
+            ignore_failed_hook: false,
+        };
+        assert_eq!(
+            serde_json::to_value(&first).unwrap(),
+            serde_json::json!({ "action": "force_remove_worktree_project", "project_id": "p1" })
+        );
     }
 
     #[test]

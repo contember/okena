@@ -341,7 +341,7 @@ impl WorktreeRemovalPlan {
             None,
         )
         .map(|_| ())
-        .map_err(|error| format!("before_worktree_remove hook failed: {error}"))
+        .map_err(|error| format!("{}: {error}", okena_core::api::BEFORE_REMOVE_HOOK_FAILED))
     }
 
     /// Run the dirty-close safety hook before the checkout disappears.
@@ -1834,7 +1834,10 @@ impl Workspace {
                     None,
                 )
             {
-                return Err(format!("before_worktree_remove hook failed: {}", e));
+                return Err(format!(
+                    "{}: {e}",
+                    okena_core::api::BEFORE_REMOVE_HOOK_FAILED
+                ));
             }
             checkout.revalidate().map_err(|error| error.to_string())?;
 
