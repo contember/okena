@@ -422,23 +422,18 @@ impl SidecarPerform {
         if let Some(session) = AgentSession::from_labels(&labels) {
             self.record_agent_session(session);
         }
+        // `app` is the public display hint OSC 7501 has too. A sender's own `app`
+        // stays; else only known names pass, never a raw reserved value.
+        if !labels.contains_key("app") {
+            let known = labels
+                .get("agent")
+                .filter(|agent| matches!(agent.as_str(), "codex" | "claude-code" | "claude"));
+            let app = known.cloned().unwrap_or_else(|| "other-agent".to_owned());
+            labels.insert("app".into(), app);
+        }
         // The reserved keys are session identity, not display labels. Drop them
         // so `session_id` and the absolute local `transcript_path` don't ride
         // `AgentStatus.labels` out to every paired remote / mobile client.
-        // Use the same public display hint as OSC 7501. Only project known
-        // program names, never an arbitrary value from a reserved field.
-        if let Some(agent) = labels.get("agent")
-            && okena_core::agent_session::is_valid_agent_id(agent)
-        {
-            let app = match agent.as_str() {
-                "codex" | "claude-code" | "claude" => agent.clone(),
-                _ => "other-agent".into(),
-            };
-            labels.insert("app".into(), app);
-        } else if !labels.contains_key("app") && st != "clear" {
-            // Legacy OSC 9001 reports identify an agent, even without a name.
-            labels.insert("app".into(), "other-agent".into());
-        }
         for key in RESERVED_LABEL_KEYS {
             labels.remove(key);
         }

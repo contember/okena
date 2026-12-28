@@ -29,9 +29,12 @@ shown verbatim.
 
 ## What you see
 
-- **Tab** — the pane's icon is recolored by lifecycle (blocked = red, error =
-  terminal red, working = yellow, done = green, idle = muted). Hovering the tab shows the agent's
-  free-form status text.
+- **Tab, sidebar row and terminal headers** — the pane's icon names the agent
+  (Claude Code, Codex or a generic one) and is colored by lifecycle (blocked =
+  red, error = terminal red, working = yellow, done = green, idle = muted).
+  Hovering it shows the agent, its free-form status text and its saved session.
+  An orange broken link means there is no session to resume, see
+  [Session resume](#session-resume).
 - **Sidebar → AGENTS** — a flat, cross-project list of every pane currently
   reporting a status, sorted by attention (blocked → error → done → working →
   idle), then by project, then by terminal. The title is not a sort key, so
@@ -250,12 +253,19 @@ status.
 ## Session resume
 
 With **Auto-Resume Agent Sessions** enabled, the local desktop shows the
-saved conversation ID in the terminal icon tooltip. An orange broken link
+last saved conversation ID in the terminal icon tooltip. An orange broken link
 means a recognized Codex or Claude Code pane has no matching saved ID.
+It appears once a conversation has begun: the agent reported a status other
+than `idle`, or Enter was sent to a directly launched agent. A fresh Codex
+reports its ID only with the first prompt, so it does not warn before that.
 Check the hook and resume the conversation to capture it. The icon cannot
 verify that a hook is installed or that a saved ID is still current.
 A direct launch or a program status report identifies the agent. A saved
 conversation alone does not establish which process is running.
+An agent running over SSH or in a container can keep the broken link: its hook
+cannot reach Okena, so there is nothing Okena could resume. A saved ID does not
+promise a resume either: a direct launch with extra options is restored as it
+was configured.
 Local state snapshots include the agent name and ID while recovery is on.
 They omit transcript paths. Non-local snapshots omit the recovery map.
 

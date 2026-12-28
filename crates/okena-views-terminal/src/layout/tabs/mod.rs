@@ -295,7 +295,9 @@ impl<D: ActionDispatch + Send + Sync> LayoutContainer<D> {
                 .id(ElementId::Name(format!("tab-{}-{:?}", i, layout_path).into()))
                 .debug_selector(|| format!("hover-source-{i}"))
                 .cursor_pointer()
-                .tooltip(move |window, cx| tooltip.tooltip(window, cx))
+                .when(indicator.note().is_some(), |d| {
+                    d.tooltip(move |window, cx| tooltip.tooltip(window, cx))
+                })
                 .relative()
                 .flex_shrink_0()
                 .max_w(relative(1.0))
@@ -379,7 +381,7 @@ impl<D: ActionDispatch + Send + Sync> LayoutContainer<D> {
                                     .child(truncated_text(
                                         "tab-title",
                                         tab_label.clone(),
-                                        Some(note),
+                                        note,
                                     )),
                             )
                             .children(idle_label.as_ref().map(|d| {

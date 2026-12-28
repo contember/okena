@@ -428,6 +428,10 @@ pub struct Terminal {
     /// terminals as idle before the user has interacted.
     pub(super) had_user_input: AtomicBool,
 
+    /// Whether input sent here ever carried Enter. Focus and mouse reports set
+    /// `had_user_input` too, so only this one says a line was submitted.
+    pub(super) submitted_input: AtomicBool,
+
     /// The exact `TermConfig` handed to `Term::new`, kept so
     /// `set_scrollback_lines` can re-apply an otherwise-identical config with
     /// only `scrolling_history` changed. alacritty's `Term::set_options`
@@ -601,6 +605,7 @@ impl Terminal {
             shell_pid: Mutex::new(None),
             waiting_for_input: AtomicBool::new(false),
             had_user_input: AtomicBool::new(false),
+            submitted_input: AtomicBool::new(false),
             last_viewed_time: Arc::new(Mutex::new(Instant::now())),
             term_config: Mutex::new(config),
         }

@@ -528,6 +528,22 @@ mod tests {
         // Dropping the bridge receiver makes authorized calls fail at the
         // bridge instead of hanging on a reply that never comes.
         let (bridge_tx, _) = crate::bridge::bridge_channel();
+        router_with_bridge(
+            bridge_tx,
+            auth_store,
+            local_bootstrap,
+            usage,
+            startup_toasts,
+        )
+    }
+
+    fn router_with_bridge(
+        bridge_tx: BridgeSender,
+        auth_store: Arc<AuthStore>,
+        local_bootstrap: bool,
+        usage: crate::usage::UsageHub,
+        startup_toasts: Vec<ApiToast>,
+    ) -> Router {
         let claude_hub = crate::claude_remote::ClaudeRemoteHub::new(
             bridge_tx.clone(),
             Arc::new(tokio::sync::watch::channel(0).0),
@@ -834,6 +850,57 @@ mod tests {
                 .await,
             StatusCode::UNAUTHORIZED
         );
+    }
+
+    #[tokio::test]
+    async fn agent_sessions_in_the_state_reach_only_authorized_same_host_clients() {
+        let store = Arc::new(AuthStore::with_secret(vec![7u8; 32]));
+        let token = paired_token(&store);
+        let (bridge_tx, bridge_rx) = crate::bridge::bridge_channel();
+        tokio::spawn(async move {
+            while let Ok(message) = bridge_rx.recv().await {
+                let state = serde_json::json!({
+                    "state_version": 1,
+                    "agent_recovery": {"pane": {"agent": "codex", "session_id": "id"}},
+                });
+                if let Some(reply) = message.reply {
+                    let _ = reply.send(crate::bridge::CommandResult::Ok(Some(state)));
+                }
+            }
+        });
+        let usage = crate::usage::UsageHub::detached();
+        let mut router = router_with_bridge(bridge_tx, store, true, usage, Vec::new());
+
+        for (peer, token, expected) in [
+            (OFF_HOST, None, None),
+            (LOOPBACK, None, None),
+            (OFF_HOST, Some(&token), Some(false)),
+            (LOOPBACK, Some(&token), Some(true)),
+            (PeerInfo::Local, None, Some(true)),
+        ] {
+            let mut builder = axum::http::Request::builder().uri("/v1/state");
+            if let Some(token) = token {
+                builder = builder.header("authorization", format!("Bearer {token}"));
+            }
+            let mut req = builder.body(Body::empty()).expect("build request");
+            req.extensions_mut().insert(peer);
+            let response = router.call(req).await.expect("infallible");
+            let Some(has_sessions) = expected else {
+                assert_eq!(response.status(), StatusCode::UNAUTHORIZED, "{peer:?}");
+                continue;
+            };
+            assert_eq!(response.status(), StatusCode::OK, "{peer:?}");
+            let body = axum::body::to_bytes(response.into_body(), 1024)
+                .await
+                .expect("read body");
+            let state: serde_json::Value = serde_json::from_slice(&body).expect("json");
+            assert_eq!(state["state_version"], 1);
+            assert_eq!(
+                state.get("agent_recovery").is_some(),
+                has_sessions,
+                "{peer:?}"
+            );
+        }
     }
 
     /// The WebSocket route authenticates inside its own handshake, so the

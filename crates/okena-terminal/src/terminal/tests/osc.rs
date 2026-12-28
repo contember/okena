@@ -2342,3 +2342,25 @@ fn title_entering_empty_sync_buffer_keeps_content_repaint_eligible() {
     terminal.process_output(b"\x1b[?2026l");
     assert_eq!(terminal.title().as_deref(), Some("spinner"));
 }
+
+#[test]
+fn test_agent_status_app_label_names_the_agent_without_replacing_a_senders_own() {
+    use base64::Engine as _;
+    for (labels, expected) in [
+        (r#"{"agent":"codex"}"#, "codex"),
+        (r#"{"agent":"private-harness"}"#, "other-agent"),
+        (r#"{"agent":"private-harness","app":"my-tool"}"#, "my-tool"),
+    ] {
+        let terminal = Terminal::new(
+            "t".into(),
+            TerminalSize::default(),
+            Arc::new(NullTransport),
+            String::new(),
+        );
+        let encoded = base64::engine::general_purpose::STANDARD.encode(labels);
+        terminal.process_output(format!("\x1b]9001;st=working;lbl={encoded}\x07").as_bytes());
+        let status = terminal.agent_status().expect("status");
+        assert_eq!(status.labels.get("app").map(String::as_str), Some(expected));
+        assert!(!status.labels.contains_key("agent"));
+    }
+}

@@ -4,7 +4,7 @@ use gpui::*;
 use gpui_component::{h_flex, tooltip::Tooltip, v_flex};
 use okena_core::{
     agent_session::is_uuid_like,
-    agent_status::{AgentStatus, display_snippet},
+    agent_status::{AgentLifecycle, AgentStatus, display_snippet},
     shell::ShellType,
     theme::ThemeColors,
 };
@@ -40,9 +40,19 @@ impl Kind {
         };
         let name = path.rsplit(['/', '\\']).next()?;
         match name.to_ascii_lowercase().as_str() {
-            "codex" | "codex.exe" => Some(Self::Codex),
-            "claude" | "claude.exe" => Some(Self::Claude),
+            // npm installs the Windows launchers as `.cmd`.
+            "codex" | "codex.exe" | "codex.cmd" => Some(Self::Codex),
+            "claude" | "claude.exe" | "claude.cmd" => Some(Self::Claude),
             _ => None,
+        }
+    }
+
+    /// Harness ID a saved session must carry for the daemon to resume it.
+    fn resumable_id(self) -> Option<&'static str> {
+        match self {
+            Self::Codex => Some("codex"),
+            Self::Claude => Some("claude-code"),
+            Self::Terminal | Self::Other => None,
         }
     }
 
@@ -63,6 +73,7 @@ struct State<'a> {
     bell: bool,
     minimized: bool,
     waiting: bool,
+    submitted: bool,
     active: bool,
     hook: bool,
     start_page: bool,
@@ -76,6 +87,7 @@ pub struct TerminalIndicator {
     detail: Option<String>,
     identity: &'static str,
     identity_color: u32,
+    informative: bool,
 }
 
 impl TerminalIndicator {
@@ -112,6 +124,7 @@ impl TerminalIndicator {
             state.bell = terminal.has_bell() || terminal.has_notification();
             state.status = terminal.agent_status();
             state.waiting = terminal.is_waiting_for_input();
+            state.submitted = terminal.submitted_input();
         }
         Self::resolve(state, recovery, t)
     }
@@ -123,9 +136,10 @@ impl TerminalIndicator {
             .map_or(Kind::Terminal, |id| Kind::reported(id));
         // A tool reporting its own progress, or an unnamed legacy hook,
         // should not obscure a known direct launch.
+        let direct = state.shell.and_then(Kind::direct);
         let kind = match reported {
             Kind::Codex | Kind::Claude => reported,
-            _ => state.shell.and_then(Kind::direct).unwrap_or(reported),
+            _ => direct.unwrap_or(reported),
         };
         let (name, identity) = kind.visual();
         let name = if state.start_page {
@@ -164,26 +178,26 @@ impl TerminalIndicator {
         };
         // A saved session survives an agent's exit. It can describe a past
         // conversation, but cannot by itself identify a running process.
-        let supported = matches!(kind, Kind::Codex | Kind::Claude);
+        let harness = kind.resumable_id();
+        // Codex reports its session ID with the first prompt, so a fresh agent
+        // has nothing to lose yet. In a shell, Enter only proves a command ran.
+        let started = status.is_some_and(|s| s.lifecycle != AgentLifecycle::Idle)
+            || (direct.is_some() && state.submitted);
         let mut missing = false;
         let detail = match recovery {
             AgentRecovery::Attached(session)
                 if is_uuid_like(&session.session_id)
-                    && (!supported || Kind::reported(&session.agent) == kind) =>
+                    && harness.is_none_or(|id| id == session.agent) =>
             {
-                let prefix = if !supported {
-                    "Last session ID"
-                } else {
-                    "Session ID"
-                };
-                Some(format!("{prefix}  {}", session.session_id))
+                Some(format!("Last saved session ID  {}", session.session_id))
             }
-            AgentRecovery::Missing | AgentRecovery::Attached(_) if supported => {
+            AgentRecovery::Missing | AgentRecovery::Attached(_) if harness.is_some() && started => {
                 missing = true;
                 Some("No saved session. Check the hook or use /resume.".to_owned())
             }
             _ => None,
         };
+        let informative = kind != Kind::Terminal || status.is_some() || detail.is_some();
         let (path, icon_color) = if state.bell {
             ("icons/bell.svg", t.border_bell)
         } else if missing {
@@ -200,14 +214,16 @@ impl TerminalIndicator {
             detail,
             identity,
             identity_color: color,
+            informative,
         }
     }
 
-    pub fn note(&self) -> SharedString {
-        match &self.detail {
+    /// Tooltip text; `None` for a plain terminal, whose tab needs no tooltip.
+    pub fn note(&self) -> Option<SharedString> {
+        self.informative.then(|| match &self.detail {
             Some(detail) => format!("{}\n{detail}", self.title).into(),
             None => self.title.clone().into(),
-        }
+        })
     }
 
     pub fn tooltip(&self, window: &mut Window, cx: &mut App) -> AnyView {
@@ -237,7 +253,9 @@ impl TerminalIndicator {
             .flex_shrink_0()
             .size(size)
             .child(svg().path(self.path).size(size).text_color(rgb(self.color)))
-            .tooltip(move |window, cx| self.tooltip(window, cx))
+            .when(self.informative, |d| {
+                d.tooltip(move |window, cx| self.tooltip(window, cx))
+            })
     }
 }
 
@@ -266,6 +284,7 @@ mod tests {
         ] {
             let state = || State {
                 shell: Some(&shell),
+                submitted: true,
                 ..Default::default()
             };
             let off = TerminalIndicator::resolve(state(), Unavailable, &THEME);
@@ -281,11 +300,11 @@ mod tests {
             };
             let linked = TerminalIndicator::resolve(state(), Attached(&session), &THEME);
             assert_eq!(linked.path, off.path);
-            assert!(linked.note().contains(ID));
+            assert!(linked.note().is_some_and(|note| note.contains(ID)));
             session.agent = "claude-code".into();
             let stale = TerminalIndicator::resolve(state(), Attached(&session), &THEME);
             assert_eq!(stale.path, missing.path);
-            assert!(!stale.note().contains(ID));
+            assert!(stale.note().is_some_and(|note| !note.contains(ID)));
         }
     }
 
@@ -310,6 +329,50 @@ mod tests {
     }
 
     #[test]
+    fn a_fresh_agent_does_not_warn_before_its_conversation_starts() {
+        let shell = ShellType::Program {
+            path: "codex".into(),
+            args: vec![],
+        };
+        let path = |shell, status: Option<&[u8]>, submitted| {
+            let state = State {
+                shell,
+                status: status.map(terminal_status),
+                submitted,
+                ..Default::default()
+            };
+            TerminalIndicator::resolve(state, Missing, &THEME).path
+        };
+        let idle: &[u8] = b"\x1b]7501;state=idle:app=codex\x07";
+        let working: &[u8] = b"\x1b]7501;state=working:app=codex\x07";
+
+        assert_eq!(path(Some(&shell), None, false), "icons/codex.svg");
+        assert_eq!(path(Some(&shell), Some(idle), false), "icons/codex.svg");
+        assert_eq!(path(Some(&shell), None, true), "icons/unlink.svg");
+        // Inside a shell, the Enter that launched the agent is not a prompt.
+        assert_eq!(path(None, Some(idle), true), "icons/codex.svg");
+        assert_eq!(path(None, Some(working), false), "icons/unlink.svg");
+    }
+
+    #[test]
+    fn a_session_the_daemon_cannot_resume_counts_as_missing() {
+        // `claude` is a display alias; only `claude-code` has a resume command.
+        let mut session = ApiAgentAttachment {
+            agent: "claude".into(),
+            session_id: ID.into(),
+        };
+        let state = || State {
+            status: Some(terminal_status(b"\x1b]7501;state=working:app=claude\x07")),
+            ..Default::default()
+        };
+        let alias = TerminalIndicator::resolve(state(), Attached(&session), &THEME);
+        assert_eq!(alias.path, "icons/unlink.svg");
+        session.agent = "claude-code".into();
+        let saved = TerminalIndicator::resolve(state(), Attached(&session), &THEME);
+        assert_eq!(saved.path, "icons/claude.svg");
+    }
+
+    #[test]
     fn program_status_identifies_codex_inside_a_shell() {
         let state = State {
             status: Some(terminal_status(b"\x1b]7501;state=working:app=codex\x07")),
@@ -321,7 +384,7 @@ mod tests {
         };
         let icon = TerminalIndicator::resolve(state, Attached(&session), &THEME);
         assert_eq!(icon.path, "icons/codex.svg");
-        assert!(icon.note().contains(ID));
+        assert!(icon.note().is_some_and(|note| note.contains(ID)));
     }
 
     #[test]
@@ -405,7 +468,7 @@ mod tests {
         };
         let plain = TerminalIndicator::resolve(state(false), Missing, &THEME);
         assert_eq!(plain.path, "icons/terminal.svg");
-        assert!(plain.detail.is_none());
+        assert!(plain.note().is_none());
         assert_eq!(
             TerminalIndicator::resolve(state(true), Missing, &THEME).path,
             "icons/terminal-minimized.svg"
