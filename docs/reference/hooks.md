@@ -70,7 +70,7 @@ down the worktree's terminals and services:
   and a failure keeps everything as well. A hook that runs Git always fails in
   such a checkout, and force-remove is the only way to remove the row, so the
   close dialog then offers **Delete Anyway**: the hook runs again and the
-  folder is deleted even when it fails. The hook is skipped when the checkout no longer
+  removal goes on even if it fails. The hook is skipped when the checkout no longer
   exists; when only a monorepo project's subdirectory is gone, it runs from the
   checkout root, which it also gets as the project path.
 
