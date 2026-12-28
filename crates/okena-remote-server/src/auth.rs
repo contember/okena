@@ -36,7 +36,7 @@ pub struct TokenRecord {
     pub name: Option<String>,
     /// See [`PersistedToken::local_desktop`].
     pub local_desktop: bool,
-    /// Whether the file holds this record as it is here.
+    /// Whether the file has held this record.
     in_file: bool,
 }
 
@@ -427,9 +427,15 @@ impl AuthStore {
     /// those an earlier write failed on. Writes no other token: one that was
     /// removed from the file must not come back.
     fn save_pending(&self, inner: &mut AuthStoreInner) {
-        inner
-            .unsaved_revocations
-            .retain(|id| remove_persisted_token(&self.tokens_path, id).is_err());
+        inner.unsaved_revocations.retain(|id| {
+            match remove_persisted_token(&self.tokens_path, id) {
+                Ok(()) => false,
+                Err(error) => {
+                    log::error!("Failed to persist token revocation: {error}");
+                    true
+                }
+            }
+        });
         for record in inner.tokens.iter_mut().filter(|record| !record.in_file) {
             match append_persisted_token(&self.tokens_path, persisted_token(record)) {
                 Ok(()) => record.in_file = true,
@@ -474,9 +480,9 @@ impl AuthStore {
         let before = inner.tokens.len();
         inner.tokens.retain(|r| r.id != id);
         let removed = inner.tokens.len() < before;
-        if removed && let Err(error) = remove_persisted_token(&self.tokens_path, id) {
-            log::error!("Failed to persist token revocation: {error}");
+        if removed {
             inner.unsaved_revocations.push(id.to_string());
+            self.save_pending(&mut inner);
         }
         drop(inner);
         if removed {
@@ -507,12 +513,15 @@ impl AuthStore {
                 // An older CLI drops the field when it adds its own token.
                 if known.local_desktop && !token.local_desktop {
                     token.local_desktop = true;
-                    token.in_file = false;
+                    if let Err(error) =
+                        update_persisted_token(&self.tokens_path, persisted_token(token))
+                    {
+                        log::warn!("Failed to restore a desktop token's mark: {error}");
+                    }
                 }
             }
         }
         inner.tokens = tokens;
-        self.save_pending(&mut inner);
         drop(inner);
         self.note_revocation();
         true
@@ -909,6 +918,18 @@ fn remove_persisted_token(path: &std::path::Path, id: &str) -> std::io::Result<(
     };
     tokens.retain(|token| token.id != id);
     normalize_persisted_tokens(&mut tokens);
+    write_persisted_unlocked(path, &tokens)
+}
+
+/// Replace a token's entry in the file, if it still has one.
+fn update_persisted_token(path: &std::path::Path, token: PersistedToken) -> std::io::Result<()> {
+    let _guard = lock_tokens_file(path)?;
+    let mut tokens =
+        load_persisted_unlocked(path).map_err(|error| std::io::Error::other(error.to_string()))?;
+    let Some(existing) = tokens.iter_mut().find(|existing| existing.id == token.id) else {
+        return Ok(());
+    };
+    *existing = token;
     write_persisted_unlocked(path, &tokens)
 }
 
@@ -1636,5 +1657,42 @@ mod tests {
         assert!(!store.validate_token(&revoked));
         assert!(store.validate_token(&unsaved));
         assert!(store.validate_token(&paired));
+    }
+
+    #[test]
+    fn a_later_revocation_also_saves_one_the_file_missed() {
+        let store = test_store();
+        let tokens = [pair_token(&store), pair_token(&store)];
+        let ids: Vec<_> = store.list_tokens().into_iter().map(|t| t.id).collect();
+        let blocker = store.tokens_path.with_extension("json.tmp");
+        std::fs::create_dir(&blocker).unwrap();
+        assert!(store.revoke_token(&ids[0]));
+        std::fs::remove_dir(&blocker).unwrap();
+
+        assert!(store.revoke_token(&ids[1]));
+
+        // What a restarted daemon would load.
+        store.inner.lock().tokens = load_tokens_from(&store.tokens_path).unwrap();
+        assert!(tokens.iter().all(|token| !store.validate_token(token)));
+    }
+
+    #[test]
+    fn restoring_a_desktop_mark_does_not_bring_a_removed_token_back() {
+        let store = test_store();
+        let marked = persisted("desktop", SystemTime::now(), true);
+        append_persisted_token(&store.tokens_path, marked).unwrap();
+        assert!(store.reload_tokens());
+        let unmarked = persisted("desktop", SystemTime::now(), false);
+        write_persisted_unlocked(&store.tokens_path, &[unmarked]).unwrap();
+        let blocker = store.tokens_path.with_extension("json.tmp");
+        std::fs::create_dir(&blocker).unwrap();
+        assert!(store.reload_tokens());
+        std::fs::remove_dir(&blocker).unwrap();
+
+        std::fs::write(&store.tokens_path, "[]").unwrap();
+        assert!(store.reload_tokens());
+
+        assert!(store.inner.lock().tokens.is_empty());
+        assert!(load_tokens_from(&store.tokens_path).unwrap().is_empty());
     }
 }
