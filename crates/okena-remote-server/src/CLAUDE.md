@@ -30,7 +30,7 @@ logic lives in `crates/okena-remote-client/` (desktop) and `okena-transport`
 | `serve.rs` | Server bootstrap/run loop. |
 | `local.rs` | Local-daemon toolkit: `discover()`, `running_daemon()`, `is_process_alive()`, `mint_local_token()`. |
 | `tls.rs` | TLS setup + cert generation for standalone (non-loopback) deployments. |
-| `auth.rs` | `AuthStore` — HMAC-SHA256 token auth, 6-digit pairing codes, rate limiting. `list_tokens` is the paired-device list: it leaves out `local_desktop` records, which only `local.rs` creates. |
+| `auth.rs` | `AuthStore` — HMAC-SHA256 token auth, 6-digit pairing codes, rate limiting. `list_tokens` is the paired-device list: it leaves out `local_desktop` records, which only the desktop's mint in `local.rs` and a loopback refresh of such a token create. |
 | `bridge.rs` | `RemoteCommand` enum, `BridgeMessage` — channel factory connecting axum handlers to the daemon reactor. |
 | `pty_broadcaster.rs` | tokio broadcast channel for PTY output fan-out to WebSocket clients. |
 | `types.rs` | API request/response DTOs. |
