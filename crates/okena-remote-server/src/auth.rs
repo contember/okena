@@ -18,6 +18,10 @@ pub const TOKEN_TTL_SECS: u64 = 14 * 24 * 3600;
 /// Most tokens kept, in memory and in the file.
 const MAX_TOKENS: usize = 64;
 
+/// Newest local desktop tokens that are not evicted ahead of paired devices: a
+/// running desktop uses one of them.
+const DESKTOP_TOKENS_KEPT: usize = 4;
+
 /// How far a token's last use may run ahead of the token file. Authentication
 /// runs on every request, and writing the file syncs it to disk.
 const LAST_USE_SAVE_INTERVAL: Duration = Duration::from_secs(5 * 60);
@@ -32,6 +36,15 @@ pub struct TokenRecord {
     pub name: Option<String>,
     /// See [`PersistedToken::local_desktop`].
     pub local_desktop: bool,
+    /// Whether the file holds this record as it is here.
+    in_file: bool,
+}
+
+impl TokenRecord {
+    fn is_expired(&self, now: SystemTime) -> bool {
+        now.duration_since(self.created_at).unwrap_or(Duration::MAX)
+            >= Duration::from_secs(TOKEN_TTL_SECS)
+    }
 }
 
 /// When a token last authenticated; `None` when that is not known.
@@ -318,6 +331,7 @@ impl AuthStore {
             }),
             name: None,
             local_desktop: false,
+            in_file: false,
         };
         let evicted = self.store_token(&mut inner, record);
 
@@ -401,14 +415,30 @@ impl AuthStore {
     }
 
     /// Add a token to memory and to the file. Returns whether an old one was
-    /// evicted. Writes the new record only: writing back the others could
-    /// restore one that was removed from the file.
+    /// evicted.
     fn store_token(&self, inner: &mut AuthStoreInner, record: TokenRecord) -> bool {
-        if let Err(error) = append_persisted_token(&self.tokens_path, persisted_token(&record)) {
-            log::error!("Failed to save a token to remote_tokens.json: {error}");
-        }
         inner.tokens.push(record);
-        evict_over_limit(&mut inner.tokens, |token| token.local_desktop)
+        let evicted = evict_over_limit(&mut inner.tokens, |token| token.local_desktop);
+        self.save_pending(inner);
+        evicted
+    }
+
+    /// Bring the file up to date with the revocations and tokens it misses, also
+    /// those an earlier write failed on. Writes no other token: one that was
+    /// removed from the file must not come back.
+    fn save_pending(&self, inner: &mut AuthStoreInner) {
+        inner
+            .unsaved_revocations
+            .retain(|id| remove_persisted_token(&self.tokens_path, id).is_err());
+        for record in inner.tokens.iter_mut().filter(|record| !record.in_file) {
+            match append_persisted_token(&self.tokens_path, persisted_token(record)) {
+                Ok(()) => record.in_file = true,
+                Err(error) => {
+                    log::error!("Failed to save a token to remote_tokens.json: {error}");
+                    return;
+                }
+            }
+        }
     }
 
     fn note_revocation(&self) {
@@ -423,23 +453,17 @@ impl AuthStore {
         inner
             .tokens
             .iter()
-            .filter(|record| !record.local_desktop)
-            .filter_map(|record| {
-                let age = now
-                    .duration_since(record.created_at)
-                    .unwrap_or(Duration::MAX);
-                if age >= Duration::from_secs(TOKEN_TTL_SECS) {
-                    return None;
-                }
+            .filter(|record| !record.local_desktop && !record.is_expired(now))
+            .map(|record| {
                 let created_unix = unix_secs(record.created_at);
                 let expires_at = created_unix + TOKEN_TTL_SECS;
-                Some(TokenInfo {
+                TokenInfo {
                     id: record.id.clone(),
                     created_at: created_unix,
                     last_used_at: record.last_use.lock().at.map(unix_secs),
                     expires_at,
                     name: record.name.clone(),
-                })
+                }
             })
             .collect()
     }
@@ -467,9 +491,7 @@ impl AuthStore {
         // Held across the read: a token revoked between the read and the swap
         // would otherwise come back.
         let mut inner = self.inner.lock();
-        inner
-            .unsaved_revocations
-            .retain(|id| remove_persisted_token(&self.tokens_path, id).is_err());
+        self.save_pending(&mut inner);
         let mut tokens = match load_tokens_from(&self.tokens_path) {
             Ok(tokens) => tokens,
             Err(e) => {
@@ -483,10 +505,14 @@ impl AuthStore {
                 let last_use = token.last_use.get_mut();
                 last_use.at = last_use.at.max(known.last_use.lock().at);
                 // An older CLI drops the field when it adds its own token.
-                token.local_desktop |= known.local_desktop;
+                if known.local_desktop && !token.local_desktop {
+                    token.local_desktop = true;
+                    token.in_file = false;
+                }
             }
         }
         inner.tokens = tokens;
+        self.save_pending(&mut inner);
         drop(inner);
         self.note_revocation();
         true
@@ -508,11 +534,7 @@ impl AuthStore {
 
         // Validate the current token
         let current = inner.tokens.iter().find(|record| {
-            constant_time_eq(&record.token_hmac, &candidate_hmac)
-                && now
-                    .duration_since(record.created_at)
-                    .unwrap_or(Duration::MAX)
-                    < Duration::from_secs(TOKEN_TTL_SECS)
+            constant_time_eq(&record.token_hmac, &candidate_hmac) && !record.is_expired(now)
         });
         let Some(current) = current else {
             return Err("invalid or expired token");
@@ -539,6 +561,7 @@ impl AuthStore {
             }),
             name: None,
             local_desktop,
+            in_file: false,
         };
         let evicted = self.store_token(&mut inner, record);
 
@@ -623,10 +646,7 @@ fn authenticate_locked(
         .tokens
         .iter()
         .find(|record| constant_time_eq(&record.token_hmac, &candidate_hmac))?;
-    let age = now
-        .duration_since(record.created_at)
-        .unwrap_or(Duration::MAX);
-    if age >= Duration::from_secs(TOKEN_TTL_SECS) {
+    if record.is_expired(now) {
         return None;
     }
 
@@ -780,15 +800,16 @@ fn persisted_token(record: &TokenRecord) -> PersistedToken {
     }
 }
 
-/// Drop the oldest tokens over [`MAX_TOKENS`], the local desktop's own first:
-/// it mints a new one at every start and must not sign a paired device out.
-/// The newest token always stays. Returns whether any was dropped.
+/// Drop the oldest tokens over [`MAX_TOKENS`]. The desktop mints one at every
+/// start, so all but its newest [`DESKTOP_TOKENS_KEPT`] go before any paired
+/// device. `tokens` is ordered oldest first. Returns whether any was dropped.
 fn evict_over_limit<T>(tokens: &mut Vec<T>, local_desktop: impl Fn(&T) -> bool) -> bool {
     let mut evicted = false;
     while tokens.len() > MAX_TOKENS {
-        let older = &tokens[..tokens.len() - 1];
-        let index = older.iter().position(&local_desktop).unwrap_or(0);
-        tokens.remove(index);
+        let mut desktop = (0..tokens.len()).filter(|&index| local_desktop(&tokens[index]));
+        let oldest_desktop = desktop.next();
+        let surplus = desktop.count() >= DESKTOP_TOKENS_KEPT;
+        tokens.remove(oldest_desktop.filter(|_| surplus).unwrap_or(0));
         evicted = true;
     }
     evicted
@@ -943,6 +964,7 @@ fn load_tokens_from(path: &std::path::Path) -> Result<Vec<TokenRecord>, TokenLoa
                 }),
                 name: None,
                 local_desktop: p.local_desktop,
+                in_file: true,
             })
         })
         .collect())
@@ -1553,6 +1575,7 @@ mod tests {
         assert!(store.reload_tokens());
 
         assert!(store.list_tokens().is_empty());
+        assert!(load_tokens_from(&store.tokens_path).unwrap()[0].local_desktop);
     }
 
     #[test]
@@ -1568,5 +1591,50 @@ mod tests {
         assert_eq!(wire["last_used_at"], 0);
         let read: TokenInfo = serde_json::from_value(wire).unwrap();
         assert_eq!(read.last_used_at, None);
+    }
+
+    /// Records from 0.48.2 carry no mark, so after an update the running
+    /// desktop can hold the only marked one.
+    #[test]
+    fn a_pairing_into_a_full_store_does_not_sign_the_running_desktop_out() {
+        let store = test_store();
+        for index in 0..MAX_TOKENS {
+            let old = persisted(&format!("old-{index}"), SystemTime::now() - DAY, false);
+            append_persisted_token(&store.tokens_path, old).unwrap();
+        }
+        let mut desktop = persisted("desktop", SystemTime::now(), true);
+        desktop.token_hmac = base64::engine::general_purpose::STANDARD
+            .encode(compute_hmac(&[42u8; 32], b"desktop-token"));
+        append_persisted_token(&store.tokens_path, desktop).unwrap();
+        assert!(store.reload_tokens());
+        let session = store.authenticate("desktop-token").unwrap();
+
+        let code = store.generate_fresh_code();
+        store.try_pair(&code, test_ip()).unwrap();
+
+        assert!(store.session_is_live(&session));
+        assert!(store.reload_tokens());
+        assert!(store.session_is_live(&session));
+    }
+
+    #[test]
+    fn what_a_failed_write_missed_goes_with_the_next_one() {
+        let store = test_store();
+        let revoked = pair_token(&store);
+        let id = store.list_tokens()[0].id.clone();
+        let blocker = store.tokens_path.with_extension("json.tmp");
+        std::fs::create_dir(&blocker).unwrap();
+        assert!(store.revoke_token(&id));
+        let unsaved = pair_token(&store);
+        std::fs::remove_dir(&blocker).unwrap();
+
+        let code = store.generate_fresh_code();
+        let paired = store.try_pair(&code, test_ip()).unwrap();
+
+        // What a restarted daemon would load.
+        store.inner.lock().tokens = load_tokens_from(&store.tokens_path).unwrap();
+        assert!(!store.validate_token(&revoked));
+        assert!(store.validate_token(&unsaved));
+        assert!(store.validate_token(&paired));
     }
 }
