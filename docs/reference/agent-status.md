@@ -163,7 +163,7 @@ ESC ] 9001 ; st=<state> [ ; tid=<terminal-id> ] [ ; msg=<base64> ] [ ; lbl=<base
 
   For the desktop indicator, a recognized Codex or Claude harness name also
   supplies the same `app` label as OSC 7501. Other valid harness names map to
-  a generic agent icon.
+  a generic agent icon. An `app` label the sender set itself is kept.
 
   The reserved keys are read from the raw label map and then **removed** from
   it, so they never reach `labels` on the wire. They are also the only part of
@@ -255,9 +255,10 @@ status.
 With **Auto-Resume Agent Sessions** enabled, the local desktop shows the
 last saved conversation ID in the terminal icon tooltip. An orange broken link
 means a recognized Codex or Claude Code pane has no matching saved ID.
-It appears once a conversation has begun: the agent reported a status other
-than `idle`, or Enter was sent to a directly launched agent. A fresh Codex
-reports its ID only with the first prompt, so it does not warn before that.
+A fresh Codex reports its ID only with the first prompt, so the link appears
+only while the agent reports a status other than `idle`, or after this desktop
+sent Enter to a directly launched agent. Any Enter counts, also one in a startup
+dialog, and it is forgotten when the desktop restarts.
 Check the hook and resume the conversation to capture it. The icon cannot
 verify that a hook is installed or that a saved ID is still current.
 A direct launch or a program status report identifies the agent. A saved

@@ -126,7 +126,7 @@ pub(super) type RewriteFrame = (
 /// - **`AtomicBool` / `AtomicU64`** — lock-free signaling between the GPUI
 ///   thread and the tokio reader task (for `dirty` and output epochs), or between
 ///   the GPUI thread's output path and its render path (for `content_generation`,
-///   `waiting_for_input`, `had_user_input`) to avoid mutex overhead on every
+///   `waiting_for_input`, `had_user_input`, `submitted_input`) to avoid mutex overhead on every
 ///   frame.
 pub struct Terminal {
     // ── Immutable after construction ─────────────────────────────────
