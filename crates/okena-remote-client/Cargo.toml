@@ -6,7 +6,7 @@ license = "MIT"
 
 [dependencies]
 okena-core = { path = "../okena-core" }
-okena-transport = { path = "../okena-transport", features = ["client"] }
+okena-transport = { path = "../okena-transport", features = ["client", "native-client-header"] }
 okena-terminal = { path = "../okena-terminal" }
 okena-workspace = { path = "../okena-workspace" }
 

@@ -3,16 +3,22 @@ use crate::routes::{AppState, PeerInfo};
 use crate::types::{PairRequest, PairResponse};
 use axum::Json;
 use axum::extract::{ConnectInfo, Extension, State};
-use axum::http::StatusCode;
+use axum::http::{HeaderMap, StatusCode};
 use axum::response::IntoResponse;
+use okena_core::client_label::{CLIENT_HEADER, client_label};
 use std::net::SocketAddr;
 
 pub async fn post_pair(
     State(state): State<AppState>,
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
     Json(req): Json<PairRequest>,
 ) -> impl IntoResponse {
-    match state.auth_store.try_pair(&req.code, addr.ip()) {
+    let name = headers
+        .get(CLIENT_HEADER)
+        .and_then(|value| value.to_str().ok())
+        .and_then(client_label);
+    match state.auth_store.try_pair(&req.code, addr.ip(), name) {
         Ok(token) => {
             #[allow(
                 clippy::unwrap_used,

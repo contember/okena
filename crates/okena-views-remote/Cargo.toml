@@ -5,7 +5,8 @@ edition = "2024"
 license = "MIT"
 
 [dependencies]
-okena-transport = { path = "../okena-transport", features = ["client"] }
+okena-core = { path = "../okena-core" }
+okena-transport = { path = "../okena-transport", features = ["client", "native-client-header"] }
 okena-remote-client = { path = "../okena-remote-client" }
 okena-ui = { path = "../okena-ui" }
 

@@ -23,6 +23,7 @@ Okena includes a local HTTP/WebSocket server for remote control — useful for m
 - Tokens expire 14 days after they were issued. `POST /v1/refresh` (with the current token) issues a new one; the old token stays valid until its own expiry. Clients refresh a token once it is 3 days old: the desktop and the mobile app while connected (the mobile app also right after each connect, and at once for a token of unknown age), the CLI on its next command. The CLI mints a new token only when the server answers 401, never when the daemon is unreachable or returns an error.
 - Without a trusted Unix socket (always on Windows) the desktop mints a token for its own loopback connection at every start and recovery. That record carries `local_desktop` in `remote_tokens.json`, and so does its refresh over loopback. `GET /v1/tokens` and Settings, Devices leave these records out; they expire like any other, and when the store exceeds 64 tokens, all but the newest 4 go before any paired device. To drop them all at once, with every pairing, quit Okena, stop the daemon if it still runs, delete `remote_tokens.json` and start Okena again. A token without the mark counts as a paired device: every pairing, the CLI's own token, records from older versions, and a desktop token refreshed from a non-loopback address (a tunnel arrives as loopback).
 - `last_used_at` in `GET /v1/tokens` is the token's last authentication, or 0 when unknown (never used, or last used under an older version). The daemon saves it to `remote_tokens.json` when the saved value is over 5 minutes old, so after a daemon restart it may be up to 5 minutes behind, or more if the file could not be written.
+- A client may say what it is in the `X-Okena-Client` header of `POST /v1/pair`: `<desktop|mobile|web|terminal>; <system name and version>`, e.g. `mobile; Android 15`. The server keeps a known kind and at most 40 printable ASCII characters of the system, stores them as `name` in `remote_tokens.json`, carries them over a refresh and returns them in `GET /v1/tokens`. Devices shows `Mobile · Android 15`, or `Device <short id>` without a name. It is display text the client made up: no permission may depend on it. It is a header because servers up to 0.48.2 refuse a body with unknown fields.
 - Rate limiting: 5 attempts per IP per minute, 30 globally per minute
 - 300ms delay on every failed pairing attempt
 
@@ -65,6 +66,8 @@ No auth required (has its own rate limiting).
 ```json
 { "code": "K7M2-9QFP" }
 ```
+
+Optional header `X-Okena-Client: mobile; Android 15` names the device in Settings, Devices (see [above](#security)).
 
 **Response (200):**
 ```json

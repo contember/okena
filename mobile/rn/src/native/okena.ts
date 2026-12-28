@@ -455,8 +455,11 @@ export interface OkenaNative {
    */
   canReportCertFingerprint(): boolean;
 
-  /** Pair with the server using a pairing code (async — awaits the server). */
-  pair(connId: ConnId, code: string): Promise<void>;
+  /**
+   * Pair with the server using a pairing code (async — awaits the server).
+   * `os` is what the server shows in its device list, e.g. `Android 15`.
+   */
+  pair(connId: ConnId, code: string, os: string): Promise<void>;
 
   /** Close the WS and clean up. */
   disconnect(connId: ConnId): void;

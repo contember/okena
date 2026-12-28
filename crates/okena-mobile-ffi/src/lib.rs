@@ -175,9 +175,12 @@ pub fn get_cert_fingerprint(conn_id: String) -> Option<String> {
 
 /// Pair with the server using a pairing code. (Body is synchronous: it only
 /// kicks off the manager's pairing task.)
+///
+/// `os` is the system name and version the server shows in its device list,
+/// e.g. `Android 15`.
 #[uniffi::export]
-pub fn pair(conn_id: String, code: String) {
-    ConnectionManager::get().pair(&conn_id, &code);
+pub fn pair(conn_id: String, code: String, os: String) {
+    ConnectionManager::get().pair(&conn_id, &code, &os);
 }
 
 /// Disconnect from a server.

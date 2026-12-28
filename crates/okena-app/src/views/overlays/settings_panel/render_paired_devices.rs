@@ -64,10 +64,11 @@ impl SettingsPanel {
             .map(|(i, info)| {
                 let is_last = i == device_count - 1;
                 let id_str = info.id.clone();
-                let display_name = info
-                    .name
-                    .clone()
-                    .unwrap_or_else(|| format!("Device {}", &info.id[..8.min(info.id.len())]));
+                let short_id = &info.id[..8.min(info.id.len())];
+                let (display_name, id_note) = match &info.name {
+                    Some(name) => (name.clone(), format!("ID {short_id} \u{2022} ")),
+                    None => (format!("Device {short_id}"), String::new()),
+                };
 
                 let created = format_relative_time(now_secs, info.created_at);
                 let last_used = match info.last_used_at {
@@ -84,8 +85,7 @@ impl SettingsPanel {
                     format!("device-{}", i),
                     &display_name,
                     &format!(
-                        "Created {} \u{2022} Last used {} \u{2022} Expires in {}",
-                        created, last_used, expires,
+                        "{id_note}Created {created} \u{2022} Last used {last_used} \u{2022} Expires in {expires}",
                     ),
                     &t,
                     cx,

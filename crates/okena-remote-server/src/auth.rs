@@ -33,6 +33,7 @@ pub struct TokenRecord {
     pub token_hmac: Vec<u8>,
     pub created_at: SystemTime,
     pub last_use: Mutex<LastUse>,
+    /// See [`PersistedToken::name`].
     pub name: Option<String>,
     /// See [`PersistedToken::local_desktop`].
     pub local_desktop: bool,
@@ -280,8 +281,14 @@ impl AuthStore {
         }
     }
 
-    /// Attempt to pair with a code. Returns a bearer token on success.
-    pub fn try_pair(&self, code: &str, ip: IpAddr) -> Result<String, PairError> {
+    /// Attempt to pair with a code. Returns a bearer token on success. `name`
+    /// is only shown in the device list.
+    pub fn try_pair(
+        &self,
+        code: &str,
+        ip: IpAddr,
+        name: Option<String>,
+    ) -> Result<String, PairError> {
         let mut inner = self.inner.lock();
 
         // Rate limit check
@@ -329,7 +336,7 @@ impl AuthStore {
                 at: Some(now),
                 saved: Some(now),
             }),
-            name: None,
+            name,
             local_desktop: false,
             in_file: false,
         };
@@ -507,16 +514,23 @@ impl AuthStore {
         };
         tokens.retain(|token| !inner.unsaved_revocations.contains(&token.id));
         for token in &mut tokens {
-            if let Some(known) = inner.tokens.iter().find(|known| known.id == token.id) {
+            if let Some(known) = inner
+                .tokens
+                .iter()
+                .find(|known| known.id == token.id && known.token_hmac == token.token_hmac)
+            {
                 let last_use = token.last_use.get_mut();
                 last_use.at = last_use.at.max(known.last_use.lock().at);
-                // An older CLI drops the field when it adds its own token.
-                if known.local_desktop && !token.local_desktop {
-                    token.local_desktop = true;
+                // An older CLI drops both fields when it adds its own token.
+                let marked = known.local_desktop && !token.local_desktop;
+                let named = known.name.is_some() && token.name.is_none();
+                if marked || named {
+                    token.local_desktop = known.local_desktop;
+                    token.name = known.name.clone();
                     if let Err(error) =
                         update_persisted_token(&self.tokens_path, persisted_token(token))
                     {
-                        log::warn!("Failed to restore a desktop token's mark: {error}");
+                        log::warn!("Failed to restore a token's mark or name: {error}");
                     }
                 }
             }
@@ -549,6 +563,7 @@ impl AuthStore {
             return Err("invalid or expired token");
         };
         let local_desktop = current.local_desktop && from_this_host;
+        let name = current.name.clone();
 
         // Generate a new token
         let mut token_bytes = [0u8; 32];
@@ -568,7 +583,7 @@ impl AuthStore {
                 at: Some(now),
                 saved: Some(now),
             }),
-            name: None,
+            name,
             local_desktop,
             in_file: false,
         };
@@ -791,6 +806,9 @@ pub struct PersistedToken {
     /// this host, so it is not a paired device. Absent means a paired device.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub local_desktop: bool,
+    /// What the client said it is when it paired, e.g. `Mobile · Android 15`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
 }
 
 fn unix_secs(time: SystemTime) -> u64 {
@@ -806,6 +824,7 @@ fn persisted_token(record: &TokenRecord) -> PersistedToken {
         created_at: unix_secs(record.created_at),
         last_used_at: record.last_use.lock().at.map(unix_secs),
         local_desktop: record.local_desktop,
+        name: record.name.clone(),
     }
 }
 
@@ -921,12 +940,15 @@ fn remove_persisted_token(path: &std::path::Path, id: &str) -> std::io::Result<(
     write_persisted_unlocked(path, &tokens)
 }
 
-/// Replace a token's entry in the file, if it still has one.
+/// Replace a token's entry in the file, if it still holds the same credential.
 fn update_persisted_token(path: &std::path::Path, token: PersistedToken) -> std::io::Result<()> {
     let _guard = lock_tokens_file(path)?;
     let mut tokens =
         load_persisted_unlocked(path).map_err(|error| std::io::Error::other(error.to_string()))?;
-    let Some(existing) = tokens.iter_mut().find(|existing| existing.id == token.id) else {
+    let Some(existing) = tokens
+        .iter_mut()
+        .find(|existing| existing.id == token.id && existing.token_hmac == token.token_hmac)
+    else {
         return Ok(());
     };
     *existing = token;
@@ -983,7 +1005,7 @@ fn load_tokens_from(path: &std::path::Path) -> Result<Vec<TokenRecord>, TokenLoa
                     at: last_used_at,
                     saved: last_used_at,
                 }),
-                name: None,
+                name: p.name,
                 local_desktop: p.local_desktop,
                 in_file: true,
             })
@@ -1008,7 +1030,7 @@ mod tests {
     fn pair_token(store: &AuthStore) -> String {
         let code = store.get_or_create_code();
         store
-            .try_pair(&code, test_ip())
+            .try_pair(&code, test_ip(), None)
             .expect("pairing should succeed")
     }
 
@@ -1136,7 +1158,7 @@ mod tests {
         // Write code to the store's isolated pair_code_path
         std::fs::write(&store.pair_code_path, &code).expect("write pair_code");
 
-        let result = store.try_pair(&code, test_ip());
+        let result = store.try_pair(&code, test_ip(), None);
         assert!(result.is_ok(), "file-based pairing should succeed");
         assert!(
             !store.pair_code_path.exists(),
@@ -1148,7 +1170,7 @@ mod tests {
     fn no_in_memory_code_and_no_file_returns_invalid() {
         let store = test_store();
         // No in-memory code, no file (temp dir is empty by default)
-        let result = store.try_pair("ABCD-EFGH", test_ip());
+        let result = store.try_pair("ABCD-EFGH", test_ip(), None);
         assert!(matches!(result, Err(PairError::InvalidCode)));
     }
 
@@ -1192,7 +1214,7 @@ mod tests {
         // Generate a fresh code for second pairing
         let code2 = store.generate_fresh_code();
         let _token2 = store
-            .try_pair(&code2, test_ip())
+            .try_pair(&code2, test_ip(), None)
             .expect("second pairing should succeed");
 
         let tokens = store.list_tokens();
@@ -1217,7 +1239,7 @@ mod tests {
         let token1 = pair_token(&store);
         let code2 = store.generate_fresh_code();
         let token2 = store
-            .try_pair(&code2, test_ip())
+            .try_pair(&code2, test_ip(), None)
             .expect("second pairing should succeed");
 
         let tokens = store.list_tokens();
@@ -1287,6 +1309,7 @@ mod tests {
             created_at: unix_secs(created_at),
             last_used_at: None,
             local_desktop,
+            name: None,
         }
     }
 
@@ -1332,6 +1355,7 @@ mod tests {
                 created_at: now_unix,
                 last_used_at: None,
                 local_desktop: false,
+                name: None,
             },
             PersistedToken {
                 id: "external".into(),
@@ -1339,6 +1363,7 @@ mod tests {
                 created_at: now_unix,
                 last_used_at: None,
                 local_desktop: false,
+                name: None,
             },
         ];
         let json = serde_json::to_string(&persisted).unwrap();
@@ -1376,12 +1401,13 @@ mod tests {
                     .as_secs(),
                 last_used_at: None,
                 local_desktop: false,
+                name: None,
             },
         )
         .unwrap();
 
         let code = store.generate_fresh_code();
-        store.try_pair(&code, test_ip()).unwrap();
+        store.try_pair(&code, test_ip(), None).unwrap();
         let persisted = load_persisted_unlocked(&store.tokens_path).unwrap();
         assert!(persisted.iter().any(|token| token.id == "external"));
         assert!(persisted.iter().any(|token| token.id != "external"));
@@ -1558,7 +1584,7 @@ mod tests {
         std::fs::write(&store.tokens_path, "[]").unwrap();
 
         let code = store.generate_fresh_code();
-        let paired = store.try_pair(&code, test_ip()).unwrap();
+        let paired = store.try_pair(&code, test_ip(), None).unwrap();
 
         assert!(store.reload_tokens());
         assert!(!store.validate_token(&removed));
@@ -1600,6 +1626,38 @@ mod tests {
     }
 
     #[test]
+    fn restoring_a_label_never_brings_back_a_replaced_credential() {
+        let store = test_store();
+        let mut replacement = persisted("phone", SystemTime::now(), false);
+        replacement.token_hmac = "bmV3".to_string();
+        append_persisted_token(&store.tokens_path, replacement).unwrap();
+
+        let mut stale = persisted("phone", SystemTime::now(), false);
+        stale.name = Some("Mobile".to_string());
+        update_persisted_token(&store.tokens_path, stale).unwrap();
+
+        assert_eq!(
+            load_tokens_from(&store.tokens_path).unwrap()[0].token_hmac,
+            b"new"
+        );
+    }
+
+    #[test]
+    fn a_new_credential_under_a_known_id_does_not_inherit_its_mark() {
+        let store = test_store();
+        let desktop = persisted("same-id", SystemTime::now(), true);
+        append_persisted_token(&store.tokens_path, desktop).unwrap();
+        assert!(store.reload_tokens());
+
+        let mut other = persisted("same-id", SystemTime::now(), false);
+        other.token_hmac = "bmV3".to_string();
+        write_persisted_unlocked(&store.tokens_path, &[other]).unwrap();
+        assert!(store.reload_tokens());
+
+        assert_eq!(store.list_tokens().len(), 1);
+    }
+
+    #[test]
     fn an_unknown_last_use_is_a_number_on_the_wire() {
         let info = TokenInfo {
             id: "id".to_string(),
@@ -1631,7 +1689,7 @@ mod tests {
         let session = store.authenticate("desktop-token").unwrap();
 
         let code = store.generate_fresh_code();
-        store.try_pair(&code, test_ip()).unwrap();
+        store.try_pair(&code, test_ip(), None).unwrap();
 
         assert!(store.session_is_live(&session));
         assert!(store.reload_tokens());
@@ -1650,7 +1708,7 @@ mod tests {
         std::fs::remove_dir(&blocker).unwrap();
 
         let code = store.generate_fresh_code();
-        let paired = store.try_pair(&code, test_ip()).unwrap();
+        let paired = store.try_pair(&code, test_ip(), None).unwrap();
 
         // What a restarted daemon would load.
         store.inner.lock().tokens = load_tokens_from(&store.tokens_path).unwrap();
@@ -1694,5 +1752,37 @@ mod tests {
 
         assert!(store.inner.lock().tokens.is_empty());
         assert!(load_tokens_from(&store.tokens_path).unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_client_label_survives_a_refresh_and_a_restart() {
+        let store = test_store();
+        let code = store.get_or_create_code();
+        let label = Some("Mobile · Android 15".to_string());
+        let token = store.try_pair(&code, test_ip(), label.clone()).unwrap();
+        store.refresh_token(&token, false).unwrap();
+
+        // What a restarted daemon loads.
+        store.inner.lock().tokens = load_tokens_from(&store.tokens_path).unwrap();
+
+        let names: Vec<_> = store.list_tokens().into_iter().map(|t| t.name).collect();
+        assert_eq!(names, [label.clone(), label]);
+    }
+
+    #[test]
+    fn a_file_rewritten_by_an_older_cli_keeps_the_client_label() {
+        let store = test_store();
+        let code = store.get_or_create_code();
+        let label = Some("Mobile · Android 15".to_string());
+        store.try_pair(&code, test_ip(), label.clone()).unwrap();
+        let mut tokens = load_persisted_unlocked(&store.tokens_path).unwrap();
+        tokens[0].name = None;
+        write_persisted_unlocked(&store.tokens_path, &tokens).unwrap();
+
+        assert!(store.reload_tokens());
+
+        assert_eq!(store.list_tokens()[0].name, label);
+        let saved = load_persisted_unlocked(&store.tokens_path).unwrap();
+        assert_eq!(saved[0].name, label);
     }
 }

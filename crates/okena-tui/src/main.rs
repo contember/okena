@@ -19,6 +19,7 @@ use crossterm::{
     terminal::{self, ClearType, EnterAlternateScreen, LeaveAlternateScreen},
 };
 use okena_core::api::{ApiLayoutNode, ApiProject, StateResponse};
+use okena_core::client_label::ClientKind;
 use okena_terminal::input::{KeyEncodeOptions, KeyEvent, KeyModifiers, key_to_bytes};
 use okena_terminal::terminal::{Terminal, TerminalSize, TerminalTransport};
 use okena_transport::client::{
@@ -28,6 +29,7 @@ use okena_transport::client::{
     is_remote_terminal, make_prefixed_id, resize_remote_terminal, send_remote_terminal_input,
     strip_prefix,
 };
+use okena_transport::native_client::native_client_header;
 use parking_lot::RwLock;
 
 #[derive(Parser, Debug)]
@@ -436,7 +438,7 @@ async fn wait_for_initial_state(
                     );
                 };
                 if !pair_sent {
-                    client.pair(code);
+                    client.pair(code, native_client_header(ClientKind::Terminal));
                     pair_sent = true;
                 }
             }

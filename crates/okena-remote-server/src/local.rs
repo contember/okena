@@ -302,6 +302,7 @@ pub(crate) fn mint_local_token_in(dir: &Path, local_desktop: bool) -> Result<Min
         created_at,
         last_used_at: None,
         local_desktop,
+        name: None,
     };
     auth::append_persisted_token(&dir.join("remote_tokens.json"), persisted)
         .map_err(|e| format!("Failed to write remote_tokens.json: {e}"))?;

@@ -26,6 +26,7 @@ import { create, type StoreApi, type UseBoundStore } from 'zustand';
 
 import type { ConnectionStatus, ConnId, OkenaNative } from '../native/okena';
 import { getOkenaNative } from '../native/okena';
+import { osLabel } from '../native/osLabel';
 import {
   connectionService,
   type ConnectionService,
@@ -459,7 +460,7 @@ export const useConnectionStore: UseBoundStore<StoreApi<ConnectionState>> =
       const { connId } = get();
       if (!connId) return;
       try {
-        await deps().native.pair(connId, code);
+        await deps().native.pair(connId, code, osLabel());
       } catch (e) {
         set({
           status: {

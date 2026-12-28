@@ -5,6 +5,7 @@ use okena_core::api::{
     ActionRequest, ApiFullscreen, ApiLayoutNode, ApiTerminalAttention, ApiUsage, ApiUsageProvider,
     StateResponse,
 };
+use okena_core::client_label::{ClientKind, client_header};
 use okena_transport::client::connection::try_refresh_token;
 use okena_transport::client::{
     ConnectionEvent, ConnectionStatus, RemoteClient, RemoteConnectionConfig, StateSyncPolicy,
@@ -784,10 +785,12 @@ impl ConnectionManager {
     }
 
     /// Pair with the remote server using a pairing code.
-    pub fn pair(&self, conn_id: &str, code: &str) {
+    pub fn pair(&self, conn_id: &str, code: &str, os: &str) {
         let connections = self.connections.read();
         if let Some(conn) = connections.get(conn_id) {
-            conn.client.write().pair(code);
+            conn.client
+                .write()
+                .pair(code, client_header(ClientKind::Mobile, os));
         }
     }
 
@@ -1594,7 +1597,7 @@ mod tests {
             .as_secs() as i64
     }
 
-    /// Answers one HTTP request with `response` and returns its head; fails
+    /// Answers one HTTP request with `response` and returns the request; fails
     /// when none arrives within 10 s.
     fn serve_once(
         listener: std::net::TcpListener,
@@ -1629,14 +1632,27 @@ mod tests {
             let mut buffer = [0_u8; 1024];
             loop {
                 let read = stream.read(&mut buffer).unwrap();
+                assert!(
+                    read > 0,
+                    "the client hung up before its request was complete"
+                );
                 request.extend_from_slice(&buffer[..read]);
                 if let Some(end) = request.windows(4).position(|w| w == b"\r\n\r\n") {
+                    let head = String::from_utf8(request[..end].to_vec()).unwrap();
+                    let body_len = head
+                        .lines()
+                        .filter_map(|line| line.split_once(": "))
+                        .find(|(name, _)| name.eq_ignore_ascii_case("content-length"))
+                        .map_or(0, |(_, len)| len.parse::<usize>().unwrap());
+                    if request.len() < end + 4 + body_len {
+                        continue;
+                    }
                     if let Some((received, release)) = &release {
                         received.send(()).unwrap();
                         release.recv().unwrap();
                     }
                     stream.write_all(response.as_bytes()).unwrap();
-                    return String::from_utf8(request[..end].to_vec()).unwrap();
+                    return String::from_utf8(request).unwrap();
                 }
             }
         })
@@ -1672,6 +1688,32 @@ mod tests {
             );
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
+    }
+
+    #[test]
+    fn pairing_says_what_the_phone_is_outside_the_body() {
+        ConnectionManager::init();
+        let mgr = ConnectionManager::get();
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = serve_once(listener, refresh_response());
+        let conn_id = mgr.add_connection("127.0.0.1", port, None, None, false, None);
+
+        mgr.pair(&conn_id, "K7M2-9QFP", "Android 15\n");
+
+        let request = server.join().unwrap();
+        let (head, body) = request.split_once("\r\n\r\n").unwrap();
+        let head = head.to_ascii_lowercase();
+        assert!(head.starts_with("post /v1/pair "), "{head}");
+        assert!(
+            head.contains("x-okena-client: mobile; android 15\r\n"),
+            "{head}"
+        );
+        // Servers up to 0.48.2 refuse a body with anything but the code.
+        assert_eq!(body, r#"{"code":"K7M2-9QFP"}"#);
+        wait_until("the token", || mgr.get_token(&conn_id).is_some());
+
+        mgr.remove_connection(&conn_id);
     }
 
     #[test]

@@ -7,6 +7,7 @@ pub mod ai_proxy;
 pub mod api;
 pub mod build_info;
 pub mod claude_remote;
+pub mod client_label;
 pub mod git_poll;
 pub mod keys;
 pub mod latency_probe;

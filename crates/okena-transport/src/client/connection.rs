@@ -1474,7 +1474,9 @@ impl<H: ConnectionHandler> RemoteClient<H> {
 
     /// Pair with the remote server using a 6-digit code.
     /// On success, saves the token and starts the WebSocket connection.
-    pub fn pair(&mut self, code: &str) {
+    /// `client_header` is what this client calls itself in the server's device list:
+    /// [`okena_core::client_label::client_header`].
+    pub fn pair(&mut self, code: &str, client_header: String) {
         // Tear down any prior connection so we don't orphan its WS task.
         self.abort_ws_task();
         let config = self.config.clone();
@@ -1523,6 +1525,7 @@ impl<H: ConnectionHandler> RemoteClient<H> {
             let pair_body = serde_json::json!({ "code": code });
             match client
                 .post(format!("{}/v1/pair", base_url))
+                .header(okena_core::client_label::CLIENT_HEADER, client_header)
                 .json(&pair_body)
                 .timeout(std::time::Duration::from_secs(10))
                 .send()
