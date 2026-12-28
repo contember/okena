@@ -186,6 +186,10 @@ impl std::fmt::Debug for StderrSink {
 pub struct CommandSpec {
     pub program: String,
     pub args: Vec<String>,
+    /// Appended to the command line after `args`, unquoted. For `cmd.exe`,
+    /// which does not read the `\"` that `args` quoting produces.
+    #[cfg(windows)]
+    pub raw_arg: Option<String>,
     pub cwd: Option<PathBuf>,
     pub env: Vec<(String, String)>,
     pub timeout: Option<Duration>,
@@ -206,6 +210,8 @@ impl CommandSpec {
         Self {
             program: program.into(),
             args: Vec::new(),
+            #[cfg(windows)]
+            raw_arg: None,
             cwd: None,
             env: Vec::new(),
             timeout: None,
@@ -227,6 +233,12 @@ impl CommandSpec {
         S: Into<String>,
     {
         self.args.extend(args.into_iter().map(Into::into));
+        self
+    }
+
+    #[cfg(windows)]
+    pub fn raw_arg(mut self, raw_arg: impl Into<String>) -> Self {
+        self.raw_arg = Some(raw_arg.into());
         self
     }
 
@@ -297,6 +309,8 @@ impl CommandSpec {
         Self {
             program,
             args,
+            #[cfg(windows)]
+            raw_arg: None,
             cwd,
             env,
             timeout: None,
@@ -321,6 +335,11 @@ impl CommandSpec {
             s.push(' ');
             s.push_str(a);
         }
+        #[cfg(windows)]
+        if let Some(raw_arg) = &self.raw_arg {
+            s.push(' ');
+            s.push_str(raw_arg);
+        }
         if let Some(cwd) = &self.cwd {
             use std::fmt::Write as _;
             let _ = write!(s, " (cwd={})", cwd.display());
@@ -331,6 +350,11 @@ impl CommandSpec {
     fn build(&self) -> std::process::Command {
         let mut cmd = super::command(&self.program);
         cmd.args(&self.args);
+        #[cfg(windows)]
+        if let Some(raw_arg) = &self.raw_arg {
+            use std::os::windows::process::CommandExt as _;
+            cmd.raw_arg(raw_arg);
+        }
         if let Some(cwd) = &self.cwd {
             cmd.current_dir(cwd);
         }

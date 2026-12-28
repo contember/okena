@@ -6,6 +6,7 @@
 use crate::hook_monitor::{HookMonitor, HookStatus};
 #[cfg(feature = "gpui")]
 use gpui::App;
+use okena_core::process::CommandSpec;
 use okena_state::HooksConfig;
 use okena_terminal::TerminalsRegistry;
 use okena_terminal::backend::{TerminalBackend, TerminalLaunchCommand, TerminalLaunchPlan};
@@ -412,40 +413,37 @@ pub fn terminal_hook_env(
     env
 }
 
-/// Build a `std::process::Command` for headless hook execution.
+/// Build the command for headless hook execution.
 /// Handles platform dispatch (sh -c / cmd /C), env vars, and cwd.
 ///
 /// On Unix the hook gets the same extended `PATH` as a hook run in a
 /// terminal (`get_extended_path`: Homebrew, `/usr/local/bin`, `~/.cargo/bin`,
 /// …), unless `env_vars` sets one: Okena started from the Dock or a desktop
 /// entry inherits a minimal `PATH`, and `docker` or `npm` would not resolve.
-fn build_headless_command(
-    command: &str,
-    env_vars: &HashMap<String, String>,
-) -> std::process::Command {
+fn build_headless_command(command: &str, env_vars: &HashMap<String, String>) -> CommandSpec {
     #[cfg(unix)]
-    let mut cmd = okena_core::process::command("sh");
-    #[cfg(unix)]
-    cmd.arg("-c").arg(command);
+    let mut spec = CommandSpec::new("sh").args(["-c", command]);
     #[cfg(unix)]
     if !env_vars.contains_key("PATH") {
-        cmd.env("PATH", okena_terminal::session_backend::get_extended_path());
+        spec = spec.env("PATH", okena_terminal::session_backend::get_extended_path());
     }
 
+    // `cmd` strips the outer pair of quotes and leaves the command as written.
+    // No `/S`: it would strip them also around a bare path with a space.
     #[cfg(windows)]
-    let mut cmd = okena_core::process::command("cmd");
-    #[cfg(windows)]
-    cmd.arg("/C").arg(command);
+    let mut spec = CommandSpec::new("cmd")
+        .arg("/C")
+        .raw_arg(format!("\"{command}\""));
 
     for (key, value) in env_vars {
-        cmd.env(key, value);
+        spec = spec.env(key, value);
     }
 
     if let Some(path) = env_vars.get("OKENA_PROJECT_PATH") {
-        cmd.current_dir(path);
+        spec = spec.current_dir(path);
     }
 
-    cmd
+    spec
 }
 
 /// Build a display label for a hook terminal tab.
@@ -643,10 +641,9 @@ fn run_hook(
     std::thread::spawn(move || {
         let start = Instant::now();
 
-        let cmd = build_headless_command(&command, &env_vars);
         // Long lane: a hook can run for minutes, so it must not contend for the
         // bus permits the git/services pollers need.
-        let spec = okena_core::process::CommandSpec::from_command(&cmd)
+        let spec = build_headless_command(&command, &env_vars)
             .lane(okena_core::process::Lane::Long)
             .label("hook")
             .timeout(std::time::Duration::from_secs(
@@ -807,8 +804,7 @@ fn run_headless_hook_sync(
     let exec_id = monitor.map(|m| m.record_start(hook_type, command, project_name, None));
     let start = Instant::now();
 
-    let cmd = build_headless_command(command, env_vars);
-    let spec = okena_core::process::CommandSpec::from_command(&cmd)
+    let spec = build_headless_command(command, env_vars)
         .lane(okena_core::process::Lane::Long)
         .label("hook")
         .timeout(timeout);
@@ -2049,6 +2045,30 @@ mod tests {
         );
     }
 
+    #[test]
+    fn headless_hooks_run_a_command_with_double_quotes_as_written() {
+        let dir = std::env::temp_dir().join(format!("okena hook quotes {}", std::process::id()));
+        std::fs::create_dir(&dir).expect("create a directory with spaces");
+        let output = dir.join("out.txt");
+        let command = format!("echo \"a  b\"> \"{}\"", output.display());
+
+        run_hook_sync_bare(&command, HashMap::new()).expect("the hook succeeds");
+
+        let written = std::fs::read_to_string(&output).expect("the hook wrote to the quoted path");
+        // `echo` of `cmd` prints the quotes, the one of `sh` never sees them.
+        let expected = if cfg!(windows) { "\"a  b\"" } else { "a  b" };
+        assert_eq!(written.trim_end(), expected);
+
+        #[cfg(windows)]
+        {
+            let script = dir.join("clean up.bat");
+            std::fs::write(&script, "@exit /b 0\r\n").expect("write the script");
+            run_hook_sync_bare(&script.display().to_string(), HashMap::new())
+                .expect("a bare path with a space runs without quotes");
+        }
+        std::fs::remove_dir_all(&dir).expect("remove the directory");
+    }
+
     #[cfg(unix)]
     #[test]
     fn timed_out_headless_hook_error_carries_the_output_tail() {
@@ -2079,20 +2099,18 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn headless_hooks_get_the_extended_path_unless_they_set_one() {
-        fn path_of(cmd: &std::process::Command) -> Option<String> {
-            cmd.get_envs()
-                .find(|(key, _)| *key == "PATH")
-                .and_then(|(_, value)| value)
-                .map(|value| value.to_string_lossy().into_owned())
+        fn path_of(spec: &CommandSpec) -> Option<String> {
+            let (_, value) = spec.env.iter().find(|(key, _)| key == "PATH")?;
+            Some(value.clone())
         }
-        let cmd = build_headless_command("true", &HashMap::new());
+        let spec = build_headless_command("true", &HashMap::new());
         assert_eq!(
-            path_of(&cmd),
+            path_of(&spec),
             Some(okena_terminal::session_backend::get_extended_path())
         );
         let explicit = HashMap::from([("PATH".to_string(), "/custom/bin".to_string())]);
-        let cmd = build_headless_command("true", &explicit);
-        assert_eq!(path_of(&cmd).as_deref(), Some("/custom/bin"));
+        let spec = build_headless_command("true", &explicit);
+        assert_eq!(path_of(&spec).as_deref(), Some("/custom/bin"));
     }
 
     #[test]
