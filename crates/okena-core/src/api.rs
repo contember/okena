@@ -1523,8 +1523,9 @@ pub enum ActionRequest {
         project_id: String,
         /// Delete the checkout even when its `before_worktree_remove` hook fails.
         /// Set it only on a second confirmation, given after a removal was
-        /// refused with [`BEFORE_REMOVE_HOOK_FAILED`].
-        #[serde(default)]
+        /// refused with [`BEFORE_REMOVE_HOOK_FAILED`]. Omitted when unset:
+        /// daemons that predate it reject the field.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         ignore_failed_hook: bool,
     },
     CloseWorktree {
@@ -2720,6 +2721,18 @@ mod tests {
             panic!("expected terminal");
         };
         assert_eq!(shell_type, ShellType::Default);
+    }
+
+    #[test]
+    fn force_remove_omits_an_unset_ignore_failed_hook() {
+        let first = ActionRequest::ForceRemoveWorktreeProject {
+            project_id: "p1".into(),
+            ignore_failed_hook: false,
+        };
+        assert_eq!(
+            serde_json::to_value(&first).unwrap(),
+            serde_json::json!({ "action": "force_remove_worktree_project", "project_id": "p1" })
+        );
     }
 
     #[test]

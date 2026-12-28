@@ -190,7 +190,7 @@ A checkout Git no longer tracks can be deleted only by force-remove, the
 **Delete Folder** button the close dialog shows after the close has failed. A
 hook that uses Git always fails there. The removal is then refused as well, with
 the hook's error, and the button changes to **Delete Anyway**: that second
-confirmation runs the hook again and deletes the folder whatever it returns.
+confirmation runs the hook again and goes on even if it fails.
 
 Before deleting the checkout, Okena kills the worktree's terminals and waits up
 to 5 s for their processes to exit. If it cannot confirm that, the worktree is

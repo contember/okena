@@ -8,6 +8,12 @@ use super::{CloseWorktreeDialog, ProcessingState};
 
 use gpui::Context;
 
+/// Whether a failed force-remove may be confirmed once more: only when the hook
+/// refused it, not when anything else did.
+fn refused_by_failed_hook(error: &str) -> bool {
+    error.contains(okena_core::api::BEFORE_REMOVE_HOOK_FAILED)
+}
+
 impl CloseWorktreeDialog {
     pub(super) fn execute(&mut self, cx: &mut Context<Self>) {
         if self.processing != ProcessingState::Idle || self.loading_info {
@@ -113,8 +119,7 @@ impl CloseWorktreeDialog {
             let _ = this.update(cx, |this, cx| match result {
                 Ok(_) => this.close(cx),
                 Err(e) => {
-                    this.confirm_past_failed_hook =
-                        e.contains(okena_core::api::BEFORE_REMOVE_HOOK_FAILED);
+                    this.confirm_past_failed_hook = refused_by_failed_hook(&e);
                     let pid = this.client_project_id.clone();
                     this.workspace.update(cx, |ws, wcx| {
                         ws.finish_closing_project(&pid);
@@ -127,5 +132,20 @@ impl CloseWorktreeDialog {
             });
         })
         .detach();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::refused_by_failed_hook;
+
+    #[test]
+    fn only_a_failed_hook_can_be_confirmed_past() {
+        assert!(refused_by_failed_hook(
+            r#"Server returned 400 Bad Request: {"error":"before_worktree_remove hook failed: Hook failed (exit 1): no; worktree not removed"}"#
+        ));
+        assert!(!refused_by_failed_hook(
+            r#"Server returned 400 Bad Request: {"error":"terminal teardown failed: its processes could not be verified as stopped"}"#
+        ));
     }
 }

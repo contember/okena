@@ -630,9 +630,15 @@ impl Render for CloseWorktreeDialog {
                                         .bg(rgb(t.error))
                                         .text_color(rgb(0xffffff))
                                         .when(!is_unavailable, |d| {
-                                            d.on_click(cx.listener(|this, _, _, cx| {
-                                                this.force_remove(cx);
-                                            }))
+                                            d.on_click(cx.listener(
+                                                |this, event: &ClickEvent, _, cx| {
+                                                    // "Delete Anyway" appears under the pointer:
+                                                    // a double click must not confirm it unread.
+                                                    if event.click_count() <= 1 {
+                                                        this.force_remove(cx);
+                                                    }
+                                                },
+                                            ))
                                         })
                                         .when(is_unavailable, |d| {
                                             d.opacity(0.5).cursor(CursorStyle::default())
