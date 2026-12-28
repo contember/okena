@@ -56,14 +56,20 @@ impl LocalDaemon {
     }
 
     /// Build the canonical implicit local-daemon client configuration.
-    pub fn connection_config(&self, token: Option<String>) -> RemoteConnectionConfig {
+    /// `token_obtained_at` is when `token` was issued (Unix seconds); without
+    /// it the client takes the token for an old one and refreshes it.
+    pub fn connection_config(
+        &self,
+        token: Option<String>,
+        token_obtained_at: Option<i64>,
+    ) -> RemoteConnectionConfig {
         RemoteConnectionConfig {
             id: LOCAL_DAEMON_CONNECTION_ID.to_string(),
             name: "Local".to_string(),
             host: self.host.clone(),
             port: self.port,
             saved_token: token,
-            token_obtained_at: None,
+            token_obtained_at,
             tls: self.tls,
             pinned_cert_sha256: None,
             local_endpoint: self.local_endpoint.clone(),
@@ -256,14 +262,23 @@ pub struct MintedToken {
     pub created_at: u64,
 }
 
+impl MintedToken {
+    /// [`RemoteConnectionConfig::token_obtained_at`] for this token.
+    pub fn obtained_at(&self) -> Option<i64> {
+        i64::try_from(self.created_at).ok()
+    }
+}
+
 /// Mint a local bearer token in an explicit config dir (testable core).
+/// `local_desktop` marks it as the desktop's own connection, which is not
+/// listed among the paired devices.
 ///
 /// Loads or creates `remote_secret`, generates a random token in the same format
 /// as `AuthStore::try_pair`, and appends its HMAC to `remote_tokens.json`
 /// (`0600`).
 /// An already-running daemon must be told to reload (`POST /v1/auth/reload`,
 /// loopback-only); a freshly spawned daemon picks it up at startup.
-pub fn mint_local_token_in(dir: &Path) -> Result<MintedToken, String> {
+pub(crate) fn mint_local_token_in(dir: &Path, local_desktop: bool) -> Result<MintedToken, String> {
     let secret = auth::load_or_create_secret_in(dir)
         .map_err(|e| format!("Failed to initialize remote_secret: {e}"))?;
 
@@ -285,6 +300,8 @@ pub fn mint_local_token_in(dir: &Path) -> Result<MintedToken, String> {
         id: token_id.clone(),
         token_hmac: token_hmac_b64,
         created_at,
+        last_used_at: None,
+        local_desktop,
     };
     auth::append_persisted_token(&dir.join("remote_tokens.json"), persisted)
         .map_err(|e| format!("Failed to write remote_tokens.json: {e}"))?;
@@ -296,9 +313,10 @@ pub fn mint_local_token_in(dir: &Path) -> Result<MintedToken, String> {
     })
 }
 
-/// Mint a local bearer token in the user's config dir.
+/// Mint a local bearer token for the CLI in the user's config dir. It is saved
+/// in `cli.json`, so it stays listed and revocable like a paired device.
 pub fn mint_local_token() -> Result<MintedToken, String> {
-    mint_local_token_in(&config_dir())
+    mint_local_token_in(&config_dir(), false)
 }
 
 /// Cache the executable path before an in-place update replaces its inode.
@@ -513,12 +531,22 @@ fn daemon_responds_to_health(daemon: &LocalDaemon, timeout: Duration) -> bool {
 /// Result of ensuring a local daemon is available.
 pub struct EnsuredDaemon {
     pub daemon: LocalDaemon,
-    /// Plaintext bearer token to authenticate the client connection. `None`
-    /// means the client connects over a trusted local transport.
-    pub token: Option<String>,
+    /// Bearer token to authenticate the client connection. `None` means the
+    /// client connects over a trusted local transport.
+    pub token: Option<MintedToken>,
     /// `Some` only when this call spawned the daemon. Used to reap that exact
     /// child if graceful lifecycle handoff fails; attached daemons are never killed.
     pub spawned: Option<std::process::Child>,
+}
+
+impl EnsuredDaemon {
+    /// The implicit local-daemon connection, authenticated with [`Self::token`].
+    pub fn connection_config(&self) -> RemoteConnectionConfig {
+        self.daemon.connection_config(
+            self.token.as_ref().map(|minted| minted.token.clone()),
+            self.token.as_ref().and_then(MintedToken::obtained_at),
+        )
+    }
 }
 
 /// Best-effort: tell an already-running daemon to reload its token file.
@@ -854,11 +882,11 @@ fn daemon_needs_bearer_token(daemon: &LocalDaemon) -> bool {
     )
 }
 
-fn auth_token_for_daemon(dir: &Path, daemon: &LocalDaemon) -> Result<Option<String>, String> {
+fn auth_token_for_daemon(dir: &Path, daemon: &LocalDaemon) -> Result<Option<MintedToken>, String> {
     if !daemon_needs_bearer_token(daemon) {
         return Ok(None);
     }
-    let token = mint_local_token_in(dir)?.token;
+    let token = mint_local_token_in(dir, true)?;
     notify_auth_reload(daemon);
     Ok(Some(token))
 }
@@ -1682,13 +1710,14 @@ mod tests {
             }),
         };
 
-        let config = daemon.connection_config(Some("token".to_string()));
+        let config = daemon.connection_config(Some("token".to_string()), Some(1_700_000_000));
 
         assert_eq!(config.id, LOCAL_DAEMON_CONNECTION_ID);
         assert_eq!(config.host, "::1");
         assert_eq!(config.port, 19123);
         assert!(config.tls);
         assert_eq!(config.saved_token.as_deref(), Some("token"));
+        assert_eq!(config.token_obtained_at, Some(1_700_000_000));
         assert_eq!(config.local_endpoint, daemon.local_endpoint);
     }
 
@@ -1743,7 +1772,7 @@ mod tests {
         let secret = vec![7u8; 32];
         std::fs::write(dir.join("remote_secret"), &secret).unwrap();
 
-        let minted = mint_local_token_in(&dir).expect("mint should succeed");
+        let minted = mint_local_token_in(&dir, false).expect("mint should succeed");
         assert!(!minted.token.is_empty());
         assert!(!minted.token_id.is_empty());
 
@@ -1789,7 +1818,7 @@ mod tests {
         let raw = std::fs::read_to_string(dir.join("remote_tokens.json")).unwrap();
         let persisted: Vec<PersistedToken> = serde_json::from_str(&raw).unwrap();
         let expected = base64::engine::general_purpose::STANDARD
-            .encode(auth::compute_hmac(&secret, token.as_bytes()));
+            .encode(auth::compute_hmac(&secret, token.token.as_bytes()));
         assert!(
             persisted.iter().any(|t| t.token_hmac == expected),
             "minted token's HMAC must be persisted"
@@ -2030,8 +2059,8 @@ mod tests {
     fn mint_appends_to_existing_tokens() {
         let dir = temp_dir();
         std::fs::write(dir.join("remote_secret"), vec![9u8; 32]).unwrap();
-        let first = mint_local_token_in(&dir).expect("first mint");
-        let second = mint_local_token_in(&dir).expect("second mint");
+        let first = mint_local_token_in(&dir, false).expect("first mint");
+        let second = mint_local_token_in(&dir, false).expect("second mint");
         assert_ne!(first.token, second.token);
 
         let raw = std::fs::read_to_string(dir.join("remote_tokens.json")).unwrap();
@@ -2049,7 +2078,7 @@ mod tests {
             let barrier = barrier.clone();
             handles.push(std::thread::spawn(move || {
                 barrier.wait();
-                mint_local_token_in(&dir).expect("concurrent mint")
+                mint_local_token_in(&dir, false).expect("concurrent mint")
             }));
         }
         barrier.wait();
@@ -2084,7 +2113,7 @@ mod tests {
     #[test]
     fn mint_creates_secret_when_absent() {
         let dir = temp_dir();
-        let minted = mint_local_token_in(&dir).expect("mint should create secret");
+        let minted = mint_local_token_in(&dir, false).expect("mint should create secret");
         let secret = std::fs::read(dir.join("remote_secret")).unwrap();
         assert_eq!(secret.len(), 32);
 
@@ -2099,7 +2128,7 @@ mod tests {
     fn mint_regenerates_wrong_secret_size() {
         let dir = temp_dir();
         std::fs::write(dir.join("remote_secret"), vec![1u8; 16]).unwrap();
-        mint_local_token_in(&dir).expect("mint should regenerate invalid secret");
+        mint_local_token_in(&dir, false).expect("mint should regenerate invalid secret");
         let secret = std::fs::read(dir.join("remote_secret")).unwrap();
         assert_eq!(secret.len(), 32);
     }

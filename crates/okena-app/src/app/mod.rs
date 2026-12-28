@@ -420,7 +420,7 @@ impl Okena {
         // site (`OverlayManagerEvent::RemoteConnected`) is never fired for it.
         let spawned_daemon = {
             let ensured = local_daemon;
-            let cfg = ensured.daemon.connection_config(ensured.token.clone());
+            let cfg = ensured.connection_config();
             if let Err(e) = remote_manager.update(cx, |rm, cx| rm.add_connection(cfg, cx)) {
                 eprintln!("Failed to register local-daemon loopback connection: {e}");
                 std::process::exit(1);
@@ -1624,12 +1624,13 @@ impl Okena {
             });
         }
 
-        let cfg = ensured.daemon.connection_config(ensured.token.clone());
+        let cfg = ensured.connection_config();
+        let token = cfg.saved_token.clone();
         self.remote_manager.update(cx, |rm, cx| {
             rm.redirect_and_reconnect(
                 okena_transport::client::LOCAL_DAEMON_CONNECTION_ID,
                 cfg,
-                ensured.token.clone(),
+                token,
                 cx,
             );
         });

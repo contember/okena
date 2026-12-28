@@ -1406,7 +1406,7 @@ fn is_local_connection_terminal_failure(connection_id: &str, status: &Connection
     connection_id == LOCAL_DAEMON_CONNECTION_ID && matches!(status, ConnectionStatus::Error(_))
 }
 
-fn now_unix_timestamp() -> i64 {
+pub fn now_unix_timestamp() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()

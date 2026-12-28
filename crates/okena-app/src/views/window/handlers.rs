@@ -1317,11 +1317,12 @@ impl WindowView {
                         c.host.clone(),
                         c.port,
                         c.saved_token.clone(),
+                        c.token_obtained_at,
                         c.local_endpoint.clone(),
                     )
                 })
         };
-        let Some((host, old_port, token, local_endpoint)) = endpoint else {
+        let Some((host, old_port, token, token_obtained_at, local_endpoint)) = endpoint else {
             ToastManager::error("Local daemon connection not found", cx);
             return;
         };
@@ -1346,7 +1347,8 @@ impl WindowView {
             match outcome {
                 Ok(daemon) => {
                     let _ = rm.update(cx, |rm, cx| {
-                        let next_config = daemon.connection_config(token.clone());
+                        let next_config =
+                            daemon.connection_config(token.clone(), token_obtained_at);
                         rm.redirect_and_reconnect(
                             LOCAL_DAEMON_CONNECTION_ID,
                             next_config,

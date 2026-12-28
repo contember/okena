@@ -1236,6 +1236,105 @@ mod tests {
         );
     }
 
+    /// okena#443: over loopback TCP every desktop start, reconnect and refresh
+    /// used to show up in Settings, Devices.
+    #[tokio::test]
+    async fn the_local_desktop_connection_is_never_a_paired_device() {
+        use crate::local::{self, DaemonEndpoint, EnsuredDaemon};
+        use okena_transport::client::connection::try_refresh_token;
+        use okena_transport::client::{ConnectionEvent, TOKEN_REFRESH_AGE_SECS};
+        use std::time::Duration;
+
+        let dir = tempfile::tempdir().expect("temp config dir");
+        let store = Arc::new(AuthStore::open_in(dir.path()));
+        let phone = paired_token(&store);
+        let addr = serve_router(router_with_bootstrap(store.clone(), false)).await;
+        std::fs::write(
+            dir.path().join("remote.json"),
+            format!(
+                r#"{{"port": {}, "pid": {}}}"#,
+                addr.port(),
+                std::process::id()
+            ),
+        )
+        .expect("advertise the daemon");
+
+        let ensure = || async {
+            let dir = dir.path().to_path_buf();
+            tokio::task::spawn_blocking(move || -> EnsuredDaemon {
+                local::ensure_local_daemon_in(&dir, Duration::from_secs(5), Duration::ZERO)
+                    .expect("attach to the advertised daemon")
+            })
+            .await
+            .expect("the attach does not panic")
+        };
+        let devices = |token: String| async move {
+            let endpoint = DaemonEndpoint {
+                host: addr.ip().to_string(),
+                port: addr.port(),
+                token,
+                local_endpoint: None,
+            };
+            tokio::task::spawn_blocking(move || local::list_paired_devices(&endpoint))
+                .await
+                .expect("the request does not panic")
+                .expect("the token is accepted")
+        };
+
+        // Start, then reconnect after the daemon was re-discovered.
+        let _ = ensure().await;
+        let mut config = ensure().await.connection_config();
+        let desktop = config.saved_token.clone().expect("TCP needs a token");
+        assert_eq!(devices(desktop.clone()).await.len(), 1);
+
+        // The first ten-minute check finds a fresh token.
+        let (event_tx, event_rx) = async_channel::unbounded();
+        assert!(!try_refresh_token(&config, &event_tx).await);
+
+        // A refresh that is due.
+        config.token_obtained_at = config
+            .token_obtained_at
+            .map(|at| at - TOKEN_REFRESH_AGE_SECS);
+        assert!(try_refresh_token(&config, &event_tx).await);
+        let Ok(ConnectionEvent::TokenRefreshed { token, .. }) = event_rx.try_recv() else {
+            panic!("a due refresh reports the new token");
+        };
+        let listed = devices(token.clone()).await;
+        assert_eq!(listed.len(), 1);
+
+        // The one row is the phone, and a daemon restart changes nothing.
+        let restarted = AuthStore::open_in(dir.path());
+        assert!(restarted.validate_token(&token));
+        assert!(restarted.validate_token(&desktop));
+        assert_eq!(restarted.list_tokens().len(), 1);
+        assert!(restarted.revoke_token(&listed[0].id));
+        assert!(!restarted.validate_token(&phone));
+        assert!(restarted.validate_token(&token));
+    }
+
+    /// A desktop token used from another host must not stay out of sight.
+    #[tokio::test]
+    async fn an_off_host_refresh_of_a_desktop_token_is_listed() {
+        let dir = tempfile::tempdir().expect("temp config dir");
+        let desktop = crate::local::mint_local_token_in(dir.path(), true)
+            .expect("mint")
+            .token;
+        let store = Arc::new(AuthStore::open_in(dir.path()));
+        let mut router = test_router(store.clone());
+
+        for (peer, listed) in [(LOOPBACK, 0), (OFF_HOST, 1)] {
+            assert_eq!(
+                Call::post("/v1/refresh")
+                    .via_peer(peer)
+                    .with_token(&desktop)
+                    .status(&mut router)
+                    .await,
+                StatusCode::OK
+            );
+            assert_eq!(store.list_tokens().len(), listed, "{peer:?}");
+        }
+    }
+
     /// Connect over loopback TCP with a fresh token and read up to `auth_ok`.
     async fn authed_stream(
         addr: SocketAddr,

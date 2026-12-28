@@ -293,6 +293,8 @@ impl RemoteConnectDialog {
                         Ok(pair_resp) => {
                             let mut config = config;
                             config.saved_token = Some(pair_resp.token);
+                            config.token_obtained_at =
+                                Some(okena_remote_client::manager::now_unix_timestamp());
                             // Pin the cert fingerprint captured during the TLS
                             // handshake (TOFU).
                             let captured = if config.tls {
