@@ -2823,6 +2823,15 @@ fn spawn_merge_worktree_close(
             }
         };
 
+        // The merge is done, so nothing pops the stash any more.
+        let not_closed = |error: String| {
+            if did_stash {
+                format!("{error}; your uncommitted changes are in `git stash list`")
+            } else {
+                error
+            }
+        };
+
         let has_before_remove = {
             let ws = workspace.lock();
             ws.project(&project_id).is_some_and(|project| {
@@ -2859,7 +2868,7 @@ fn spawn_merge_worktree_close(
                 Err(error) => abort_background_worktree_close(
                     &project_id,
                     operation_epoch,
-                    error,
+                    not_closed(error),
                     &workspace,
                     &workspace_tick,
                     &hook_runner,
@@ -2896,7 +2905,7 @@ fn spawn_merge_worktree_close(
             abort_background_worktree_close(
                 &project_id,
                 operation_epoch,
-                error,
+                not_closed(error),
                 &workspace,
                 &workspace_tick,
                 &hook_runner,
@@ -10486,14 +10495,16 @@ mod tests {
     }
 
     /// Close Worktree with merge through the command loop. `post_merge` runs
-    /// after the merge, in the checkout.
+    /// after the merge, in the checkout. Returns the toasts.
     async fn merge_close_with_post_merge_hook(
         workspace: &Arc<Mutex<Workspace>>,
         post_merge: String,
         before_remove: Option<String>,
-    ) {
+    ) -> Vec<String> {
+        let monitor = okena_hooks::HookMonitor::new();
         let mut h = harness();
         h.workspace = workspace.clone();
+        h.hook_monitor = Some(monitor.clone());
         {
             let mut settings = h.settings.lock();
             settings.hooks.worktree.post_merge = Some(post_merge);
@@ -10508,7 +10519,7 @@ mod tests {
                     RemoteCommand::Action(ActionRequest::CloseWorktree {
                         project_id: "wt1".into(),
                         merge: true,
-                        stash: false,
+                        stash: true,
                         fetch: false,
                         push: false,
                         delete_branch: true,
@@ -10528,6 +10539,8 @@ mod tests {
                 handle.await.expect("loop task joins");
             })
             .await;
+        let toasts = monitor.drain_pending_toasts();
+        toasts.into_iter().map(|toast| toast.message).collect()
     }
 
     /// Hooks of the merge phase run for minutes; a checkout created again at the
@@ -10537,7 +10550,8 @@ mod tests {
         for before_remove in [None, Some("exit 0".to_string())] {
             let (fixture, workspace) = direct_removal_fixture("merge-close-replaced");
             run_fixture_git(&fixture.join("main"), &["branch", "second"]);
-            merge_close_with_post_merge_hook(
+            std::fs::write(fixture.join("worktree/base.txt"), "edited\n").expect("edit a file");
+            let toasts = merge_close_with_post_merge_hook(
                 &workspace,
                 "cd ../main && git worktree remove --force ../worktree \
                  && git worktree add -q ../worktree second \
@@ -10552,6 +10566,12 @@ mod tests {
                 "the new checkout survives (before_remove: {before_remove:?})"
             );
             assert!(workspace.lock().project("wt1").is_some(), "the row stays");
+            assert!(
+                toasts
+                    .iter()
+                    .any(|toast| toast.contains("was not closed") && toast.contains("git stash")),
+                "the user learns where the stashed edit is: {toasts:?}"
+            );
             run_fixture_git(
                 &fixture.join("main"),
                 &["rev-parse", "--verify", "-q", "second"],
@@ -10583,6 +10603,38 @@ mod tests {
             );
             std::fs::remove_dir_all(fixture).expect("remove fixture");
         }
+    }
+
+    /// `git branch -d` accepts the late commit because the upstream has it, and
+    /// then the remote branch, its last copy, would go too.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn merge_close_keeps_a_branch_that_got_commits_after_its_merge() {
+        let (fixture, workspace) = direct_removal_fixture("merge-close-late-commit");
+        run_fixture_git(&fixture, &["init", "-q", "--bare", "origin"]);
+        run_fixture_git(
+            &fixture.join("main"),
+            &["remote", "add", "origin", "../origin"],
+        );
+        let toasts = merge_close_with_post_merge_hook(
+            &workspace,
+            "git commit -q --allow-empty -m late && git push -q -u origin feature".to_string(),
+            None,
+        )
+        .await;
+
+        assert!(!fixture.join("worktree").exists(), "the checkout is closed");
+        for repo in ["main", "origin"] {
+            let subject = run_fixture_git(
+                &fixture.join(repo),
+                &["log", "-1", "--format=%s", "feature"],
+            );
+            assert_eq!(subject.trim_end(), "late", "{repo} keeps the late commit");
+        }
+        assert!(
+            toasts.iter().any(|toast| toast.contains("was not deleted")),
+            "{toasts:?}"
+        );
+        std::fs::remove_dir_all(fixture).expect("remove fixture");
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

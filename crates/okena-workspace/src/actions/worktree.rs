@@ -587,8 +587,20 @@ pub fn close_worktree_merge_git(
 /// Only ever call this once the checkout is gone: `git branch -d` refuses a
 /// branch a worktree still holds. Returns what survived so the caller can tell
 /// the user the branch outlived the close they asked it to end.
+///
+/// Deletes neither when a hook committed to the branch after its merge: `git
+/// branch -d` would accept that once pushed, and the remote deletion never asks.
 pub fn delete_closed_worktree_branch(main_repo_path: &str, branch: &str) -> Result<(), String> {
     let repo = std::path::Path::new(main_repo_path);
+    match okena_git::is_branch_merged(repo, branch) {
+        Ok(true) => {}
+        Ok(false) => {
+            return Err(format!(
+                "local: it has commits that are not merged into the branch checked out at {main_repo_path}"
+            ));
+        }
+        Err(e) => return Err(format!("local: could not tell whether it is merged: {e}")),
+    }
     let mut survived = Vec::new();
 
     if let Err(e) = okena_git::delete_local_branch(repo, branch) {
@@ -1243,10 +1255,22 @@ impl Workspace {
         cx: &mut impl WorkspaceCx,
     ) -> Result<(), String> {
         let plan = self.begin_worktree_removal(project_id, global_hooks, cx)?;
+        self.run_worktree_removal(focus_manager, &plan, force, global_hooks, protected, cx)
+    }
+
+    fn run_worktree_removal(
+        &mut self,
+        focus_manager: &mut FocusManager,
+        plan: &WorktreeRemovalPlan,
+        force: bool,
+        global_hooks: &HooksConfig,
+        protected: &process_sweep::ProtectedNames,
+        cx: &mut impl WorkspaceCx,
+    ) -> Result<(), String> {
         let monitor = cx.hook_monitor();
         plan.fire_close_hooks_headless(global_hooks, monitor.as_ref());
         plan.remove(force, protected)?;
-        self.finish_worktree_removal(focus_manager, &plan, global_hooks, cx);
+        self.finish_worktree_removal(focus_manager, plan, global_hooks, cx);
         Ok(())
     }
 
@@ -1825,16 +1849,20 @@ impl Workspace {
                 self.register_hook_results(hook_results, cx);
             }
 
-            // remove_worktree_project completes close hooks, removes the git
-            // worktree, and deletes the project.
-            let removed = self.remove_worktree_project(
-                focus_manager,
-                project_id,
-                force_remove,
-                global_hooks,
-                protected,
-                cx,
-            );
+            // Completes close hooks, removes the git worktree, and deletes the
+            // project.
+            let removed = self
+                .begin_worktree_removal_of(project_id, checkout)
+                .and_then(|plan| {
+                    self.run_worktree_removal(
+                        focus_manager,
+                        &plan,
+                        force_remove,
+                        global_hooks,
+                        protected,
+                        cx,
+                    )
+                });
             if removed.is_ok()
                 && let Some(branch) = branch_to_delete
                 && let Err(error) = delete_closed_worktree_branch(&main_repo_path, &branch)
