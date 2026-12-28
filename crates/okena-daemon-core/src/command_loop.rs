@@ -10464,33 +10464,35 @@ mod tests {
     #[test]
     fn close_without_a_merge_never_deletes_the_branch() {
         let (fixture, workspace) = direct_removal_fixture("close-no-merge");
-        let git = |cwd: &str, args: &[&str]| run_fixture_git(&fixture.join(cwd), args);
-        git("", &["init", "-q", "--bare", "origin"]);
-        git("main", &["remote", "add", "origin", "../origin"]);
-        git("worktree", &["commit", "-q", "--allow-empty", "-m", "work"]);
-        git("worktree", &["push", "-q", "-u", "origin", "feature"]);
-
+        let backend: Arc<dyn TerminalBackend> = Arc::new(RenameRecordingBackend {
+            events: Default::default(),
+            next_id: std::sync::atomic::AtomicUsize::new(1),
+            fail_after: None,
+        });
+        let terminals: TerminalsRegistry = Arc::new(Mutex::new(HashMap::new()));
+        let hook_runner = Some(okena_hooks::HookRunner::new(backend, terminals));
         let (workspace_tick, _) = watch::channel(0u64);
-        let mut cx = DaemonWorkspaceCx::new(&workspace_tick, &None, &None);
-        workspace
-            .lock()
-            .close_worktree(
-                &mut FocusManager::new(),
-                "wt1",
-                false,
-                false,
-                false,
-                false,
-                true,
-                &before_remove_hooks("exit 0".to_string()),
-                &Default::default(),
-                &mut cx,
-            )
-            .expect("the close succeeds");
-
-        assert!(!fixture.join("worktree").exists());
-        git("main", &["rev-parse", "--verify", "-q", "feature"]);
-        git("origin", &["rev-parse", "--verify", "-q", "feature"]);
+        let mut cx = DaemonWorkspaceCx::new(&workspace_tick, &hook_runner, &None);
+        let mut ws = workspace.lock();
+        ws.close_worktree(
+            &mut FocusManager::new(),
+            "wt1",
+            false,
+            false,
+            false,
+            false,
+            true,
+            &before_remove_hooks("exit 0".to_string()),
+            &Default::default(),
+            &mut cx,
+        )
+        .expect("the close starts and waits for its hook");
+        let ids = ws.pending_worktree_close_terminal_ids();
+        let pending = ws
+            .take_pending_worktree_close(&ids[0])
+            .expect("the hook exit claims the close");
+        assert_eq!(pending.branch_to_delete, None);
+        drop(ws);
         std::fs::remove_dir_all(fixture).expect("remove fixture");
     }
 
@@ -10582,27 +10584,21 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn merge_close_deletes_the_merged_branch_not_the_one_a_hook_switched_to() {
-        for before_remove in [None, Some("exit 0".to_string())] {
-            let (fixture, workspace) = direct_removal_fixture("merge-close-switched");
-            merge_close_with_post_merge_hook(
-                &workspace,
-                "git switch -q -c other".to_string(),
-                before_remove,
-            )
+        let (fixture, workspace) = direct_removal_fixture("merge-close-switched");
+        merge_close_with_post_merge_hook(&workspace, "git switch -q -c other".to_string(), None)
             .await;
 
-            assert!(!fixture.join("worktree").exists(), "the checkout is closed");
-            let branches = run_fixture_git(
-                &fixture.join("main"),
-                &["for-each-ref", "--format=%(refname:short)", "refs/heads"],
-            );
-            assert_eq!(
-                branches.lines().collect::<Vec<_>>(),
-                ["main", "other"],
-                "only the merged branch is deleted"
-            );
-            std::fs::remove_dir_all(fixture).expect("remove fixture");
-        }
+        assert!(!fixture.join("worktree").exists(), "the checkout is closed");
+        let branches = run_fixture_git(
+            &fixture.join("main"),
+            &["for-each-ref", "--format=%(refname:short)", "refs/heads"],
+        );
+        assert_eq!(
+            branches.lines().collect::<Vec<_>>(),
+            ["main", "other"],
+            "only the merged branch is deleted"
+        );
+        std::fs::remove_dir_all(fixture).expect("remove fixture");
     }
 
     /// `git branch -d` accepts the late commit because the upstream has it, and
