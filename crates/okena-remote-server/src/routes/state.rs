@@ -1,5 +1,5 @@
 use crate::bridge::{BridgeMessage, CommandResult, RemoteCommand};
-use crate::routes::AppState;
+use crate::routes::{AppState, PeerInfo};
 use axum::Json;
 use axum::extract::State;
 use axum::http::StatusCode;
@@ -18,7 +18,19 @@ fn declared_windows(by_connection: &HashMap<u64, Vec<ApiWindow>>) -> Vec<ApiWind
         .collect()
 }
 
-pub async fn get_state(State(state): State<AppState>) -> impl IntoResponse {
+// Keep conversation IDs off paired clients' ordinary state snapshots.
+fn filter_recovery(value: &mut serde_json::Value, peer: PeerInfo) {
+    if !peer.is_local_trusted()
+        && let Some(state) = value.as_object_mut()
+    {
+        state.remove("agent_recovery");
+    }
+}
+
+pub async fn get_state(
+    axum::extract::Extension(peer): axum::extract::Extension<PeerInfo>,
+    State(state): State<AppState>,
+) -> impl IntoResponse {
     let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
 
     let msg = BridgeMessage {
@@ -36,6 +48,7 @@ pub async fn get_state(State(state): State<AppState>) -> impl IntoResponse {
 
     match reply_rx.await {
         Ok(CommandResult::Ok(Some(mut value))) => {
+            filter_recovery(&mut value, peer);
             let windows = state
                 .remote_windows
                 .read()
@@ -62,6 +75,15 @@ pub async fn get_state(State(state): State<AppState>) -> impl IntoResponse {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_local_state_carries_agent_recovery() {
+        let mut state = serde_json::json!({"state_version": 1, "agent_recovery": {"t": {}}});
+        filter_recovery(&mut state, PeerInfo::Local);
+        assert!(state.get("agent_recovery").is_some());
+        filter_recovery(&mut state, PeerInfo::Tcp(([192, 0, 2, 1], 1234).into()));
+        assert_eq!(state, serde_json::json!({"state_version": 1}));
+    }
 
     fn window(id: &str) -> ApiWindow {
         ApiWindow {

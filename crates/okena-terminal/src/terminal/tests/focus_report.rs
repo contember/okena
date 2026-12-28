@@ -44,3 +44,18 @@ fn removing_one_focused_view_keeps_terminal_focused_if_another_view_is_focused()
         vec![b"\x1b[I".to_vec(), b"\x1b[O".to_vec()]
     );
 }
+
+#[test]
+fn only_enter_counts_as_submitted_input() {
+    let (terminal, _transport) = terminal_with_capture();
+
+    terminal.update_focus_reporter(1, true);
+    terminal.send_input("hello");
+    terminal.process_output(b"\x1b[?2004h");
+    terminal.send_paste("two\r\nlines");
+    assert!(terminal.had_user_input());
+    assert!(!terminal.submitted_input());
+
+    terminal.send_bytes(b"\r");
+    assert!(terminal.submitted_input());
+}

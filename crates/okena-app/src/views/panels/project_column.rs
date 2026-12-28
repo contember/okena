@@ -17,6 +17,7 @@ use gpui::*;
 use gpui_component::tooltip::Tooltip;
 use gpui_component::{h_flex, v_flex};
 use okena_views_git::git_header::GitHeader;
+use okena_views_terminal::layout::terminal_indicator::TerminalIndicator;
 use std::sync::Arc;
 
 use crate::views::panels::hook_panel::HookPanel;
@@ -524,14 +525,23 @@ impl ProjectColumn {
 
                         // A minimized terminal has no pane to carry the attention
                         // border, so its chip reports the same two signals.
-                        let (terminal_name, has_bell) = {
-                            let terminals = self.terminals.lock();
-                            let terminal = terminals.get(&terminal_id);
-                            let osc_title = terminal.and_then(|t| t.title());
-                            let bell =
-                                terminal.is_some_and(|t| t.has_bell() || t.has_notification());
-                            (project.terminal_display_name(&terminal_id, osc_title), bell)
-                        };
+                        let terminal = self.terminals.lock().get(&terminal_id).cloned();
+                        let terminal_name = project.terminal_display_name(
+                            &terminal_id,
+                            terminal.as_ref().and_then(|t| t.title()),
+                        );
+                        let pane = project
+                            .layout
+                            .as_ref()
+                            .and_then(|layout| layout.get_at_path(&layout_path));
+                        let indicator = TerminalIndicator::new(
+                            self.workspace.read(cx),
+                            pane,
+                            terminal.as_deref(),
+                            false,
+                            project.hook_terminals.contains_key(&terminal_id),
+                            &t,
+                        );
 
                         div()
                             .id(ElementId::Name(format!("minimized-{}", terminal_id).into()))
@@ -545,20 +555,7 @@ impl ProjectColumn {
                             .items_center()
                             .gap(px(4.0))
                             .text_size(ui_text_sm(cx))
-                            .child(
-                                svg()
-                                    .path(if has_bell {
-                                        "icons/bell.svg"
-                                    } else {
-                                        "icons/terminal-minimized.svg"
-                                    })
-                                    .size(px(10.0))
-                                    .text_color(if has_bell {
-                                        rgb(t.border_bell)
-                                    } else {
-                                        rgb(t.text_muted)
-                                    }),
-                            )
+                            .child(indicator.icon(px(12.0)))
                             .child(div().text_color(rgb(t.text_primary)).child(terminal_name))
                             .on_click(move |_, _window, cx| {
                                 workspace.update(cx, |ws, cx| {
@@ -1186,37 +1183,26 @@ impl ProjectColumn {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let t = theme(cx);
-        let (label, has_bell, agent_status, is_waiting) = {
-            let guard = self.terminals.lock();
-            let terminal = guard.get(terminal_id);
-            let title = terminal.and_then(|term| term.title());
-            (
-                project.terminal_display_name(terminal_id, title),
-                terminal.is_some_and(|term| term.has_bell() || term.has_notification()),
-                terminal.and_then(|term| term.agent_status()),
-                terminal.is_some_and(|term| term.is_waiting_for_input()),
-            )
-        };
-        let is_hook = project.hook_terminals.contains_key(terminal_id);
-        let (icon, color) = okena_views_terminal::layout::layout_container::terminal_status_icon(
-            has_bell,
-            agent_status.as_ref(),
-            is_hook,
-            is_waiting,
+        let terminal = self.terminals.lock().get(terminal_id).cloned();
+        let label =
+            project.terminal_display_name(terminal_id, terminal.as_ref().and_then(|t| t.title()));
+        let pane = project
+            .layout
+            .as_ref()
+            .and_then(|layout| layout.get_at_path(&layout.find_terminal_path(terminal_id)?));
+        let indicator = TerminalIndicator::new(
+            self.workspace.read(cx),
+            pane,
+            terminal.as_deref(),
             true,
+            project.hook_terminals.contains_key(terminal_id),
             &t,
         );
         h_flex()
             .min_w_0()
             .gap(px(4.0))
             .overflow_hidden()
-            .child(
-                svg()
-                    .path(icon)
-                    .size(px(12.0))
-                    .flex_shrink_0()
-                    .text_color(rgb(color)),
-            )
+            .child(indicator.icon(px(12.0)))
             .child(
                 div()
                     .min_w_0()

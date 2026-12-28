@@ -51,6 +51,7 @@ pub struct RemoteSyncOutcome {
     pub focus_targets: Vec<RemoteFocusTarget>,
     /// Sidebar preferences were removed for a deleted project or removed connection.
     pub sidebar_tree_changed: bool,
+    pub recovery_changed: bool,
 }
 
 /// The agent status each snapshot reports, keyed by the **client-side**
@@ -374,7 +375,18 @@ pub fn apply_remote_snapshot(
 
     // The restored sidebar can reference projects that were never materialized in
     // this process. Only a successful snapshot for their connection proves absence.
-    let mut outcome = RemoteSyncOutcome::default();
+    let recovery = snapshots
+        .iter()
+        .filter_map(|snap| {
+            let sessions = snap.state.as_ref()?.agent_recovery.as_ref()?;
+            Some((snap.config.id.clone(), sessions.clone()))
+        })
+        .collect();
+    let mut outcome = RemoteSyncOutcome {
+        recovery_changed: remote_sync.agent_recovery != recovery,
+        ..Default::default()
+    };
+    remote_sync.agent_recovery = recovery;
     for window in std::iter::once(&mut data.main_window).chain(&mut data.extra_windows) {
         outcome.sidebar_tree_changed |= window.sidebar_tree.retain_projects(|id| {
             remote_connection_id(id).is_none_or(|connection_id| {
@@ -678,6 +690,7 @@ mod tests {
             claude_pr_links: Default::default(),
             live_terminal_ids: Vec::new(),
             terminal_attention: Default::default(),
+            agent_recovery: None,
             status_board: None,
         }
     }
@@ -707,6 +720,47 @@ mod tests {
         };
         apply_remote_snapshot(&mut data, &mut rs, &[snap], WindowId::Main);
         assert!(data.projects[0].status.is_none());
+    }
+
+    #[test]
+    fn agent_recovery_follows_the_owning_connection_and_clears_on_disable() {
+        use crate::remote_sync::AgentRecovery::{Attached, Missing, Unavailable};
+        let mut data = empty_data();
+        let mut rs = RemoteSyncState::new();
+        let snap = |id: &str, sessions| {
+            let mut state = state_with(
+                vec![api_project("a", Some(terminal("t")))],
+                vec!["a".into()],
+                vec![],
+            );
+            state.agent_recovery = sessions;
+            RemoteSnapshot {
+                config: config(id),
+                state: Some(state),
+            }
+        };
+        let attachment = okena_core::api::ApiAgentAttachment {
+            agent: "codex".into(),
+            session_id: "12345678-9abc-4def-8901-234567890abc".into(),
+        };
+        let snapshots = [
+            snap("c1", Some([("t".into(), attachment.clone())].into())),
+            snap("c2", Some(HashMap::new())),
+        ];
+        assert!(
+            apply_remote_snapshot(&mut data, &mut rs, &snapshots, WindowId::Main).recovery_changed
+        );
+        assert_eq!(rs.agent_recovery("remote:c1:t"), Attached(&attachment));
+        assert_eq!(rs.agent_recovery("remote:c2:t"), Missing);
+        assert!(
+            !apply_remote_snapshot(&mut data, &mut rs, &snapshots, WindowId::Main).recovery_changed
+        );
+        assert!(
+            apply_remote_snapshot(&mut data, &mut rs, &[snap("c1", None)], WindowId::Main)
+                .recovery_changed
+        );
+        assert_eq!(rs.agent_recovery("remote:c1:t"), Unavailable);
+        assert_eq!(rs.agent_recovery("remote:c2:t"), Unavailable);
     }
 
     #[test]

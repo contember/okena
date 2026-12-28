@@ -86,6 +86,10 @@ pub struct StateResponse {
     /// new events by a timestamp that moved, never by comparing clocks.
     #[serde(default, skip_serializing_if = "std::collections::HashMap::is_empty")]
     pub terminal_attention: std::collections::HashMap<String, ApiTerminalAttention>,
+    /// Attachments by terminal, only when this daemon has auto-resume enabled.
+    /// An empty map means no conversations captured. Older peers omit this field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_recovery: Option<std::collections::HashMap<String, ApiAgentAttachment>>,
     /// The daemon's status board: the columns every `ApiProject::status` in
     /// this snapshot refers to. A status id means nothing without the board
     /// of the daemon that set it, so it travels with the projects. `None`
@@ -93,6 +97,13 @@ pub struct StateResponse {
     /// own columns.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub status_board: Option<ApiStatusBoard>,
+}
+
+/// Only the identity needed for the indicator, never a transcript path.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApiAgentAttachment {
+    pub agent: String,
+    pub session_id: String,
 }
 
 /// A daemon's status board as its settings hold it (`status_board` in its
@@ -2021,6 +2032,7 @@ mod tests {
             claude_pr_links: Default::default(),
             live_terminal_ids: Vec::new(),
             terminal_attention: Default::default(),
+            agent_recovery: None,
             status_board: None,
         };
         let json = serde_json::to_string(&resp).unwrap();

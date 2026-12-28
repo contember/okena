@@ -10,6 +10,7 @@ use okena_ui::rename_state::is_renaming;
 use okena_ui::theme::theme;
 use okena_ui::tokens::ui_text_sm;
 use okena_views_terminal::actions::{MinimizeTerminal, ToggleFullscreen};
+use okena_views_terminal::layout::terminal_indicator::TerminalIndicator;
 
 use crate::drag::{FolderDrag, ProjectDrag, ProjectDragView, WorktreeDrag, WorktreeDragView};
 use crate::item_widgets::*;
@@ -603,17 +604,23 @@ impl Sidebar {
         let project = ws.project(&project_id);
         let layout = project.and_then(|project| project.layout.as_ref());
         let pane_path = layout.and_then(|layout| layout.find_terminal_path(&terminal_id));
-        let is_start_page = layout
+        let pane = layout
             .zip(pane_path.as_deref())
-            .and_then(|(layout, path)| layout.get_at_path(path))
-            .is_some_and(|pane| pane.start_page().is_some());
-
-        let (terminal_name, has_bell, is_waiting, idle_label) = if is_start_page {
-            ("Start Page".to_owned(), false, false, None)
+            .and_then(|(layout, path)| layout.get_at_path(path));
+        let is_start_page = pane.is_some_and(|pane| pane.start_page().is_some());
+        let terminal = self.terminals.lock().get(terminal_id.as_str()).cloned();
+        let indicator = TerminalIndicator::new(
+            ws,
+            pane,
+            terminal.as_deref(),
+            !is_minimized && !is_inactive_tab,
+            project.is_some_and(|p| p.hook_terminals.contains_key(&terminal_id)),
+            &t,
+        );
+        let (terminal_name, idle_label) = if is_start_page {
+            ("Start Page".to_owned(), None)
         } else {
-            // User-set name > non-prompt OSC title > directory fallback.
-            let terminals = self.terminals.lock();
-            let terminal = terminals.get(terminal_id.as_str());
+            let terminal = terminal.as_ref();
             let osc_title = terminal.and_then(|t| t.title());
             let name = if let Some(custom_name) = terminal_names.get(terminal_id.as_str()) {
                 custom_name.clone()
@@ -622,12 +629,11 @@ impl Sidebar {
             } else {
                 "Terminal".to_string()
             };
-            let bell = terminal.is_some_and(|t| t.has_bell());
             let waiting = terminal.is_some_and(|t| t.is_waiting_for_input());
             let idle = terminal
                 .filter(|_| waiting)
                 .map(|t| t.idle_duration_display());
-            (name, bell, waiting, idle)
+            (name, idle)
         };
 
         let is_renaming = !is_start_page
@@ -681,34 +687,13 @@ impl Sidebar {
                 }
             }))
             .child(
-                // Terminal icon - different for minimized and bell state
                 div()
                     .flex_shrink_0()
-                    .w(px(14.0))
-                    .h(px(14.0))
+                    .size(px(14.0))
                     .flex()
                     .items_center()
                     .justify_center()
-                    .child(
-                        svg()
-                            .path(if has_bell {
-                                "icons/bell.svg"
-                            } else if is_minimized {
-                                "icons/terminal-minimized.svg"
-                            } else {
-                                "icons/terminal.svg"
-                            })
-                            .size(px(12.0))
-                            .text_color(if has_bell {
-                                rgb(t.border_bell)
-                            } else if is_waiting {
-                                rgb(t.border_idle)
-                            } else if is_minimized || is_inactive_tab {
-                                rgb(t.text_muted)
-                            } else {
-                                rgb(t.success)
-                            }),
-                    ),
+                    .child(indicator.icon(px(12.0))),
             )
             .child(
                 // Terminal name (or input if renaming)

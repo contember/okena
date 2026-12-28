@@ -6,6 +6,7 @@ pub(super) mod shell_selector;
 mod tests;
 
 use super::header_actions::{TabActionContext, render_action_buttons};
+use super::terminal_indicator::TerminalIndicator;
 use crate::ActionDispatch;
 use crate::actions::Cancel;
 use crate::layout::layout_container::{LayoutContainer, is_renaming, rename_input};
@@ -14,7 +15,6 @@ use crate::simple_input::SimpleInput;
 use crate::terminal_view_settings;
 use gpui::prelude::*;
 use gpui::*;
-use gpui_component::tooltip::Tooltip;
 use gpui_component::{h_flex, v_flex};
 use okena_files::theme::theme;
 use okena_terminal::terminal::TerminalProgressState;
@@ -255,48 +255,23 @@ impl<D: ActionDispatch + Send + Sync> LayoutContainer<D> {
             };
             let pane_id = terminal_id.clone().or_else(|| start_page.map(|page| page.id.clone()));
 
-            let (is_waiting, idle_label, progress, agent_status, has_bell) =
-                terminal_id.as_ref().map_or((false, None, None, None, false), |tid| {
-                    let guard = terminals.lock();
-                    guard.get(tid).map_or((false, None, None, None, false), |t| {
-                        let progress = t.progress();
-                        let agent_status = t.agent_status();
-                        let bell = t.has_bell() || t.has_notification();
-                        if t.is_waiting_for_input() {
-                            (true, Some(t.idle_duration_display()), progress, agent_status, bell)
-                        } else {
-                            (false, None, progress, agent_status, bell)
-                        }
-                    })
-                });
-
-            // Agent lifecycle (if the pane is running an agent that reports via
-            // OSC 9001) takes precedence over the generic idle/hook coloring,
-            // and its free-form text shows in the tab tooltip.
-            let agent_tooltip: Option<String> = agent_status.as_ref().map(|a| {
-                let life = a.lifecycle.label();
-                // The text is agent-supplied and only byte-bounded, so flatten
-                // and clip it — the tooltip is the one surface with no ellipsis.
-                match a
-                    .custom
-                    .as_deref()
-                    .map(okena_core::agent_status::display_snippet)
-                    .filter(|c| !c.is_empty())
-                {
-                    Some(c) => format!("{life} · {c}"),
-                    None => format!("agent {life}"),
-                }
-            });
-
+            let terminal = terminal_id.as_ref().and_then(|id| terminals.lock().get(id).cloned());
+            let idle_label = terminal.as_ref().filter(|t| t.is_waiting_for_input())
+                .map(|t| t.idle_duration_display());
+            let progress = terminal.as_ref().and_then(|t| t.progress());
             let is_hook = terminal_id.as_ref().is_some_and(|tid| {
                 project_for_names.as_ref().is_some_and(|p| p.hook_terminals.contains_key(tid))
             });
+            let indicator = TerminalIndicator::new(
+                workspace_reader, Some(child), terminal.as_deref(), is_active, is_hook, &t,
+            );
+            let tooltip = indicator.clone();
 
             let tab_label = if start_page.is_some() {
                 "Start Page".to_owned()
             } else if let Some(ref tid) = terminal_id {
                 if let Some(ref p) = project_for_names {
-                    let osc_title = terminals.lock().get(tid).and_then(|t| t.title());
+                    let osc_title = terminal.as_ref().and_then(|t| t.title());
                     p.terminal_display_name(tid, osc_title)
                 } else {
                     format!("Tab {}", i + 1)
@@ -320,8 +295,8 @@ impl<D: ActionDispatch + Send + Sync> LayoutContainer<D> {
                 .id(ElementId::Name(format!("tab-{}-{:?}", i, layout_path).into()))
                 .debug_selector(|| format!("hover-source-{i}"))
                 .cursor_pointer()
-                .when_some(agent_tooltip.clone(), |d, text| {
-                    d.tooltip(move |window, cx| Tooltip::new(text.clone()).build(window, cx))
+                .when(indicator.note().is_some(), |d| {
+                    d.tooltip(move |window, cx| tooltip.tooltip(window, cx))
                 })
                 .relative()
                 .flex_shrink_0()
@@ -391,20 +366,12 @@ impl<D: ActionDispatch + Send + Sync> LayoutContainer<D> {
                             }))
                             .into_any_element()
                     } else {
-                        let (icon_path, icon_color) = crate::layout::layout_container::terminal_status_icon(
-                            has_bell,
-                            agent_status.as_ref(),
-                            is_hook,
-                            is_waiting,
-                            is_active,
-                            &t,
-                        );
-                        let icon_color = rgb(icon_color);
+                        let note = indicator.note();
                         h_flex()
                             .min_w_0()
                             .gap(px(6.0))
                             .overflow_hidden()
-                            .child(svg().path(icon_path).size(px(12.0)).flex_shrink_0().text_color(icon_color))
+                            .child(indicator.icon(px(12.0)))
                             // `min_w_0` lets the title shrink below its text width, so
                             // a long title ends in "…" instead of being cut by the tab.
                             .child(
@@ -414,7 +381,7 @@ impl<D: ActionDispatch + Send + Sync> LayoutContainer<D> {
                                     .child(truncated_text(
                                         "tab-title",
                                         tab_label.clone(),
-                                        agent_tooltip.map(SharedString::from),
+                                        note,
                                     )),
                             )
                             .children(idle_label.as_ref().map(|d| {

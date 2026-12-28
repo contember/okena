@@ -29,9 +29,12 @@ shown verbatim.
 
 ## What you see
 
-- **Tab** — the pane's icon is recolored by lifecycle (blocked = red, error =
-  terminal red, working = yellow, done = green, idle = muted). Hovering the tab shows the agent's
-  free-form status text.
+- **Tab, sidebar row and terminal headers** — the pane's icon names the agent
+  (Claude Code, Codex or a generic one) and is colored by lifecycle (blocked =
+  red, error = terminal red, working = yellow, done = green, idle = muted).
+  Hovering it shows the agent, its free-form status text and its saved session.
+  An orange broken link means there is no session to resume, see
+  [Session resume](#session-resume).
 - **Sidebar → AGENTS** — a flat, cross-project list of every pane currently
   reporting a status, sorted by attention (blocked → error → done → working →
   idle), then by project, then by terminal. The title is not a sort key, so
@@ -94,7 +97,7 @@ label you sort projects and worktrees by — the [status board](status-board.md)
 |-------|---------|
 | `lifecycle` | One of `working`, `blocked`, `done`, `idle`, `error`. Drives color / sort / notifications. A client deserializes a value from a newer daemon as `unknown` (muted, never notifies). |
 | `custom` | Optional free-form text, e.g. `"running tests 3/5"`. Shown in the tab tooltip and the AGENTS row, flattened to one line and clipped. |
-| `labels` | Optional flat `{ "key": "value" }` map of extras. Carried on the wire; no UI renders them yet. The three reserved session keys are stripped out before this map is built. Raw terminal output can still contain the original OSC sequence. |
+| `labels` | Optional flat `{ "key": "value" }` map of extras. The desktop uses `app` to identify a program. The three reserved session keys are stripped out before this map is built. Raw terminal output can still contain the original OSC sequence. |
 
 ## The Program Status Protocol (OSC 7501)
 
@@ -157,6 +160,10 @@ ESC ] 9001 ; st=<state> [ ; tid=<terminal-id> ] [ ; msg=<base64> ] [ ; lbl=<base
   are present, Okena captures them into the pane's *agent session* — a sticky
   record (it survives, and is captured on, `st=clear`) that is the basis for
   resuming the session. All other keys are free-form.
+
+  For the desktop indicator, a recognized Codex or Claude harness name also
+  supplies the same `app` label as OSC 7501. Other valid harness names map to
+  a generic agent icon. An `app` label the sender set itself is kept.
 
   The reserved keys are read from the raw label map and then **removed** from
   it, so they never reach `labels` on the wire. They are also the only part of
@@ -244,6 +251,24 @@ status.
 > the device it names is gone.
 
 ## Session resume
+
+With **Auto-Resume Agent Sessions** enabled, the local desktop shows the
+last saved conversation ID in the terminal icon tooltip. An orange broken link
+means a recognized Codex or Claude Code pane has no matching saved ID.
+A fresh Codex reports its ID only with the first prompt, so the link appears
+only while the agent reports a status other than `idle`, or after this desktop
+sent Enter to a directly launched agent. Any Enter counts, also one in a startup
+dialog, and it is forgotten when the desktop restarts.
+Check the hook and resume the conversation to capture it. The icon cannot
+verify that a hook is installed or that a saved ID is still current.
+A direct launch or a program status report identifies the agent. A saved
+conversation alone does not establish which process is running.
+An agent running over SSH or in a container can keep the broken link: its hook
+cannot reach Okena, so there is nothing Okena could resume. A saved ID does not
+promise a resume either: a direct launch with extra options is restored as it
+was configured.
+Local state snapshots include the agent name and ID while recovery is on.
+They omit transcript paths. Non-local snapshots omit the recovery map.
 
 The reserved `agent` + `session_id` (+ optional `transcript_path`) labels let
 Okena remember which AI session a pane is running and bring it back after a
@@ -503,8 +528,8 @@ okena agent show <terminal>
 ```
 
 The JSON response contains `session`, `resumable`, `auto_resume`, and `attached`.
-Any authenticated client may call it, paired remote devices included; the state
-snapshot itself carries no session identity.
+Any authenticated client may call it, including paired remote devices.
+Only local state snapshots can include the auto-resume attachment map.
 `attached` means a terminal model is attached to the daemon; it is not proof
 that an agent is currently running. A remembered identity means the last
 reported conversation, including an agent that subsequently exited.
