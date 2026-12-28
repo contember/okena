@@ -271,6 +271,10 @@ impl RemoteConnectDialog {
                         let pair_body = serde_json::json!({ "code": code });
                         client
                             .post(format!("{}/v1/pair", base_url))
+                            .header(
+                                okena_core::client_label::CLIENT_HEADER,
+                                okena_remote_client::desktop_client_header(),
+                            )
                             .json(&pair_body)
                             .timeout(std::time::Duration::from_secs(10))
                             .send()

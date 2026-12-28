@@ -27,10 +27,26 @@ function authHeaders(): Record<string, string> {
   return { Authorization: `Bearer ${token}` };
 }
 
+/** System name for the device list. Browsers freeze the version they report. */
+function osName(userAgent: string): string {
+  const systems: [RegExp, string][] = [
+    [/Android/, "Android"],
+    [/iPhone|iPad/, "iOS"],
+    [/Windows/, "Windows"],
+    [/Mac OS X/, "macOS"],
+    [/CrOS/, "ChromeOS"],
+    [/Linux/, "Linux"],
+  ];
+  return systems.find(([pattern]) => pattern.test(userAgent))?.[1] ?? "";
+}
+
 export async function pair(code: string): Promise<PairResponse> {
   const res = await fetch(`${baseUrl()}/v1/pair`, {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
+    headers: {
+      "Content-Type": "application/json",
+      "X-Okena-Client": `web; ${osName(navigator.userAgent)}`,
+    },
     body: JSON.stringify({ code }),
   });
   if (!res.ok) {

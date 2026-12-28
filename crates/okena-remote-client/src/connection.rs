@@ -170,7 +170,7 @@ impl RemoteConnection {
     }
 
     pub fn pair(&mut self, code: &str) {
-        self.client.pair(code);
+        self.client.pair(code, crate::desktop_client_header());
     }
 
     pub fn disconnect(&mut self) {

@@ -560,7 +560,7 @@ mod tests {
     fn paired_token(store: &AuthStore) -> String {
         let code = store.generate_fresh_code();
         store
-            .try_pair(&code, IpAddr::V4(std::net::Ipv4Addr::LOCALHOST))
+            .try_pair(&code, IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), None)
             .expect("pairing succeeds")
     }
 
@@ -1310,6 +1310,54 @@ mod tests {
         assert!(restarted.revoke_token(&listed[0].id));
         assert!(!restarted.validate_token(&phone));
         assert!(restarted.validate_token(&token));
+    }
+
+    /// Pair over HTTP with the given client header; the new device's name.
+    async fn name_after_pairing(client: Option<&[u8]>) -> Option<String> {
+        let store = Arc::new(AuthStore::with_secret(vec![7u8; 32]));
+        let mut router = test_router(store.clone());
+        let mut builder = axum::http::Request::builder()
+            .method("POST")
+            .uri("/v1/pair")
+            .header("content-type", "application/json");
+        if let Some(client) = client {
+            builder = builder.header("x-okena-client", client);
+        }
+        let body = serde_json::json!({ "code": store.generate_fresh_code() }).to_string();
+        let mut req = builder.body(Body::from(body)).expect("build request");
+        req.extensions_mut().insert(OFF_HOST);
+        req.extensions_mut()
+            .insert(axum::extract::ConnectInfo(SocketAddr::from((
+                [192, 168, 1, 50],
+                19100,
+            ))));
+
+        let response = router.call(req).await.expect("the router is infallible");
+
+        assert_eq!(response.status(), StatusCode::OK);
+        let devices = store.list_tokens();
+        assert_eq!(devices.len(), 1);
+        devices[0].name.clone()
+    }
+
+    #[tokio::test]
+    async fn pairing_stores_what_the_client_says_it_is() {
+        assert_eq!(
+            name_after_pairing(Some(b"mobile; Android 15"))
+                .await
+                .as_deref(),
+            Some("Mobile · Android 15")
+        );
+    }
+
+    #[tokio::test]
+    async fn pairing_never_depends_on_the_client_header() {
+        assert_eq!(name_after_pairing(None).await, None);
+        assert_eq!(name_after_pairing(Some(b"")).await, None);
+        assert_eq!(name_after_pairing(Some(b"mobile; \xff\xfe")).await, None);
+        let long = format!("mobile; {}", "x".repeat(4000));
+        let name = name_after_pairing(Some(long.as_bytes())).await;
+        assert!(name.is_some_and(|name| name.chars().count() < 60));
     }
 
     /// A desktop token used from another host must not stay out of sight.

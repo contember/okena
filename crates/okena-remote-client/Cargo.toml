@@ -20,6 +20,7 @@ anyhow = "1.0"
 log = "0.4"
 uuid = { version = "1.10", features = ["v4"] }
 parking_lot = "0.12"
+sysinfo = "0.33"
 
 [dev-dependencies]
 gpui = { workspace = true, features = ["test-support"] }

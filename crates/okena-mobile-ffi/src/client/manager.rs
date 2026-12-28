@@ -5,6 +5,7 @@ use okena_core::api::{
     ActionRequest, ApiFullscreen, ApiLayoutNode, ApiTerminalAttention, ApiUsage, ApiUsageProvider,
     StateResponse,
 };
+use okena_core::client_label::{ClientKind, client_header};
 use okena_transport::client::connection::try_refresh_token;
 use okena_transport::client::{
     ConnectionEvent, ConnectionStatus, RemoteClient, RemoteConnectionConfig, StateSyncPolicy,
@@ -784,10 +785,12 @@ impl ConnectionManager {
     }
 
     /// Pair with the remote server using a pairing code.
-    pub fn pair(&self, conn_id: &str, code: &str) {
+    pub fn pair(&self, conn_id: &str, code: &str, os: &str) {
         let connections = self.connections.read();
         if let Some(conn) = connections.get(conn_id) {
-            conn.client.write().pair(code);
+            conn.client
+                .write()
+                .pair(code, client_header(ClientKind::Mobile, os));
         }
     }
 
@@ -1672,6 +1675,34 @@ mod tests {
             );
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
+    }
+
+    #[test]
+    fn pairing_says_what_the_phone_is_outside_the_body() {
+        ConnectionManager::init();
+        let mgr = ConnectionManager::get();
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = serve_once(listener, refresh_response());
+        let conn_id = mgr.add_connection("127.0.0.1", port, None, None, false, None);
+
+        mgr.pair(&conn_id, "K7M2-9QFP", "Android 15\n");
+
+        let head = server.join().unwrap().to_ascii_lowercase();
+        assert!(head.starts_with("post /v1/pair "), "{head}");
+        assert!(
+            head.contains("x-okena-client: mobile; android 15\r\n"),
+            "{head}"
+        );
+        // Servers up to 0.48.2 refuse a body with anything but the code.
+        let body = r#"{"code":"k7m2-9qfp"}"#;
+        assert!(
+            head.contains(&format!("content-length: {}", body.len())),
+            "{head}"
+        );
+        wait_until("the token", || mgr.get_token(&conn_id).is_some());
+
+        mgr.remove_connection(&conn_id);
     }
 
     #[test]

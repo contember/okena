@@ -19,6 +19,7 @@ use crossterm::{
     terminal::{self, ClearType, EnterAlternateScreen, LeaveAlternateScreen},
 };
 use okena_core::api::{ApiLayoutNode, ApiProject, StateResponse};
+use okena_core::client_label::{ClientKind, client_header};
 use okena_terminal::input::{KeyEncodeOptions, KeyEvent, KeyModifiers, key_to_bytes};
 use okena_terminal::terminal::{Terminal, TerminalSize, TerminalTransport};
 use okena_transport::client::{
@@ -436,7 +437,7 @@ async fn wait_for_initial_state(
                     );
                 };
                 if !pair_sent {
-                    client.pair(code);
+                    client.pair(code, client_header(ClientKind::Terminal, ""));
                     pair_sent = true;
                 }
             }
