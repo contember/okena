@@ -269,52 +269,66 @@ pub fn is_ancestor(repo_path: &Path, ancestor: &str, descendant: &str) -> GitRes
 
 /// The commit the local `branch` is on.
 pub fn local_branch_tip(repo_path: &Path, branch: &str) -> GitResult<String> {
-    ref_tip(repo_path, &format!("refs/heads/{branch}"))
-}
-
-fn ref_tip(repo_path: &Path, full_ref: &str) -> GitResult<String> {
+    crate::validate_git_ref(branch)?;
     let p = path_str(repo_path)?;
+    let full_ref = format!("refs/heads/{branch}");
     let output =
-        safe_output(command("git").args(["-C", p, "rev-parse", "--verify", "--quiet", full_ref]))?;
+        safe_output(command("git").args(["-C", p, "rev-parse", "--verify", "--quiet", &full_ref]))?;
     let tip = String::from_utf8_lossy(&output.stdout).trim().to_string();
     require_success(output).map(|()| tip)
 }
 
-/// Fetch `branch` from origin and return the commit it is on there, or `None`
-/// when there is no such branch or no origin.
-pub fn fetch_remote_branch_tip(repo_path: &Path, branch: &str) -> GitResult<Option<String>> {
+/// Ask origin which commit `branch` is on, or `None` when there is no such
+/// branch or no origin. The commit may be missing in this repository.
+pub fn remote_branch_tip(repo_path: &Path, branch: &str) -> GitResult<Option<String>> {
     crate::validate_git_ref(branch)?;
     let p = path_str(repo_path)?;
-    let tracking = format!("refs/remotes/origin/{branch}");
-    let refspec = format!("+refs/heads/{branch}:{tracking}");
-    // `LC_ALL=C`: git translates the messages matched below.
-    let output = safe_output(network_command().env("LC_ALL", "C").args([
-        "-C",
-        p,
-        "fetch",
-        "--no-tags",
-        "origin",
-        &refspec,
-    ]))?;
-    match require_success(output) {
-        Ok(()) => ref_tip(repo_path, &tracking).map(Some),
-        Err(GitError::GitExitError { stderr, .. })
-            if stderr.contains("couldn't find remote ref")
-                || stderr.contains("'origin' does not appear to be a git repository") =>
-        {
-            Ok(None)
+    // The push URL, where `delete_remote_branch` deletes; it may be a fork.
+    let url = safe_output(
+        command("git")
+            .env("LC_ALL", "C")
+            .args(["-C", p, "remote", "get-url", "--push", "origin"]),
+    )?;
+    let push_url = String::from_utf8_lossy(&url.stdout).trim().to_string();
+    match require_success(url) {
+        Err(GitError::GitExitError { stderr, .. }) if stderr.contains("No such remote") => {
+            return Ok(None);
         }
-        Err(error) => Err(error),
+        result => result?,
     }
+
+    let full_ref = format!("refs/heads/{branch}");
+    let output =
+        safe_output(network_command().args(["-C", p, "ls-remote", "--", &push_url, &full_ref]))?;
+    let listing = String::from_utf8_lossy(&output.stdout).into_owned();
+    require_success(output)?;
+    Ok(listing
+        .lines()
+        .filter_map(|line| line.split_once('\t'))
+        .find(|(_, name)| *name == full_ref)
+        .map(|(tip, _)| tip.to_string()))
 }
 
-/// Delete `branch` on origin, only while it is still on `expected_tip`.
+/// Whether `descendant` lacks a merge commit that `tip` contains.
+pub fn has_merge_commits_outside(repo_path: &Path, tip: &str, descendant: &str) -> GitResult<bool> {
+    crate::validate_git_ref(tip)?;
+    crate::validate_git_ref(descendant)?;
+    let p = path_str(repo_path)?;
+    let range = format!("{descendant}..{tip}");
+    let output =
+        safe_output(command("git").args(["-C", p, "rev-list", "--merges", "-n1", &range, "--"]))?;
+    let found = !output.stdout.is_empty();
+    require_success(output).map(|()| found)
+}
+
+/// Delete `branch` on origin, only while it is still on `expected_tip`; git
+/// says "stale info" when it is not.
 pub fn delete_remote_branch(repo_path: &Path, branch: &str, expected_tip: &str) -> GitResult<()> {
     crate::validate_git_ref(branch)?;
     let p = path_str(repo_path)?;
     let full_ref = format!("refs/heads/{branch}");
     let lease = format!("--force-with-lease={full_ref}:{expected_tip}");
-    let output = safe_output(network_command().args([
+    let output = safe_output(network_command().env("LC_ALL", "C").args([
         "-C", p, "push", &lease, "origin", "--delete", "--", &full_ref,
     ]))?;
     require_success(output)

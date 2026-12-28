@@ -645,25 +645,37 @@ fn delete_merged_remote_branch(
     branch: &MergedBranch,
 ) -> Result<(), String> {
     let name = &branch.name;
-    let Some(tip) = okena_git::fetch_remote_branch_tip(repo, name)
-        .map_err(|e| format!("kept, could not fetch origin/{name} to check it: {e}"))?
+    let Some(tip) = okena_git::remote_branch_tip(repo, name)
+        .map_err(|e| format!("kept, could not check origin/{name}: {e}"))?
     else {
         return Ok(());
     };
+    // An error means the commit was never fetched, so it was not merged either.
+    let contains_tip = |merged| okena_git::is_ancestor(repo, &tip, merged).unwrap_or(false);
     // A hook may have pushed the rebased branch, which only HEAD contains.
-    let mut merged = false;
-    for merged_tip in [branch.tip_before_rebase.as_str(), "HEAD"] {
-        merged = merged
-            || okena_git::is_ancestor(repo, &tip, merged_tip).map_err(|e| {
-                format!("kept, could not tell whether origin/{name} is merged: {e}")
-            })?;
+    if !contains_tip("HEAD") {
+        if !contains_tip(&branch.tip_before_rebase) {
+            return Err(format!(
+                "kept, origin/{name} has commits that were not merged"
+            ));
+        }
+        // The rebase drops merge commits, with any change made in them.
+        if okena_git::has_merge_commits_outside(repo, &tip, "HEAD")
+            .map_err(|e| format!("kept, could not check origin/{name}: {e}"))?
+        {
+            return Err(format!(
+                "kept, origin/{name} has a merge commit that the rebase left out"
+            ));
+        }
     }
-    if !merged {
-        return Err(format!(
-            "kept, origin/{name} has commits that were not merged"
-        ));
-    }
-    okena_git::delete_remote_branch(repo, name, &tip).map_err(|e| format!("kept, {e}"))
+    okena_git::delete_remote_branch(repo, name, &tip).map_err(|e| {
+        let error = e.to_string();
+        if error.contains("stale info") {
+            format!("origin/{name} changed during the close, so it was not deleted")
+        } else {
+            format!("kept, {error}")
+        }
+    })
 }
 
 /// `error` of a close that was refused after its merge phase, from where nothing
@@ -2622,7 +2634,7 @@ mod merge_pipeline_tests {
         }
     }
 
-    /// Fetching the remote branch fails without an `origin`. Reporting that
+    /// Without an `origin` there is no remote branch to delete. Reporting that
     /// would put a warning on every close in a repository that has no remote.
     #[test]
     fn a_repository_without_a_remote_reports_a_clean_branch_cleanup() {
@@ -2894,40 +2906,95 @@ mod merge_pipeline_tests {
     fn a_remote_branch_that_moved_after_the_check_is_not_deleted() {
         let fixture = TestRepo::new();
         let (main_repo, _worktree, origin) = pushed_feature_behind_main(&fixture);
-        let checked = okena_git::fetch_remote_branch_tip(&main_repo, "feature")
+        let checked = okena_git::remote_branch_tip(&main_repo, "feature")
             .unwrap()
             .expect("feature is on origin");
         let theirs = colleague_pushes_to_feature(&fixture, &origin);
 
-        assert!(okena_git::delete_remote_branch(&main_repo, "feature", &checked).is_err());
+        let error = okena_git::delete_remote_branch(&main_repo, "feature", &checked)
+            .expect_err("the lease must hold")
+            .to_string();
+        assert!(error.contains("stale info"), "{error}");
         assert_eq!(rev_parse(&origin, "feature"), theirs);
     }
 
+    /// The close rebases, and a rebase drops merge commits.
     #[test]
-    fn a_remote_branch_that_cannot_be_fetched_survives_the_close_and_says_so() {
+    fn a_change_made_in_a_merge_commit_keeps_the_remote_branch() {
         let fixture = TestRepo::new();
         let (main_repo, worktree, origin) = pushed_feature_behind_main(&fixture);
-        let pushed = rev_parse(&origin, "feature");
+        let path = path_str(&worktree);
+        git(&["-C", path, "merge", "-q", "--no-commit", "main"]);
+        std::fs::write(worktree.join("fix.txt"), "fix\n").unwrap();
+        git(&["-C", path, "add", "fix.txt"]);
+        git(&["-C", path, "commit", "-q", "-m", "merge main with a fix"]);
+        git(&["-C", path, "push", "-q", "origin", "feature"]);
+        let pushed = rev_parse(&worktree, "HEAD");
 
-        // Only the fetch URL breaks; a push would still reach the origin.
+        let error = close_and_delete_feature(&main_repo, &worktree, true, || {})
+            .expect_err("the remote branch must stay");
+
+        assert!(!main_repo.join("fix.txt").exists(), "the rebase dropped it");
+        assert_eq!(rev_parse(&origin, "feature"), pushed);
+        assert!(
+            error.contains("a merge commit that the rebase left out"),
+            "{error}"
+        );
+    }
+
+    /// The branch may exist only on the fork that `origin` pushes to.
+    #[test]
+    fn a_branch_behind_a_separate_push_url_is_deleted_there() {
+        let fixture = TestRepo::new();
+        let (main_repo, worktree, fork) = pushed_feature_behind_main(&fixture);
+        let canonical = fixture.root.join("canonical.git");
+        let main = path_str(&main_repo);
+        git(&["init", "-q", "--bare", path_str(&canonical)]);
+        git(&[
+            "-C",
+            main,
+            "remote",
+            "set-url",
+            "--push",
+            "origin",
+            path_str(&fork),
+        ]);
+        git(&[
+            "-C",
+            main,
+            "remote",
+            "set-url",
+            "origin",
+            path_str(&canonical),
+        ]);
+
+        let _ = close_and_delete_feature(&main_repo, &worktree, false, || {});
+
+        assert!(!local_branches(&fork).contains("feature"));
+    }
+
+    #[test]
+    fn an_unreachable_origin_is_reported_after_the_close() {
+        let fixture = TestRepo::new();
+        let (main_repo, worktree, _origin) = pushed_feature_behind_main(&fixture);
+
         let error = close_and_delete_feature(&main_repo, &worktree, false, || {
-            let main = path_str(&main_repo);
             let gone = fixture.root.join("gone.git");
             git(&[
                 "-C",
-                main,
+                path_str(&main_repo),
                 "remote",
                 "set-url",
-                "--push",
                 "origin",
-                path_str(&origin),
+                path_str(&gone),
             ]);
-            git(&["-C", main, "remote", "set-url", "origin", path_str(&gone)]);
         })
         .expect_err("the remote branch must stay");
 
-        assert_eq!(rev_parse(&origin, "feature"), pushed);
-        assert!(error.contains("remote: kept, could not fetch"), "{error}");
+        assert!(
+            error.contains("remote: kept, could not check origin/feature"),
+            "{error}"
+        );
     }
 
     /// The happy path with the remaining toggles on — the regression control for
