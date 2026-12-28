@@ -1632,6 +1632,10 @@ mod tests {
             let mut buffer = [0_u8; 1024];
             loop {
                 let read = stream.read(&mut buffer).unwrap();
+                assert!(
+                    read > 0,
+                    "the client hung up before its request was complete"
+                );
                 request.extend_from_slice(&buffer[..read]);
                 if let Some(end) = request.windows(4).position(|w| w == b"\r\n\r\n") {
                     let head = String::from_utf8(request[..end].to_vec()).unwrap();

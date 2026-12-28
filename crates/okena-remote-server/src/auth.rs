@@ -514,7 +514,11 @@ impl AuthStore {
         };
         tokens.retain(|token| !inner.unsaved_revocations.contains(&token.id));
         for token in &mut tokens {
-            if let Some(known) = inner.tokens.iter().find(|known| known.id == token.id) {
+            if let Some(known) = inner
+                .tokens
+                .iter()
+                .find(|known| known.id == token.id && known.token_hmac == token.token_hmac)
+            {
                 let last_use = token.last_use.get_mut();
                 last_use.at = last_use.at.max(known.last_use.lock().at);
                 // An older CLI drops both fields when it adds its own token.
@@ -1636,6 +1640,21 @@ mod tests {
             load_tokens_from(&store.tokens_path).unwrap()[0].token_hmac,
             b"new"
         );
+    }
+
+    #[test]
+    fn a_new_credential_under_a_known_id_does_not_inherit_its_mark() {
+        let store = test_store();
+        let desktop = persisted("same-id", SystemTime::now(), true);
+        append_persisted_token(&store.tokens_path, desktop).unwrap();
+        assert!(store.reload_tokens());
+
+        let mut other = persisted("same-id", SystemTime::now(), false);
+        other.token_hmac = "bmV3".to_string();
+        write_persisted_unlocked(&store.tokens_path, &[other]).unwrap();
+        assert!(store.reload_tokens());
+
+        assert_eq!(store.list_tokens().len(), 1);
     }
 
     #[test]
