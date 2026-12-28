@@ -183,9 +183,14 @@ The `before_worktree_remove` hook runs before anything is torn down, on every
 route that deletes a checkout: in a hook terminal for Close Worktree,
 headless for `okena worktree rm` and force-remove (there before the check for
 Compose containers still using the checkout, so the hook can stop them). A
-non-zero exit or a timeout keeps the worktree, its terminals and its row,
-except on force-remove of a checkout Git no longer tracks, where a failure is
-reported and the removal goes on; see [hooks](hooks.md#before_worktree_remove).
+non-zero exit or a timeout keeps the worktree, its terminals and its row; see
+[hooks](hooks.md#before_worktree_remove).
+
+A checkout Git no longer tracks can be deleted only by force-remove, the
+**Delete Folder** button the close dialog shows after the close has failed. A
+hook that uses Git always fails there. The removal is then refused as well, with
+the hook's error, and the button changes to **Delete Anyway**: that second
+confirmation runs the hook again and deletes the folder whatever it returns.
 
 Before deleting the checkout, Okena kills the worktree's terminals and waits up
 to 5 s for their processes to exit. If it cannot confirm that, the worktree is

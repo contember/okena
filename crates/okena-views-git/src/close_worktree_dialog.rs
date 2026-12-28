@@ -88,6 +88,10 @@ pub struct CloseWorktreeDialog {
     /// failure: the fallback deletes the directory outright, and one deliberate
     /// second click is the only confirmation there is.
     pub(super) show_force_remove: bool,
+    /// The fallback was refused because the `before_worktree_remove` hook
+    /// failed. The hook may have been saving work, so deleting past it takes a
+    /// confirmation of its own.
+    pub(super) confirm_past_failed_hook: bool,
 }
 
 impl CloseWorktreeDialog {
@@ -134,6 +138,7 @@ impl CloseWorktreeDialog {
             processing: ProcessingState::Idle,
             is_orphaned: false,
             show_force_remove: false,
+            confirm_past_failed_hook: false,
         };
         dialog.load_close_info(cx);
         dialog

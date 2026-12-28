@@ -62,7 +62,8 @@ use okena_app_core::workspace::actions::execute::{
     spawn_uninitialized_terminals,
 };
 use okena_core::api::{
-    ActionRequest, ApiGitStatus, ApiServiceInfo, ApiWindow, CommandResult, WorktreeLayout,
+    ActionRequest, ApiGitStatus, ApiServiceInfo, ApiWindow, BEFORE_REMOVE_HOOK_FAILED,
+    CommandResult, WorktreeLayout,
 };
 use okena_core::claude_remote::{ApiClaudeStartupDialog, ClaudeTerminalInfo};
 use okena_core::git_poll::{GitPollTrigger, git_poll_trigger_for_action};
@@ -1627,6 +1628,7 @@ where
         plan,
         project_path,
         force,
+        false,
         global_hooks,
         workspace,
         workspace_tick,
@@ -1659,6 +1661,7 @@ async fn run_worktree_removal_plan<Inspect, Remove>(
     plan: WorktreeRemovalPlan,
     project_path: String,
     force: bool,
+    ignore_failed_hook: bool,
     global_hooks: okena_workspace::persistence::HooksConfig,
     workspace: &Arc<Mutex<Workspace>>,
     workspace_tick: &watch::Sender<u64>,
@@ -1699,10 +1702,10 @@ where
     // after the dirty refusal (a refused removal runs nothing) and before the
     // Compose preflight, because stopping the checkout's containers is what
     // the hook is typically for. Headless, so nothing new opens a terminal in
-    // a checkout about to be torn down. On the standard route a failure leaves
-    // everything as it was. Force-remove of an orphaned checkout is the only
-    // way out of a row Git no longer knows, and a hook that runs Git fails
-    // there by construction, so there a failure is only reported.
+    // a checkout about to be torn down. A failure leaves everything as it was.
+    // For an orphaned checkout the user can confirm once more to go on past it:
+    // force-remove is the only way out of a row Git no longer knows, and a hook
+    // that runs Git fails there by construction.
     let hook_plan = plan.clone();
     let hook_globals = global_hooks.clone();
     let hook_monitor_blocking = hook_monitor.clone();
@@ -1713,10 +1716,10 @@ where
         .await
     {
         Ok(result) => result,
-        Err(error) => Err(format!("before_worktree_remove hook task failed: {error}")),
+        Err(error) => Err(format!("{BEFORE_REMOVE_HOOK_FAILED}: {error}")),
     };
     if let Err(error) = hook_result {
-        if plan.is_orphaned() {
+        if plan.is_orphaned() && ignore_failed_hook {
             // The hook monitor already toasts the failure itself.
             log::warn!("force-removing orphaned worktree {project_id} anyway: {error}");
         } else {
@@ -4191,6 +4194,7 @@ pub async fn daemon_command_loop(
                                         plan,
                                         project_path,
                                         force,
+                                        false,
                                         global_hooks,
                                         &workspace,
                                         &workspace_tick,
@@ -4224,7 +4228,10 @@ pub async fn daemon_command_loop(
                     // Same teardown/recovery pipeline as the standard removal;
                     // only the plan differs, because no Git operation can reach
                     // an orphaned checkout.
-                    ActionRequest::ForceRemoveWorktreeProject { project_id } => {
+                    ActionRequest::ForceRemoveWorktreeProject {
+                        project_id,
+                        ignore_failed_hook,
+                    } => {
                         let global_hooks = settings.lock().hooks.clone();
                         let app_settings = settings.lock().clone();
                         let protected = app_settings.process_sweep.protection();
@@ -4269,6 +4276,7 @@ pub async fn daemon_command_loop(
                                         plan,
                                         project_path,
                                         true,
+                                        ignore_failed_hook,
                                         global_hooks,
                                         &workspace,
                                         &workspace_tick,
@@ -8097,6 +8105,7 @@ mod tests {
                     (
                         RemoteCommand::Action(ActionRequest::ForceRemoveWorktreeProject {
                             project_id: "missing".to_string(),
+                            ignore_failed_hook: false,
                         }),
                         "force remove worktree project",
                     ),
@@ -10184,72 +10193,65 @@ mod tests {
         std::fs::remove_dir_all(fixture).expect("remove fixture");
     }
 
-    /// Force-remove is the only way out of an orphaned row, and a hook that
-    /// runs Git fails in such a checkout: its failure must not block it.
+    /// Git cannot use an orphaned checkout, so a hook that runs Git always
+    /// fails there. It may as well have been saving work: only a second
+    /// confirmation goes on past it.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn failing_before_remove_hook_does_not_block_orphaned_force_remove() {
+    async fn orphaned_force_remove_goes_past_a_failed_hook_only_when_confirmed() {
         let (fixture, workspace) = direct_removal_fixture("before-remove-orphan");
-        let marker = fixture.join("hook-ran");
+        let worktree = fixture.join("worktree");
         // Git forgets the checkout; its directory and `.git` pointer remain.
         std::fs::remove_dir_all(fixture.join("main/.git/worktrees/worktree"))
             .expect("drop the worktree's Git metadata");
-        let plan = {
-            let mut ws = workspace.lock();
-            claim_owned_project_operation(&mut ws, "wt1").expect("claim");
-            ws.begin_orphaned_worktree_removal("wt1")
-                .expect("orphaned plan")
-        };
-        assert!(plan.is_orphaned());
-        let project_path = fixture.join("worktree").to_string_lossy().into_owned();
-        let backend: Arc<dyn TerminalBackend> = Arc::new(RenameRecordingBackend {
-            events: Arc::new(Mutex::new(Vec::new())),
-            next_id: std::sync::atomic::AtomicUsize::new(1),
-            fail_after: None,
-        });
-        let terminals: TerminalsRegistry = Arc::new(Mutex::new(HashMap::new()));
-        let service_manager = Arc::new(Mutex::new(ServiceManager::new(
-            backend.clone(),
-            terminals.clone(),
-        )));
-        let (workspace_tick, _) = watch::channel(0u64);
-        let (service_tick, _) = watch::channel(0u64);
-        let deadlines: SoftCloseDeadlines = Default::default();
-        let mut focus_manager = FocusManager::new();
-        // Fails because Git cannot use the checkout; the marker proves it ran
-        // and failed.
+        let mut h = harness();
+        h.workspace = workspace.clone();
         let hook = if cfg!(windows) {
-            r"git rev-parse --git-dir >NUL 2>&1 || (echo ran> ..\hook-ran& exit 7)"
+            "git rev-parse --git-dir >NUL 2>&1 || (echo work-not-saved 1>&2& exit 7)"
         } else {
-            "git rev-parse --git-dir >/dev/null 2>&1 && exit 0; touch ../hook-ran; exit 7"
+            "git rev-parse --git-dir >/dev/null 2>&1 || { echo work-not-saved >&2; exit 7; }"
         };
+        h.settings.lock().hooks = before_remove_hooks(hook.to_string());
 
-        let result = run_worktree_removal_plan(
-            plan,
-            project_path,
-            true,
-            before_remove_hooks(hook.to_string()),
-            &workspace,
-            &workspace_tick,
-            &None,
-            &None,
-            &mut focus_manager,
-            &backend,
-            &terminals,
-            &default_settings(),
-            &service_manager,
-            &service_tick,
-            &deadlines,
-            &tokio::runtime::Handle::current(),
-            |_| Err("reached the preflight".to_string()),
-            |_plan, _force| panic!("physical removal must not run"),
-        )
-        .await;
+        let (bridge_tx, bridge_rx) = bridge_channel();
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let handle = h.spawn_loop(bridge_rx);
+                let force_remove = |ignore_failed_hook| {
+                    request(
+                        &bridge_tx,
+                        RemoteCommand::Action(ActionRequest::ForceRemoveWorktreeProject {
+                            project_id: "wt1".into(),
+                            ignore_failed_hook,
+                        }),
+                        "ForceRemoveWorktreeProject",
+                    )
+                };
 
-        assert!(marker.exists(), "the hook ran and failed");
-        assert!(
-            matches!(result, CommandResult::Err(ref error) if error.contains("reached the preflight")),
-            "the failed hook must not stop force-remove: {result:?}"
-        );
+                let refused = force_remove(false).await;
+                assert!(
+                    matches!(refused, CommandResult::Err(ref error)
+                        if error.contains(BEFORE_REMOVE_HOOK_FAILED)
+                            && error.contains("exit 7")
+                            && error.contains("work-not-saved")
+                            && error.contains("worktree not removed")),
+                    "{refused:?}"
+                );
+                assert!(worktree.join("base.txt").is_file(), "the folder stays");
+                {
+                    let ws = workspace.lock();
+                    assert!(ws.project("wt1").is_some(), "the row stays");
+                    assert!(!ws.is_project_closing("wt1"), "claim released");
+                }
+
+                let confirmed = force_remove(true).await;
+                assert!(matches!(confirmed, CommandResult::Ok(_)), "{confirmed:?}");
+                assert!(!worktree.exists(), "the folder is deleted");
+                assert!(workspace.lock().project("wt1").is_none());
+
+                drop(bridge_tx);
+                handle.await.expect("loop task joins");
+            })
+            .await;
         std::fs::remove_dir_all(fixture).expect("remove fixture");
     }
 

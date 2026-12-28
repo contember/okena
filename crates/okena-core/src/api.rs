@@ -1521,6 +1521,11 @@ pub enum ActionRequest {
     /// confirmation, and only after the standard close has already failed.
     ForceRemoveWorktreeProject {
         project_id: String,
+        /// Delete the checkout even when its `before_worktree_remove` hook fails.
+        /// Set it only on a second confirmation, given after a removal was
+        /// refused with [`BEFORE_REMOVE_HOOK_FAILED`].
+        #[serde(default)]
+        ignore_failed_hook: bool,
     },
     CloseWorktree {
         project_id: String,
@@ -1707,6 +1712,10 @@ impl ActionRequest {
 /// processes stopped. The tree usually exits a little later, so the request is
 /// worth retrying; the CLI exits with [`EXIT_RETRYABLE`] on it.
 pub const TEARDOWN_UNVERIFIED: &str = "could not be verified as stopped";
+
+/// Part of the error for a worktree removal its `before_worktree_remove` hook
+/// refused (non-zero exit or timeout). Nothing was removed.
+pub const BEFORE_REMOVE_HOOK_FAILED: &str = "before_worktree_remove hook failed";
 
 /// CLI exit code for a failure worth retrying (`EX_TEMPFAIL`).
 pub const EXIT_RETRYABLE: i32 = 75;
@@ -2552,6 +2561,7 @@ mod tests {
             },
             ActionRequest::ForceRemoveWorktreeProject {
                 project_id: "p1".into(),
+                ignore_failed_hook: true,
             },
             ActionRequest::AddDiscoveredWorktree {
                 parent_project_id: "p1".into(),

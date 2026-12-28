@@ -37,6 +37,11 @@ impl Render for CloseWorktreeDialog {
         let confirm_label = self.confirm_label();
         let error_msg = self.error_message.clone();
         let show_force_remove = self.show_force_remove;
+        let force_remove_label = if self.confirm_past_failed_hook {
+            "Delete Anyway"
+        } else {
+            "Delete Folder"
+        };
 
         modal_backdrop("close-worktree-dialog-backdrop", &t)
             .track_focus(&focus_handle)
@@ -619,7 +624,7 @@ impl Render for CloseWorktreeDialog {
                             // has actually failed on an orphaned checkout.
                             .when(show_force_remove, |d| {
                                 d.child(
-                                    button("force-remove-wt-btn", "Delete Folder", &t)
+                                    button("force-remove-wt-btn", force_remove_label, &t)
                                         .px(px(16.0))
                                         .py(px(8.0))
                                         .bg(rgb(t.error))
