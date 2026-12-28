@@ -70,7 +70,10 @@ impl SettingsPanel {
                     .unwrap_or_else(|| format!("Device {}", &info.id[..8.min(info.id.len())]));
 
                 let created = format_relative_time(now_secs, info.created_at);
-                let last_used = format_relative_time(now_secs, info.last_used_at);
+                let last_used = match info.last_used_at {
+                    Some(at) => format_relative_time(now_secs, at),
+                    None => "unknown".to_string(),
+                };
                 let expires = if info.expires_at > now_secs {
                     format_duration(info.expires_at - now_secs)
                 } else {

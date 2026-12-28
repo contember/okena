@@ -15,14 +15,37 @@ type HmacSha256 = Hmac<Sha256>;
 /// Token time-to-live in seconds (14 days).
 pub const TOKEN_TTL_SECS: u64 = 14 * 24 * 3600;
 
+/// How far a token's last use may run ahead of the token file. Authentication
+/// runs on every request, and writing the file syncs it to disk.
+const LAST_USE_SAVE_INTERVAL: Duration = Duration::from_secs(5 * 60);
+
 /// A stored token record.
 #[allow(dead_code)]
 pub struct TokenRecord {
     pub id: String,
     pub token_hmac: Vec<u8>,
     pub created_at: SystemTime,
-    pub last_used_at: Mutex<SystemTime>,
+    pub last_use: Mutex<LastUse>,
     pub name: Option<String>,
+    /// See [`PersistedToken::local_desktop`].
+    pub local_desktop: bool,
+}
+
+/// When a token last authenticated; `None` when that is not known.
+#[derive(Clone, Copy, Default)]
+pub struct LastUse {
+    at: Option<SystemTime>,
+    /// The value the token file holds.
+    saved: Option<SystemTime>,
+}
+
+impl LastUse {
+    fn save_due(&self, now: SystemTime) -> bool {
+        self.saved.is_none_or(|saved| {
+            now.duration_since(saved)
+                .is_ok_and(|age| age >= LAST_USE_SAVE_INTERVAL)
+        })
+    }
 }
 
 /// Rate limiter state for pairing attempts.
@@ -132,8 +155,13 @@ impl AuthStore {
     /// Create a new AuthStore, loading or generating the app secret.
     /// Previously issued tokens are loaded from disk so clients survive restarts.
     pub fn new() -> Self {
-        let app_secret = load_or_create_secret();
-        let t_path = tokens_path();
+        Self::open_in(&okena_workspace::persistence::config_dir())
+    }
+
+    /// [`AuthStore::new`] in an explicit config dir (testable core).
+    pub(crate) fn open_in(dir: &std::path::Path) -> Self {
+        let app_secret = load_or_create_secret(dir);
+        let t_path = dir.join("remote_tokens.json");
         let tokens = match load_tokens_from(&t_path) {
             Ok(tokens) => tokens,
             Err(TokenLoadError::Read(e)) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
@@ -152,7 +180,7 @@ impl AuthStore {
                 rate_limiter: RateLimiter::new(),
             }),
             tokens_path: t_path,
-            pair_code_path: pair_code_path(),
+            pair_code_path: dir.join("pair_code"),
             revocations: tokio::sync::watch::channel(0).0,
         }
     }
@@ -277,8 +305,12 @@ impl AuthStore {
             id: uuid::Uuid::new_v4().to_string(),
             token_hmac,
             created_at: now,
-            last_used_at: Mutex::new(now),
+            last_use: Mutex::new(LastUse {
+                at: Some(now),
+                saved: Some(now),
+            }),
             name: None,
+            local_desktop: false,
         };
         inner.tokens.push(record);
 
@@ -315,7 +347,7 @@ impl AuthStore {
 
     /// Validate a bearer token and return the identity behind it.
     pub fn authenticate(&self, token: &str) -> Option<AuthSession> {
-        authenticate_locked(&self.inner.lock(), token)
+        self.authenticate_locked(&self.inner.lock(), token)
     }
 
     /// Authenticate and take the revocation receiver under the *same* lock.
@@ -327,7 +359,41 @@ impl AuthStore {
     ) -> (tokio::sync::watch::Receiver<u64>, Option<AuthSession>) {
         let inner = self.inner.lock();
         let revocations = self.revocations.subscribe();
-        (revocations, authenticate_locked(&inner, token))
+        (revocations, self.authenticate_locked(&inner, token))
+    }
+
+    fn authenticate_locked(&self, inner: &AuthStoreInner, token: &str) -> Option<AuthSession> {
+        let candidate_hmac = compute_hmac(&inner.app_secret, token.as_bytes());
+        let now = SystemTime::now();
+        let record = inner
+            .tokens
+            .iter()
+            .find(|record| constant_time_eq(&record.token_hmac, &candidate_hmac))?;
+        let age = now
+            .duration_since(record.created_at)
+            .unwrap_or(Duration::MAX);
+        if age >= Duration::from_secs(TOKEN_TTL_SECS) {
+            return None;
+        }
+
+        let mut last_use = record.last_use.lock();
+        last_use.at = Some(now);
+        if last_use.save_due(now) {
+            match save_last_use(&self.tokens_path, &record.id, now) {
+                Ok(()) => last_use.saved = Some(now),
+                // Another process is writing the file; the next use retries.
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {}
+                Err(error) => {
+                    log::warn!("Failed to save a token's last use: {error}");
+                    last_use.saved = Some(now);
+                }
+            }
+        }
+
+        Some(AuthSession {
+            token_id: record.id.clone(),
+            expires_at: record.created_at + Duration::from_secs(TOKEN_TTL_SECS),
+        })
     }
 
     /// Whether the token an established connection authenticated with is still
@@ -353,13 +419,15 @@ impl AuthStore {
         self.revocations.send_modify(|epoch| *epoch += 1);
     }
 
-    /// List all non-expired tokens with metadata.
+    /// List the paired devices: every non-expired token with metadata, except
+    /// the local desktop's own.
     pub fn list_tokens(&self) -> Vec<TokenInfo> {
         let inner = self.inner.lock();
         let now = SystemTime::now();
         inner
             .tokens
             .iter()
+            .filter(|record| !record.local_desktop)
             .filter_map(|record| {
                 let age = now
                     .duration_since(record.created_at)
@@ -367,22 +435,12 @@ impl AuthStore {
                 if age >= Duration::from_secs(TOKEN_TTL_SECS) {
                     return None;
                 }
-                let created_unix = record
-                    .created_at
-                    .duration_since(SystemTime::UNIX_EPOCH)
-                    .unwrap_or_default()
-                    .as_secs();
-                let last_used_unix = record
-                    .last_used_at
-                    .lock()
-                    .duration_since(SystemTime::UNIX_EPOCH)
-                    .unwrap_or_default()
-                    .as_secs();
+                let created_unix = unix_secs(record.created_at);
                 let expires_at = created_unix + TOKEN_TTL_SECS;
                 Some(TokenInfo {
                     id: record.id.clone(),
                     created_at: created_unix,
-                    last_used_at: last_used_unix,
+                    last_used_at: record.last_use.lock().at.map(unix_secs),
                     expires_at,
                     name: record.name.clone(),
                 })
@@ -409,6 +467,9 @@ impl AuthStore {
     /// Reload tokens from disk, replacing the in-memory token list.
     /// Called after external tools (e.g. CLI) write new tokens to `remote_tokens.json`.
     pub fn reload_tokens(&self) -> bool {
+        // Held across the read: a token revoked between the read and the swap
+        // would otherwise come back.
+        let mut inner = self.inner.lock();
         let tokens = match load_tokens_from(&self.tokens_path) {
             Ok(tokens) => tokens,
             Err(e) => {
@@ -416,7 +477,12 @@ impl AuthStore {
                 return false;
             }
         };
-        let mut inner = self.inner.lock();
+        for token in &tokens {
+            if let Some(known) = inner.tokens.iter().find(|known| known.id == token.id) {
+                let mut last_use = token.last_use.lock();
+                last_use.at = last_use.at.max(known.last_use.lock().at);
+            }
+        }
         inner.tokens = tokens;
         drop(inner);
         self.note_revocation();
@@ -425,22 +491,30 @@ impl AuthStore {
 
     /// Refresh a valid token: validate the current token, generate a new one,
     /// and keep both valid until their respective expiry times.
-    pub fn refresh_token(&self, current_token: &str) -> Result<String, &'static str> {
+    ///
+    /// A local desktop token refreshed from this host stays one; for any other
+    /// caller the new token is a listed device.
+    pub fn refresh_token(
+        &self,
+        current_token: &str,
+        from_this_host: bool,
+    ) -> Result<String, &'static str> {
         let mut inner = self.inner.lock();
         let candidate_hmac = compute_hmac(&inner.app_secret, current_token.as_bytes());
         let now = SystemTime::now();
 
         // Validate the current token
-        let valid = inner.tokens.iter().any(|record| {
+        let current = inner.tokens.iter().find(|record| {
             constant_time_eq(&record.token_hmac, &candidate_hmac)
                 && now
                     .duration_since(record.created_at)
                     .unwrap_or(Duration::MAX)
                     < Duration::from_secs(TOKEN_TTL_SECS)
         });
-        if !valid {
+        let Some(current) = current else {
             return Err("invalid or expired token");
-        }
+        };
+        let local_desktop = current.local_desktop && from_this_host;
 
         // Generate a new token
         let mut token_bytes = [0u8; 32];
@@ -456,8 +530,12 @@ impl AuthStore {
             id: uuid::Uuid::new_v4().to_string(),
             token_hmac: new_hmac,
             created_at: now,
-            last_used_at: Mutex::new(now),
+            last_use: Mutex::new(LastUse {
+                at: Some(now),
+                saved: Some(now),
+            }),
             name: None,
+            local_desktop,
         });
 
         // Evict oldest tokens if we exceed the limit
@@ -484,7 +562,8 @@ impl AuthStore {
 pub struct TokenInfo {
     pub id: String,
     pub created_at: u64,
-    pub last_used_at: u64,
+    /// `None` when unknown.
+    pub last_used_at: Option<u64>,
     pub expires_at: u64,
     pub name: Option<String>,
 }
@@ -522,28 +601,6 @@ fn check_file_pair_code(code: &str, path: &std::path::Path) -> bool {
     };
 
     constant_time_eq(file_code.trim().as_bytes(), code.as_bytes())
-}
-
-fn authenticate_locked(inner: &AuthStoreInner, token: &str) -> Option<AuthSession> {
-    let candidate_hmac = compute_hmac(&inner.app_secret, token.as_bytes());
-    let now = SystemTime::now();
-
-    for record in &inner.tokens {
-        if constant_time_eq(&record.token_hmac, &candidate_hmac) {
-            let age = now
-                .duration_since(record.created_at)
-                .unwrap_or(Duration::MAX);
-            if age >= Duration::from_secs(TOKEN_TTL_SECS) {
-                return None;
-            }
-            *record.last_used_at.lock() = now;
-            return Some(AuthSession {
-                token_id: record.id.clone(),
-                expires_at: record.created_at + Duration::from_secs(TOKEN_TTL_SECS),
-            });
-        }
-    }
-    None
 }
 
 /// Compute HMAC-SHA256.
@@ -586,11 +643,6 @@ pub fn generate_pairing_code() -> String {
     }
 
     code
-}
-
-/// Path to the app secret file.
-pub fn secret_path() -> std::path::PathBuf {
-    okena_workspace::persistence::config_dir().join("remote_secret")
 }
 
 fn generate_secret() -> Vec<u8> {
@@ -644,8 +696,8 @@ pub(crate) fn load_or_create_secret_in(dir: &std::path::Path) -> std::io::Result
 }
 
 /// Load existing app secret or generate a new one.
-fn load_or_create_secret() -> Vec<u8> {
-    match load_or_create_secret_at(&secret_path()) {
+fn load_or_create_secret(dir: &std::path::Path) -> Vec<u8> {
+    match load_or_create_secret_in(dir) {
         Ok(secret) => secret,
         Err(e) => {
             log::error!("Failed to write remote_secret: {}", e);
@@ -662,11 +714,20 @@ pub struct PersistedToken {
     pub token_hmac: String,
     /// Unix timestamp (seconds since epoch).
     pub created_at: u64,
+    /// Unix timestamp of the last known use. Absent in files written before it
+    /// was recorded and for a token not used yet.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_used_at: Option<u64>,
+    /// The desktop minted this token for its own connection to the daemon on
+    /// this host, so it is not a paired device. Absent means a paired device.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub local_desktop: bool,
 }
 
-/// Path to the persisted tokens file.
-pub fn tokens_path() -> PathBuf {
-    okena_workspace::persistence::config_dir().join("remote_tokens.json")
+fn unix_secs(time: SystemTime) -> u64 {
+    time.duration_since(SystemTime::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
 }
 
 /// Save token records to disk, filtering out expired tokens.
@@ -678,32 +739,31 @@ fn persisted_tokens(tokens: &[TokenRecord]) -> Vec<PersistedToken> {
             now.duration_since(t.created_at).unwrap_or(Duration::MAX)
                 < Duration::from_secs(TOKEN_TTL_SECS)
         })
-        .map(|t| {
-            let unix = t
-                .created_at
-                .duration_since(SystemTime::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_secs();
-            PersistedToken {
-                id: t.id.clone(),
-                token_hmac: base64::engine::general_purpose::STANDARD.encode(&t.token_hmac),
-                created_at: unix,
-            }
+        .map(|t| PersistedToken {
+            id: t.id.clone(),
+            token_hmac: base64::engine::general_purpose::STANDARD.encode(&t.token_hmac),
+            created_at: unix_secs(t.created_at),
+            last_used_at: t.last_use.lock().at.map(unix_secs),
+            local_desktop: t.local_desktop,
         })
         .collect()
 }
 
-fn lock_tokens_file(path: &std::path::Path) -> std::io::Result<std::fs::File> {
+fn open_tokens_lock(path: &std::path::Path) -> std::io::Result<std::fs::File> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
     let lock_path = path.with_extension("lock");
-    let file = std::fs::OpenOptions::new()
+    std::fs::OpenOptions::new()
         .read(true)
         .write(true)
         .create(true)
         .truncate(false)
-        .open(lock_path)?;
+        .open(lock_path)
+}
+
+fn lock_tokens_file(path: &std::path::Path) -> std::io::Result<std::fs::File> {
+    let file = open_tokens_lock(path)?;
     FileExt::lock_exclusive(&file)?;
     Ok(file)
 }
@@ -789,6 +849,27 @@ fn remove_persisted_token(path: &std::path::Path, id: &str) -> std::io::Result<(
     write_persisted_unlocked(path, &tokens)
 }
 
+/// Record a token's last use in the file. Updates an existing entry only, so it
+/// can never bring back a removed token. Fails with `WouldBlock` instead of
+/// waiting while another process holds the file.
+fn save_last_use(path: &std::path::Path, id: &str, used_at: SystemTime) -> std::io::Result<()> {
+    let guard = open_tokens_lock(path)?;
+    FileExt::try_lock_exclusive(&guard).map_err(|error| {
+        if error.raw_os_error() == fs2::lock_contended_error().raw_os_error() {
+            std::io::ErrorKind::WouldBlock.into()
+        } else {
+            error
+        }
+    })?;
+    let mut tokens =
+        load_persisted_unlocked(path).map_err(|error| std::io::Error::other(error.to_string()))?;
+    let Some(token) = tokens.iter_mut().find(|token| token.id == id) else {
+        return Ok(());
+    };
+    token.last_used_at = Some(unix_secs(used_at));
+    write_persisted_unlocked(path, &tokens)
+}
+
 fn save_tokens_to(path: &std::path::Path, tokens: &[TokenRecord]) {
     let _guard = match lock_tokens_file(path) {
         Ok(guard) => guard,
@@ -842,12 +923,19 @@ fn load_tokens_from(path: &std::path::Path) -> Result<Vec<TokenRecord>, TokenLoa
             if age >= Duration::from_secs(TOKEN_TTL_SECS) {
                 return None;
             }
+            let last_used_at = p
+                .last_used_at
+                .and_then(|secs| SystemTime::UNIX_EPOCH.checked_add(Duration::from_secs(secs)));
             Some(TokenRecord {
                 id: p.id,
                 token_hmac: hmac_bytes,
                 created_at,
-                last_used_at: Mutex::new(now),
+                last_use: Mutex::new(LastUse {
+                    at: last_used_at,
+                    saved: last_used_at,
+                }),
                 name: None,
+                local_desktop: p.local_desktop,
             })
         })
         .collect())
@@ -956,7 +1044,7 @@ mod tests {
         let original = pair_token(&store);
 
         let refreshed = store
-            .refresh_token(&original)
+            .refresh_token(&original, true)
             .expect("refresh should succeed");
         assert_ne!(
             original, refreshed,
@@ -967,7 +1055,7 @@ mod tests {
     #[test]
     fn refresh_invalid_token_returns_err() {
         let store = test_store();
-        let result = store.refresh_token("totally-bogus-token");
+        let result = store.refresh_token("totally-bogus-token", true);
         assert!(result.is_err(), "refreshing invalid token should fail");
     }
 
@@ -977,7 +1065,7 @@ mod tests {
         let original = pair_token(&store);
 
         let refreshed = store
-            .refresh_token(&original)
+            .refresh_token(&original, true)
             .expect("refresh should succeed");
 
         assert!(
@@ -1067,7 +1155,7 @@ mod tests {
         for info in &tokens {
             assert!(!info.id.is_empty());
             assert!(info.created_at <= now);
-            assert!(info.last_used_at <= now);
+            assert!(info.last_used_at.is_some_and(|at| at <= now));
             assert!(info.expires_at > now);
         }
     }
@@ -1153,15 +1241,17 @@ mod tests {
                 id: "expired".to_string(),
                 token_hmac: vec![1, 2, 3],
                 created_at: expired_time,
-                last_used_at: Mutex::new(now),
+                last_use: Mutex::default(),
                 name: None,
+                local_desktop: false,
             },
             TokenRecord {
                 id: "valid".to_string(),
                 token_hmac: vec![4, 5, 6],
                 created_at: valid_time,
-                last_used_at: Mutex::new(now),
+                last_use: Mutex::default(),
                 name: None,
+                local_desktop: false,
             },
         ];
 
@@ -1195,11 +1285,15 @@ mod tests {
                 token_hmac: base64::engine::general_purpose::STANDARD
                     .encode(&store.inner.lock().tokens[0].token_hmac),
                 created_at: now_unix,
+                last_used_at: None,
+                local_desktop: false,
             },
             PersistedToken {
                 id: "external".into(),
                 token_hmac: base64::engine::general_purpose::STANDARD.encode(&external_hmac),
                 created_at: now_unix,
+                last_used_at: None,
+                local_desktop: false,
             },
         ];
         let json = serde_json::to_string(&persisted).unwrap();
@@ -1235,6 +1329,8 @@ mod tests {
                     .duration_since(SystemTime::UNIX_EPOCH)
                     .unwrap()
                     .as_secs(),
+                last_used_at: None,
+                local_desktop: false,
             },
         )
         .unwrap();
@@ -1258,5 +1354,135 @@ mod tests {
             store.validate_token(&token),
             "failed reload should not clear in-memory tokens"
         );
+    }
+
+    /// Pretend the only token last authenticated `age` ago, in memory and file.
+    fn last_used_ago(store: &AuthStore, age: Duration) -> u64 {
+        let at = SystemTime::now() - age;
+        let inner = store.inner.lock();
+        *inner.tokens[0].last_use.lock() = LastUse {
+            at: Some(at),
+            saved: Some(at),
+        };
+        save_tokens_to(&store.tokens_path, &inner.tokens);
+        unix_secs(at)
+    }
+
+    fn saved_last_use(store: &AuthStore) -> Option<u64> {
+        load_persisted_unlocked(&store.tokens_path).unwrap()[0].last_used_at
+    }
+
+    const DAY: Duration = Duration::from_secs(24 * 3600);
+
+    #[test]
+    fn loading_tokens_keeps_the_last_use_of_an_idle_token() {
+        let store = test_store();
+        let _ = pair_token(&store);
+        let used_at = last_used_ago(&store, 2 * DAY);
+
+        assert!(store.reload_tokens());
+        assert_eq!(store.list_tokens()[0].last_used_at, Some(used_at));
+
+        // A daemon restart has nothing but the file.
+        let loaded = load_tokens_from(&store.tokens_path).unwrap();
+        assert_eq!(loaded[0].last_use.lock().at.map(unix_secs), Some(used_at));
+    }
+
+    #[test]
+    fn a_use_is_saved_once_per_interval_and_survives_a_reload() {
+        let store = test_store();
+        let token = pair_token(&store);
+        let old = last_used_ago(&store, 2 * DAY);
+
+        assert!(store.validate_token(&token));
+        let saved = saved_last_use(&store).unwrap();
+        assert!(saved > old, "the first use after a pause reaches the file");
+
+        let recent = last_used_ago(&store, LAST_USE_SAVE_INTERVAL / 2);
+        assert!(store.validate_token(&token));
+        assert_eq!(saved_last_use(&store), Some(recent));
+        assert!(store.reload_tokens());
+        assert!(
+            store.list_tokens()[0].last_used_at > Some(recent),
+            "a reload keeps a use the file does not have yet"
+        );
+    }
+
+    #[test]
+    fn a_file_without_the_new_fields_keeps_every_client_signed_in() {
+        let store = test_store();
+        let token = "legacy-token";
+        let created_at = unix_secs(SystemTime::now() - DAY);
+        let hmac = base64::engine::general_purpose::STANDARD
+            .encode(compute_hmac(&[42u8; 32], token.as_bytes()));
+        std::fs::write(
+            &store.tokens_path,
+            format!(r#"[{{"id":"legacy","token_hmac":"{hmac}","created_at":{created_at}}}]"#),
+        )
+        .unwrap();
+
+        assert!(store.reload_tokens());
+
+        let listed = store.list_tokens();
+        assert_eq!(listed.len(), 1, "an unmarked token is a paired device");
+        assert_eq!(listed[0].last_used_at, None);
+        assert!(store.validate_token(token));
+    }
+
+    #[test]
+    fn a_refreshed_pairing_stays_listed_wherever_it_is_refreshed_from() {
+        let store = test_store();
+        let token = pair_token(&store);
+
+        let refreshed = store.refresh_token(&token, true).unwrap();
+        store.refresh_token(&refreshed, false).unwrap();
+
+        assert!(store.reload_tokens());
+        assert_eq!(store.list_tokens().len(), 3);
+    }
+
+    #[test]
+    fn a_refresh_does_not_extend_the_previous_token() {
+        let store = test_store();
+        let token = pair_token(&store);
+        let before = store.authenticate(&token).unwrap().expires_at;
+
+        store.refresh_token(&token, true).unwrap();
+
+        assert_eq!(store.authenticate(&token).unwrap().expires_at, before);
+    }
+
+    #[test]
+    fn saving_a_last_use_never_brings_back_a_removed_token() {
+        let store = test_store();
+        let token = pair_token(&store);
+        let _ = last_used_ago(&store, 2 * DAY);
+        std::fs::write(&store.tokens_path, "[]").unwrap();
+
+        assert!(store.validate_token(&token), "still held in memory");
+
+        assert!(
+            load_persisted_unlocked(&store.tokens_path)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(store.reload_tokens());
+        assert!(!store.validate_token(&token));
+    }
+
+    /// Authentication must not queue behind another process holding the file.
+    #[test]
+    fn a_locked_token_file_does_not_block_authentication() {
+        let store = test_store();
+        let token = pair_token(&store);
+        let old = last_used_ago(&store, 2 * DAY);
+
+        let guard = lock_tokens_file(&store.tokens_path).unwrap();
+        assert!(store.validate_token(&token));
+        assert_eq!(saved_last_use(&store), Some(old));
+        drop(guard);
+
+        assert!(store.validate_token(&token));
+        assert!(saved_last_use(&store) > Some(old), "the next use retries");
     }
 }

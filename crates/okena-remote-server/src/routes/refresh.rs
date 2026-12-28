@@ -1,11 +1,12 @@
 use crate::auth::TOKEN_TTL_SECS;
-use crate::routes::AppState;
+use crate::routes::{AppState, PeerInfo};
 use axum::Json;
-use axum::extract::State;
+use axum::extract::{Extension, State};
 use axum::http::StatusCode;
 use axum::response::IntoResponse;
 
 pub async fn post_refresh(
+    Extension(peer): Extension<PeerInfo>,
     State(state): State<AppState>,
     req: axum::http::Request<axum::body::Body>,
 ) -> impl IntoResponse {
@@ -24,7 +25,10 @@ pub async fn post_refresh(
         }
     };
 
-    match state.auth_store.refresh_token(token) {
+    match state
+        .auth_store
+        .refresh_token(token, peer.is_local_trusted())
+    {
         Ok(new_token) => (
             StatusCode::OK,
             Json(serde_json::json!({
