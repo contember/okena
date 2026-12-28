@@ -165,8 +165,9 @@ The close workflow runs these steps in order:
 If any step fails, the operation stops and displays an error, except a failed push, which is only logged. Failed rebases are automatically aborted. Failed stashes are popped to restore the working state.
 
 The checkout to remove is fixed when the close starts. If a hook, or anything
-else, puts another checkout at its path meanwhile, the close is refused and that
-checkout stays. Only the branch that was merged is deleted, also when a hook
+else, puts another checkout at its path meanwhile, the close is refused before
+anything is deleted and that checkout stays. The check comes after the rebase and
+the merge. Only the branch that was merged is deleted, also when a hook
 switched the checkout to another one, and only while everything on it is merged; a
 close without a merge deletes none.
 
