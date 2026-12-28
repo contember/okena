@@ -1081,7 +1081,7 @@ mod tests {
     use okena_terminal::session_backend::SessionBackend;
     use okena_terminal::shell_config::ShellType;
     use okena_terminal::terminal::{Terminal, TerminalSize};
-    use okena_workspace::state::{LayoutNode, PendingWorktreeClose, WorkspaceData};
+    use okena_workspace::state::{LayoutNode, MergedBranch, PendingWorktreeClose, WorkspaceData};
     use std::collections::HashMap;
     use std::path::{Path, PathBuf};
     use std::process::Command;
@@ -2100,7 +2100,11 @@ mod tests {
             let mut pending = ws
                 .take_pending_worktree_close(&hook_terminal_id)
                 .expect("pending close");
-            pending.branch_to_delete = Some("feature".to_string());
+            pending.branch_to_delete = Some(MergedBranch {
+                name: "feature".to_string(),
+                tip_before_rebase: okena_git::local_branch_tip(&worktree, "feature")
+                    .expect("feature tip"),
+            });
             ws.register_pending_worktree_close(pending, None);
         }
         run_git(&worktree, &["switch", "-q", "-c", "other"]);

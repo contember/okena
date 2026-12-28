@@ -171,6 +171,10 @@ the merge. Only the branch that was merged is deleted, also when a hook
 switched the checkout to another one, and only while everything on it is merged; a
 close without a merge deletes none.
 
+The remote branch is fetched first and deleted only when everything on it was
+merged and it did not move since. When it has other commits, for example a
+colleague's, or cannot be fetched, it stays and the warning says why.
+
 Worktree removal uses a fast path: it deletes the directory directly and runs `git worktree prune`, which is significantly faster than `git worktree remove` (which performs expensive status checks).
 
 A locked worktree (`git worktree lock`) is refused on every route, also with

@@ -34,9 +34,10 @@ pub mod worktree;
 pub use branch::{
     BranchDetail, BranchList, UpstreamState, checkout_local_branch, checkout_remote_branch,
     create_and_checkout_branch, delete_local_branch, delete_remote_branch, discard_file_changes,
-    fetch_all, get_available_branches_for_worktree, get_default_branch, is_branch_merged,
-    list_branches, list_branches_classified, merge_branch, push_branch, rebase_onto,
-    resolve_base_ref, resolve_review_base, stage_file, stash_changes, stash_pop, unstage_file,
+    fetch_all, fetch_remote_branch_tip, get_available_branches_for_worktree, get_default_branch,
+    is_ancestor, is_branch_merged, list_branches, list_branches_classified, local_branch_tip,
+    merge_branch, push_branch, rebase_onto, resolve_base_ref, resolve_review_base, stage_file,
+    stash_changes, stash_pop, unstage_file,
 };
 pub use ci::{CiFetch, PrFetch, fetch_ci_checks, fetch_pr_info};
 pub use clone::{

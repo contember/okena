@@ -245,23 +245,78 @@ pub fn delete_local_branch(repo_path: &Path, branch: &str) -> GitResult<()> {
 /// Whether everything on the local `branch` is part of what `repo_path` has
 /// checked out. Unlike `git branch -d`, never satisfied by the branch's upstream.
 pub fn is_branch_merged(repo_path: &Path, branch: &str) -> GitResult<bool> {
-    crate::validate_git_ref(branch)?;
+    is_ancestor(repo_path, &format!("refs/heads/{branch}"), "HEAD")
+}
+
+/// Whether `descendant` contains the commit `ancestor`.
+pub fn is_ancestor(repo_path: &Path, ancestor: &str, descendant: &str) -> GitResult<bool> {
+    crate::validate_git_ref(ancestor)?;
+    crate::validate_git_ref(descendant)?;
     let p = path_str(repo_path)?;
-    let tip = format!("refs/heads/{branch}");
-    let output =
-        safe_output(command("git").args(["-C", p, "merge-base", "--is-ancestor", &tip, "HEAD"]))?;
+    let output = safe_output(command("git").args([
+        "-C",
+        p,
+        "merge-base",
+        "--is-ancestor",
+        ancestor,
+        descendant,
+    ]))?;
     match output.status.code() {
         Some(1) => Ok(false),
         _ => require_success(output).map(|()| true),
     }
 }
 
-/// Delete a remote branch.
-pub fn delete_remote_branch(repo_path: &Path, branch: &str) -> GitResult<()> {
-    crate::validate_git_ref(branch)?;
+/// The commit the local `branch` is on.
+pub fn local_branch_tip(repo_path: &Path, branch: &str) -> GitResult<String> {
+    ref_tip(repo_path, &format!("refs/heads/{branch}"))
+}
+
+fn ref_tip(repo_path: &Path, full_ref: &str) -> GitResult<String> {
     let p = path_str(repo_path)?;
     let output =
-        safe_output(network_command().args(["-C", p, "push", "origin", "--delete", "--", branch]))?;
+        safe_output(command("git").args(["-C", p, "rev-parse", "--verify", "--quiet", full_ref]))?;
+    let tip = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    require_success(output).map(|()| tip)
+}
+
+/// Fetch `branch` from origin and return the commit it is on there, or `None`
+/// when there is no such branch or no origin.
+pub fn fetch_remote_branch_tip(repo_path: &Path, branch: &str) -> GitResult<Option<String>> {
+    crate::validate_git_ref(branch)?;
+    let p = path_str(repo_path)?;
+    let tracking = format!("refs/remotes/origin/{branch}");
+    let refspec = format!("+refs/heads/{branch}:{tracking}");
+    // `LC_ALL=C`: git translates the messages matched below.
+    let output = safe_output(network_command().env("LC_ALL", "C").args([
+        "-C",
+        p,
+        "fetch",
+        "--no-tags",
+        "origin",
+        &refspec,
+    ]))?;
+    match require_success(output) {
+        Ok(()) => ref_tip(repo_path, &tracking).map(Some),
+        Err(GitError::GitExitError { stderr, .. })
+            if stderr.contains("couldn't find remote ref")
+                || stderr.contains("'origin' does not appear to be a git repository") =>
+        {
+            Ok(None)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+/// Delete `branch` on origin, only while it is still on `expected_tip`.
+pub fn delete_remote_branch(repo_path: &Path, branch: &str, expected_tip: &str) -> GitResult<()> {
+    crate::validate_git_ref(branch)?;
+    let p = path_str(repo_path)?;
+    let full_ref = format!("refs/heads/{branch}");
+    let lease = format!("--force-with-lease={full_ref}:{expected_tip}");
+    let output = safe_output(network_command().args([
+        "-C", p, "push", &lease, "origin", "--delete", "--", &full_ref,
+    ]))?;
     require_success(output)
 }
 
@@ -782,7 +837,7 @@ mod tests {
     #[test]
     fn delete_remote_branch_returns_err_for_invalid_path() {
         let path = PathBuf::from("/nonexistent/path/that/does/not/exist");
-        assert!(delete_remote_branch(&path, "feature").is_err());
+        assert!(delete_remote_branch(&path, "feature", "0123abc").is_err());
     }
 
     #[test]

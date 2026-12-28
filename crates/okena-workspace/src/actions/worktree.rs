@@ -7,7 +7,9 @@ use crate::context::WorkspaceCx;
 use crate::focus::FocusManager;
 use crate::hooks;
 use crate::persistence::HooksConfig;
-use crate::state::{LayoutNode, PendingWorktreeClose, ProjectData, WindowId, Workspace};
+use crate::state::{
+    LayoutNode, MergedBranch, PendingWorktreeClose, ProjectData, WindowId, Workspace,
+};
 use okena_core::theme::FolderColor;
 use okena_terminal::process_sweep;
 use std::collections::{HashMap, HashSet};
@@ -401,8 +403,12 @@ impl WorktreeRemovalPlan {
 /// The pipeline is pure git + headless hooks (no workspace access), so it can run
 /// off the daemon reactor; the caller applies the workspace-side effects.
 pub enum CloseWorktreeGitOutcome {
-    /// Merge (or a no-op merge) succeeded. `did_stash` gates `force_remove`.
-    Ok { did_stash: bool },
+    /// Nothing failed; `merged` is `None` when no branch was merged.
+    /// `did_stash` gates `force_remove`.
+    Ok {
+        did_stash: bool,
+        merged: Option<MergedBranch>,
+    },
     /// Rebase hit a conflict. The caller executes the deferred hook plan and
     /// registers its results before aborting the close with `error`.
     RebaseConflict {
@@ -418,8 +424,8 @@ pub enum CloseWorktreeGitOutcome {
 pub struct FinishedMergePhase {
     /// The checkout the close was asked for; the removal refuses any other.
     pub checkout: okena_git::VerifiedWorktree,
-    /// The branch that phase worked on, the only one the close may delete.
-    pub branch: String,
+    /// The branch that phase merged, the only one the close may delete.
+    pub merged: Option<MergedBranch>,
     /// The phase's real stash outcome.
     pub did_stash: bool,
 }
@@ -520,6 +526,14 @@ pub fn close_worktree_merge_git(
         return CloseWorktreeGitOutcome::Err(format!("pre_merge hook failed: {}", e));
     }
 
+    // `None` on a detached HEAD: `branch` is then a commit, nothing to delete later.
+    let merged = okena_git::local_branch_tip(Path::new(project_path), branch)
+        .ok()
+        .map(|tip_before_rebase| MergedBranch {
+            name: branch.to_string(),
+            tip_before_rebase,
+        });
+
     // Rebase; on conflict, defer the hook until the caller can register any PTY
     // results before yielding back to its event loop.
     if let Err(e) = okena_git::rebase_onto(Path::new(project_path), default_branch) {
@@ -579,7 +593,7 @@ pub fn close_worktree_merge_git(
         log::warn!("Push failed (continuing): {}", e);
     }
 
-    CloseWorktreeGitOutcome::Ok { did_stash }
+    CloseWorktreeGitOutcome::Ok { did_stash, merged }
 }
 
 /// Delete a closed worktree's branch, local and remote.
@@ -589,10 +603,13 @@ pub fn close_worktree_merge_git(
 /// the user the branch outlived the close they asked it to end.
 ///
 /// Deletes neither when a hook committed to the branch after its merge: `git
-/// branch -d` would accept that once pushed, and the remote deletion never asks.
-pub fn delete_closed_worktree_branch(main_repo_path: &str, branch: &str) -> Result<(), String> {
+/// branch -d` would accept that once pushed.
+pub fn delete_closed_worktree_branch(
+    main_repo_path: &str,
+    branch: &MergedBranch,
+) -> Result<(), String> {
     let repo = std::path::Path::new(main_repo_path);
-    match okena_git::is_branch_merged(repo, branch) {
+    match okena_git::is_branch_merged(repo, &branch.name) {
         Ok(true) => {}
         Ok(false) => {
             return Err(format!(
@@ -603,15 +620,15 @@ pub fn delete_closed_worktree_branch(main_repo_path: &str, branch: &str) -> Resu
     }
     let mut survived = Vec::new();
 
-    if let Err(e) = okena_git::delete_local_branch(repo, branch) {
+    // Remote first: `git branch -d` refuses a rebased branch while its upstream
+    // still holds the commits from before the rebase.
+    if let Err(e) = delete_merged_remote_branch(repo, branch) {
+        log::warn!("Remote branch kept (continuing): {}", e);
+        survived.push(format!("remote: {e}"));
+    }
+    if let Err(e) = okena_git::delete_local_branch(repo, &branch.name) {
         log::warn!("Delete local branch failed (continuing): {}", e);
         survived.push(format!("local: {e}"));
-    }
-    if let Err(e) = okena_git::delete_remote_branch(repo, branch) {
-        log::warn!("Delete remote branch failed (continuing): {}", e);
-        if !nothing_to_delete_on_remote(&e.to_string()) {
-            survived.push(format!("remote: {e}"));
-        }
     }
 
     if survived.is_empty() {
@@ -621,12 +638,32 @@ pub fn delete_closed_worktree_branch(main_repo_path: &str, branch: &str) -> Resu
     }
 }
 
-/// A repo without `origin`, or a branch never pushed, leaves nothing on the
-/// remote to delete. `git push --delete` still fails, but reporting it would
-/// put an error in front of every local-only worktree close.
-fn nothing_to_delete_on_remote(error: &str) -> bool {
-    error.contains("remote ref does not exist")
-        || error.contains("does not appear to be a git repository")
+/// Delete the branch on origin unless it holds a commit that was not merged:
+/// nothing else may refer to what a colleague pushed there.
+fn delete_merged_remote_branch(
+    repo: &std::path::Path,
+    branch: &MergedBranch,
+) -> Result<(), String> {
+    let name = &branch.name;
+    let Some(tip) = okena_git::fetch_remote_branch_tip(repo, name)
+        .map_err(|e| format!("kept, could not fetch origin/{name} to check it: {e}"))?
+    else {
+        return Ok(());
+    };
+    // A hook may have pushed the rebased branch, which only HEAD contains.
+    let mut merged = false;
+    for merged_tip in [branch.tip_before_rebase.as_str(), "HEAD"] {
+        merged = merged
+            || okena_git::is_ancestor(repo, &tip, merged_tip).map_err(|e| {
+                format!("kept, could not tell whether origin/{name} is merged: {e}")
+            })?;
+    }
+    if !merged {
+        return Err(format!(
+            "kept, origin/{name} has commits that were not merged"
+        ));
+    }
+    okena_git::delete_remote_branch(repo, name, &tip).map_err(|e| format!("kept, {e}"))
 }
 
 /// `error` of a close that was refused after its merge phase, from where nothing
@@ -1686,7 +1723,7 @@ impl Workspace {
                 .revalidate()
                 .map_err(|error| error.to_string())?;
             checkout = phase.checkout;
-            merged_branch = Some(phase.branch);
+            merged_branch = phase.merged;
             did_stash = phase.did_stash;
         }
         // Recompute the git-derived values authoritatively (don't trust the client).
@@ -1714,12 +1751,6 @@ impl Workspace {
         let stash_enabled = stash && is_dirty;
         let fetch_enabled = fetch;
         let push_enabled = push;
-        // A branch may only be deleted once its work is merged and the checkout
-        // holding it is gone: either this call merges it, or an earlier phase did.
-        if merge_enabled {
-            merged_branch = Some(branch.clone());
-        }
-        let branch_to_delete = merged_branch.filter(|_| delete_branch);
 
         let folder = self.folder_for_project_or_parent(project_id);
         let folder_id = folder.map(|f| f.id.clone());
@@ -1730,7 +1761,7 @@ impl Workspace {
 
         // Step 1: If merge enabled, run the merge pipeline (pure git + headless
         // hooks — see `close_worktree_merge_git`; the daemon runs it off-reactor).
-        let merge_did_stash = if merge_enabled {
+        if merge_enabled {
             match close_worktree_merge_git(
                 stash_enabled,
                 fetch_enabled,
@@ -1748,7 +1779,14 @@ impl Workspace {
                 folder_name.as_deref(),
                 monitor.as_ref(),
             ) {
-                CloseWorktreeGitOutcome::Ok { did_stash } => did_stash,
+                CloseWorktreeGitOutcome::Ok {
+                    did_stash: stashed,
+                    merged,
+                } => {
+                    // A stash taken by an earlier phase of this close counts too.
+                    did_stash |= stashed;
+                    merged_branch = merged;
+                }
                 CloseWorktreeGitOutcome::RebaseConflict { error, hook_plan } => {
                     let (terminal_actions, hook_results) = hook_plan.map_or_else(
                         || (Vec::new(), Vec::new()),
@@ -1764,11 +1802,10 @@ impl Workspace {
                 }
                 CloseWorktreeGitOutcome::Err(e) => return Err(e),
             }
-        } else {
-            false
-        };
-        // A stash taken by an earlier phase of this same close counts as well.
-        let did_stash = did_stash || merge_did_stash;
+        }
+        // A branch may only be deleted once its work is merged and the checkout
+        // holding it is gone: either this call merged it, or an earlier phase did.
+        let branch_to_delete = merged_branch.filter(|_| delete_branch);
 
         let force_remove = is_dirty && !did_stash;
 
@@ -1880,7 +1917,7 @@ impl Workspace {
                 && let Some(branch) = branch_to_delete
                 && let Err(error) = delete_closed_worktree_branch(&main_repo_path, &branch)
             {
-                report_surviving_branch(&branch, &error, cx);
+                report_surviving_branch(&branch.name, &error, cx);
             }
             removed
         }
@@ -2307,7 +2344,7 @@ mod merge_pipeline_tests {
         CloseWorktreeGitOutcome, WorktreeRemovalPlan, WorktreeRemovalTarget, close_dirty_state,
         close_worktree_merge_git,
     };
-    use super::{delete_closed_worktree_branch, surviving_branch_toast};
+    use super::{MergedBranch, delete_closed_worktree_branch, surviving_branch_toast};
     use crate::hook_monitor::{HookMonitor, HookStatus};
     use crate::settings::{HooksConfig, ProjectHooks, WorktreeHooks};
     use std::path::Path;
@@ -2492,7 +2529,10 @@ mod merge_pipeline_tests {
 
         assert!(matches!(
             outcome,
-            CloseWorktreeGitOutcome::Ok { did_stash: false }
+            CloseWorktreeGitOutcome::Ok {
+                did_stash: false,
+                ..
+            }
         ));
         let history = monitor.history();
         assert_eq!(history.len(), 1);
@@ -2574,7 +2614,15 @@ mod merge_pipeline_tests {
         String::from_utf8_lossy(&output.stdout).into_owned()
     }
 
-    /// `git push --delete` always fails without an `origin`. Reporting that
+    /// `feature` as a close that had nothing to rebase leaves it.
+    fn merged_feature(repo: &Path) -> MergedBranch {
+        MergedBranch {
+            name: "feature".to_string(),
+            tip_before_rebase: rev_parse(repo, "refs/heads/feature"),
+        }
+    }
+
+    /// Fetching the remote branch fails without an `origin`. Reporting that
     /// would put a warning on every close in a repository that has no remote.
     #[test]
     fn a_repository_without_a_remote_reports_a_clean_branch_cleanup() {
@@ -2602,7 +2650,7 @@ mod merge_pipeline_tests {
         git(&["-C", path_str(&repo), "branch", "feature"]);
 
         assert_eq!(
-            delete_closed_worktree_branch(path_str(&repo), "feature"),
+            delete_closed_worktree_branch(path_str(&repo), &merged_feature(&repo)),
             Ok(())
         );
         assert!(!local_branches(&repo).contains("feature"));
@@ -2647,7 +2695,7 @@ mod merge_pipeline_tests {
         git(&["-C", path_str(&repo), "branch", "-f", "feature", "HEAD"]);
         git(&["-C", path_str(&repo), "reset", "-q", "--hard", "HEAD~1"]);
 
-        let outcome = delete_closed_worktree_branch(path_str(&repo), "feature");
+        let outcome = delete_closed_worktree_branch(path_str(&repo), &merged_feature(&repo));
 
         let error = outcome.expect_err("an unmerged branch is not deleted by `branch -d`");
         assert!(error.starts_with("local:"), "{error}");
@@ -2690,7 +2738,8 @@ mod merge_pipeline_tests {
             "feature",
         ]);
 
-        let held = delete_closed_worktree_branch(path_str(&main_repo), "feature");
+        let feature = merged_feature(&main_repo);
+        let held = delete_closed_worktree_branch(path_str(&main_repo), &feature);
         assert!(
             local_branches(&main_repo).contains("feature"),
             "git cannot delete a branch its worktree still holds"
@@ -2708,7 +2757,7 @@ mod merge_pipeline_tests {
             "--force",
             path_str(&worktree),
         ]);
-        let cleaned = delete_closed_worktree_branch(path_str(&main_repo), "feature");
+        let cleaned = delete_closed_worktree_branch(path_str(&main_repo), &feature);
 
         assert_eq!(cleaned, Ok(()));
         assert!(
@@ -2719,6 +2768,166 @@ mod merge_pipeline_tests {
             !local_branches(&remote).contains("feature"),
             "and so must the remote one"
         );
+    }
+
+    /// `feature` pushed with its upstream set and `main` moved on, so the close
+    /// has to rebase it. Returns the main repo, the worktree and the bare origin.
+    fn pushed_feature_behind_main(
+        fixture: &TestRepo,
+    ) -> (std::path::PathBuf, std::path::PathBuf, std::path::PathBuf) {
+        let (main_repo, worktree) = main_repo_with_feature_worktree(fixture);
+        let origin = fixture.root.join("origin.git");
+        let (main, origin_url) = (path_str(&main_repo), path_str(&origin));
+        git(&["init", "-q", "--bare", "-b", "main", origin_url]);
+        git(&["-C", main, "remote", "add", "origin", origin_url]);
+        git(&["-C", main, "push", "-q", "-u", "origin", "main", "feature"]);
+        std::fs::write(main_repo.join("later.txt"), "later\n").unwrap();
+        git(&["-C", main, "add", "later.txt"]);
+        git(&["-C", main, "commit", "-q", "-m", "later"]);
+        (main_repo, worktree, origin)
+    }
+
+    /// Commits to `feature` in another clone and pushes it to origin.
+    fn colleague_pushes_to_feature(fixture: &TestRepo, origin: &Path) -> String {
+        let clone = fixture.root.join("colleague");
+        let path = path_str(&clone);
+        git(&["clone", "-q", "-b", "feature", path_str(origin), path]);
+        git(&[
+            "-C",
+            path,
+            "-c",
+            "user.name=Colleague",
+            "-c",
+            "user.email=colleague@example.invalid",
+            "commit",
+            "-q",
+            "--allow-empty",
+            "-m",
+            "colleague",
+        ]);
+        git(&["-C", path, "push", "-q", "origin", "feature"]);
+        rev_parse(&clone, "HEAD")
+    }
+
+    /// Merges `feature`, removes its checkout, runs `before_delete` and then
+    /// deletes the branch, in the order a close does.
+    fn close_and_delete_feature(
+        main_repo: &Path,
+        worktree: &Path,
+        fetch: bool,
+        before_delete: impl FnOnce(),
+    ) -> Result<(), String> {
+        let outcome = close_worktree_merge_git(
+            false,
+            fetch,
+            false,
+            "p1",
+            "main",
+            "Project",
+            path_str(worktree),
+            "feature",
+            "main",
+            path_str(main_repo),
+            &HooksConfig::default(),
+            &HooksConfig::default(),
+            None,
+            None,
+            None,
+        );
+        let CloseWorktreeGitOutcome::Ok {
+            merged: Some(merged),
+            ..
+        } = outcome
+        else {
+            panic!("the close must merge");
+        };
+        assert_ne!(
+            rev_parse(main_repo, "feature"),
+            merged.tip_before_rebase,
+            "the fixture must make the close rebase"
+        );
+        git(&[
+            "-C",
+            path_str(main_repo),
+            "worktree",
+            "remove",
+            path_str(worktree),
+        ]);
+        before_delete();
+        delete_closed_worktree_branch(path_str(main_repo), &merged)
+    }
+
+    #[test]
+    fn a_pushed_branch_the_close_rebased_is_deleted_on_both_sides() {
+        let fixture = TestRepo::new();
+        let (main_repo, worktree, origin) = pushed_feature_behind_main(&fixture);
+
+        let deleted = close_and_delete_feature(&main_repo, &worktree, true, || {});
+
+        assert_eq!(deleted, Ok(()));
+        assert!(!local_branches(&main_repo).contains("feature"));
+        assert!(!local_branches(&origin).contains("feature"));
+    }
+
+    /// Nothing but the remote branch refers to a colleague's commit, whether
+    /// this repository fetched it before the close, or never.
+    #[test]
+    fn a_remote_branch_with_unmerged_commits_survives_the_close_and_says_so() {
+        for fetch in [true, false] {
+            let fixture = TestRepo::new();
+            let (main_repo, worktree, origin) = pushed_feature_behind_main(&fixture);
+            let theirs = colleague_pushes_to_feature(&fixture, &origin);
+
+            let error = close_and_delete_feature(&main_repo, &worktree, fetch, || {})
+                .expect_err("the remote branch must stay");
+
+            assert_eq!(rev_parse(&origin, "feature"), theirs, "fetch: {fetch}");
+            assert!(
+                error.contains("remote: kept, origin/feature has commits that were not merged"),
+                "{error}"
+            );
+        }
+    }
+
+    /// The window between the check and the deletion.
+    #[test]
+    fn a_remote_branch_that_moved_after_the_check_is_not_deleted() {
+        let fixture = TestRepo::new();
+        let (main_repo, _worktree, origin) = pushed_feature_behind_main(&fixture);
+        let checked = okena_git::fetch_remote_branch_tip(&main_repo, "feature")
+            .unwrap()
+            .expect("feature is on origin");
+        let theirs = colleague_pushes_to_feature(&fixture, &origin);
+
+        assert!(okena_git::delete_remote_branch(&main_repo, "feature", &checked).is_err());
+        assert_eq!(rev_parse(&origin, "feature"), theirs);
+    }
+
+    #[test]
+    fn a_remote_branch_that_cannot_be_fetched_survives_the_close_and_says_so() {
+        let fixture = TestRepo::new();
+        let (main_repo, worktree, origin) = pushed_feature_behind_main(&fixture);
+        let pushed = rev_parse(&origin, "feature");
+
+        // Only the fetch URL breaks; a push would still reach the origin.
+        let error = close_and_delete_feature(&main_repo, &worktree, false, || {
+            let main = path_str(&main_repo);
+            let gone = fixture.root.join("gone.git");
+            git(&[
+                "-C",
+                main,
+                "remote",
+                "set-url",
+                "--push",
+                "origin",
+                path_str(&origin),
+            ]);
+            git(&["-C", main, "remote", "set-url", "origin", path_str(&gone)]);
+        })
+        .expect_err("the remote branch must stay");
+
+        assert_eq!(rev_parse(&origin, "feature"), pushed);
+        assert!(error.contains("remote: kept, could not fetch"), "{error}");
     }
 
     /// The happy path with the remaining toggles on — the regression control for
@@ -2760,7 +2969,10 @@ mod merge_pipeline_tests {
 
         assert!(matches!(
             outcome,
-            CloseWorktreeGitOutcome::Ok { did_stash: false }
+            CloseWorktreeGitOutcome::Ok {
+                did_stash: false,
+                ..
+            }
         ));
         let merged = rev_parse(&main_repo, "main");
         assert_ne!(merged, feature_tip, "--no-ff must leave a merge commit");
