@@ -88,7 +88,7 @@ use okena_workspace::context::WorkspaceCx;
 use okena_workspace::focus::FocusManager;
 use okena_workspace::persistence::AppSettings;
 use okena_workspace::state::{
-    ProjectRuntimeQuiesce, TerminalBackendMigration, WindowId, Workspace,
+    MergedBranch, ProjectRuntimeQuiesce, TerminalBackendMigration, WindowId, Workspace,
 };
 use parking_lot::Mutex;
 use tokio::sync::{Semaphore, oneshot, watch};
@@ -2274,7 +2274,7 @@ pub(crate) fn spawn_background_worktree_removal(
     plan: WorktreeRemovalPlan,
     operation_epoch: u64,
     did_stash: bool,
-    branch_to_delete: Option<String>,
+    branch_to_delete: Option<MergedBranch>,
     extra_teardown_terminal_ids: &[String],
     global_hooks: &okena_workspace::persistence::HooksConfig,
     workspace: &Arc<Mutex<Workspace>>,
@@ -2374,7 +2374,7 @@ pub(crate) fn spawn_background_worktree_removal(
                         &branch,
                     )
                     .err()
-                    .map(|error| (branch, error))
+                    .map(|error| (branch.name, error))
                 });
             (plan, removal, dirty_hook, surviving_branch)
         })
@@ -2729,7 +2729,7 @@ fn spawn_merge_worktree_close(
                 let is_dirty = okena_git::has_uncommitted_changes(Path::new(&project_path));
                 let merge_enabled =
                     (!is_dirty || stash) && !branch.is_empty() && !default_branch.is_empty();
-                let outcome = if merge_enabled {
+                if merge_enabled {
                     close_worktree_merge_git(
                         stash && is_dirty,
                         fetch,
@@ -2748,9 +2748,11 @@ fn spawn_merge_worktree_close(
                         blocking_monitor.as_ref(),
                     )
                 } else {
-                    CloseWorktreeGitOutcome::Ok { did_stash: false }
-                };
-                (outcome, merge_enabled, branch)
+                    CloseWorktreeGitOutcome::Ok {
+                        did_stash: false,
+                        merged: None,
+                    }
+                }
             })
             .await;
 
@@ -2759,7 +2761,7 @@ fn spawn_merge_worktree_close(
             return;
         }
 
-        let (did_stash, merged, branch) = match outcome {
+        let (did_stash, merged) = match outcome {
             Err(error) => {
                 abort_background_worktree_close(
                     &project_id,
@@ -2772,7 +2774,7 @@ fn spawn_merge_worktree_close(
                 );
                 return;
             }
-            Ok((CloseWorktreeGitOutcome::Err(error), ..)) => {
+            Ok(CloseWorktreeGitOutcome::Err(error)) => {
                 abort_background_worktree_close(
                     &project_id,
                     operation_epoch,
@@ -2784,7 +2786,7 @@ fn spawn_merge_worktree_close(
                 );
                 return;
             }
-            Ok((CloseWorktreeGitOutcome::RebaseConflict { error, hook_plan }, ..)) => {
+            Ok(CloseWorktreeGitOutcome::RebaseConflict { error, hook_plan }) => {
                 if let Some(hook_plan) = hook_plan {
                     let outcome = okena_hooks::execute_hook_action_plan(
                         hook_plan,
@@ -2822,9 +2824,7 @@ fn spawn_merge_worktree_close(
                 );
                 return;
             }
-            Ok((CloseWorktreeGitOutcome::Ok { did_stash }, merged, branch)) => {
-                (did_stash, merged, branch)
-            }
+            Ok(CloseWorktreeGitOutcome::Ok { did_stash, merged }) => (did_stash, merged),
         };
 
         let has_before_remove = {
@@ -2845,7 +2845,7 @@ fn spawn_merge_worktree_close(
                         plan,
                         operation_epoch,
                         did_stash,
-                        (delete_branch && merged).then_some(branch),
+                        merged.filter(|_| delete_branch),
                         &[],
                         &global_hooks,
                         &workspace,
@@ -2883,10 +2883,10 @@ fn spawn_merge_worktree_close(
             &project_id,
             FinishedMergePhase {
                 checkout,
-                branch,
+                merged,
                 did_stash,
             },
-            delete_branch && merged,
+            delete_branch,
             &global_hooks,
             &settings.lock().process_sweep.protection(),
             &workspace,
@@ -11291,11 +11291,16 @@ mod tests {
             .expect("verified checkout");
         // A `post_merge` hook switched the checkout to another branch.
         git(&checkout_path, &["switch", "-q", "-c", "other"]);
+        let merged = MergedBranch {
+            name: "feature".to_string(),
+            tip_before_rebase: okena_git::local_branch_tip(&checkout_path, "feature")
+                .expect("feature tip"),
+        };
         let result = resume_worktree_close_after_merge(
             "wt1",
             FinishedMergePhase {
                 checkout,
-                branch: "feature".to_string(),
+                merged: Some(merged.clone()),
                 did_stash: true,
             },
             true,
@@ -11325,8 +11330,8 @@ mod tests {
             "the merge phase stashed; the pending close must say so"
         );
         assert_eq!(
-            pending.branch_to_delete.as_deref(),
-            Some("feature"),
+            pending.branch_to_delete,
+            Some(merged),
             "only the merged branch may be deleted"
         );
 

@@ -24,8 +24,8 @@ use std::path::{Path, PathBuf};
 pub use okena_layout::{LayoutNode, SplitDirection};
 pub use okena_state::{
     DropZone, FocusedTerminalState, FolderData, HookTerminalEntry, HookTerminalStatus,
-    PendingWorktreeClose, ProjectData, ProjectLayoutMode, SidebarTreeState, WindowBounds, WindowId,
-    WindowState, WorkspaceData, WorktreeMetadata, now_unix_seconds,
+    MergedBranch, PendingWorktreeClose, ProjectData, ProjectLayoutMode, SidebarTreeState,
+    WindowBounds, WindowId, WindowState, WorkspaceData, WorktreeMetadata, now_unix_seconds,
 };
 
 /// What a window is focused on, captured before a sync reshapes the layout.

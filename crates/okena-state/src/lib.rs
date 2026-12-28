@@ -18,7 +18,7 @@ mod workspace_data;
 pub use hooks_config::{HooksConfig, ProjectHooks, TerminalHooks, WorktreeHooks};
 pub use okena_layout::{LayoutNode, SplitDirection};
 pub use toast::{Toast, ToastAction, ToastActionStyle, ToastLevel};
-pub use transient::{DropZone, FocusedTerminalState, PendingWorktreeClose};
+pub use transient::{DropZone, FocusedTerminalState, MergedBranch, PendingWorktreeClose};
 pub use window_id::WindowId;
 pub use window_state::{
     ProjectLayoutMode, ProjectSortMode, SidebarTreeState, WindowBounds, WindowState,
