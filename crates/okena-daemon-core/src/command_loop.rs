@@ -81,7 +81,7 @@ use okena_workspace::actions::soft_close::{
     begin_soft_close_flow, close_now_flow, probe_busy, undo_soft_close_flow,
 };
 use okena_workspace::actions::worktree::{
-    FinishedMergePhase, LinkedCheckout, WorktreeRemovalPlan, worktree_placement,
+    FinishedMergePhase, LinkedCheckout, WorktreeRemovalPlan, with_stash_hint, worktree_placement,
 };
 use okena_workspace::context::WorkspaceCx;
 use okena_workspace::focus::FocusManager;
@@ -2453,8 +2453,9 @@ pub(crate) fn spawn_background_worktree_removal(
                             }
                             if let Some(hm) = &hook_monitor {
                                 hm.push_toast(okena_state::Toast::error(format!(
-                                    "Worktree checkout could not be removed and remains open at {}: {e}",
-                                    plan.worktree_path.display()
+                                    "Worktree checkout could not be removed and remains open at {}: {}",
+                                    plan.worktree_path.display(),
+                                    with_stash_hint(e, did_stash)
                                 )));
                             }
                         }
@@ -2823,15 +2824,6 @@ fn spawn_merge_worktree_close(
             }
         };
 
-        // The merge is done, so nothing pops the stash any more.
-        let not_closed = |error: String| {
-            if did_stash {
-                format!("{error}; your uncommitted changes are in `git stash list`")
-            } else {
-                error
-            }
-        };
-
         let has_before_remove = {
             let ws = workspace.lock();
             ws.project(&project_id).is_some_and(|project| {
@@ -2868,7 +2860,7 @@ fn spawn_merge_worktree_close(
                 Err(error) => abort_background_worktree_close(
                     &project_id,
                     operation_epoch,
-                    not_closed(error),
+                    with_stash_hint(error, did_stash),
                     &workspace,
                     &workspace_tick,
                     &hook_runner,
@@ -2905,7 +2897,7 @@ fn spawn_merge_worktree_close(
             abort_background_worktree_close(
                 &project_id,
                 operation_epoch,
-                not_closed(error),
+                with_stash_hint(error, did_stash),
                 &workspace,
                 &workspace_tick,
                 &hook_runner,

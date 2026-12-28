@@ -629,6 +629,16 @@ fn nothing_to_delete_on_remote(error: &str) -> bool {
         || error.contains("does not appear to be a git repository")
 }
 
+/// `error` of a close that was refused after its merge phase, from where nothing
+/// pops the stash any more.
+pub fn with_stash_hint(error: String, did_stash: bool) -> String {
+    if did_stash {
+        format!("{error}; your uncommitted changes are in `git stash list`")
+    } else {
+        error
+    }
+}
+
 /// Warning, not error: the close itself succeeded, only the branch is left.
 pub fn surviving_branch_toast(branch: &str, error: &str) -> okena_state::Toast {
     okena_state::Toast::warning(format!("Branch '{branch}' was not deleted")).with_detail(error)

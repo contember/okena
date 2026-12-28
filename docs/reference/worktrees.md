@@ -162,7 +162,7 @@ The close workflow runs these steps in order:
 8. Delete the merged branch, local and remote (if enabled)
 9. Run the `worktree_removed` hook (if configured)
 
-If any step fails, the operation stops and displays an error, except a failed push, which is only logged. Failed rebases are automatically aborted. Failed stashes are popped to restore the working state.
+If any step fails, the operation stops and displays an error, except a failed push or `post_merge` hook, which is only logged, and a branch that cannot be deleted, which shows a warning. Failed rebases are automatically aborted. Failed stashes are popped to restore the working state.
 
 The checkout to remove is fixed when the close starts. If a hook, or anything
 else, puts another checkout at its path meanwhile, the close is refused before
