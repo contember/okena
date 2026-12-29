@@ -1287,7 +1287,10 @@ mod tests {
             Some("usage_changed")
         );
 
-        assert!(store.revoke_token(&token_id));
+        assert_eq!(
+            store.revoke_token(&token_id),
+            crate::auth::Revocation::Revoked
+        );
 
         assert_eq!(
             next_frame_type_skipping_periodic(&mut socket)
@@ -1470,7 +1473,10 @@ mod tests {
         assert!(restarted.validate_token(&token));
         assert!(restarted.validate_token(&desktop));
         assert_eq!(restarted.list_tokens().len(), 1);
-        assert!(restarted.revoke_token(&listed[0].id));
+        assert_eq!(
+            restarted.revoke_token(&listed[0].id),
+            crate::auth::Revocation::Revoked
+        );
         assert!(!restarted.validate_token(&phone));
         assert!(restarted.validate_token(&token));
     }
@@ -1544,6 +1550,59 @@ mod tests {
             );
             assert_eq!(store.list_tokens().len(), listed, "{peer:?}");
         }
+
+        // It is one device from then on, and removing it spares the desktop.
+        let (_, body) = call_json(&mut router, "POST", "/v1/refresh", &desktop).await;
+        let off_host = body["token"].as_str().expect("a new token").to_string();
+        let before = store.list_tokens().len();
+        let (_, body) = call_json(&mut router, "POST", "/v1/refresh", &off_host).await;
+        let refreshed = body["token"].as_str().expect("a new token").to_string();
+        assert_eq!(store.list_tokens().len(), before);
+        let id = store.authenticate(&refreshed).expect("valid").token_id;
+        let uri = format!("/v1/tokens/{id}");
+        let (status, _) = call_json(&mut router, "DELETE", &uri, &desktop).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(!store.validate_token(&off_host));
+        assert!(!store.validate_token(&refreshed));
+        assert!(store.validate_token(&desktop));
+    }
+
+    #[tokio::test]
+    async fn the_cli_token_and_its_refresh_are_one_device() {
+        let dir = tempfile::tempdir().expect("temp config dir");
+        let cli = crate::local::mint_local_token_in(dir.path(), false)
+            .expect("mint")
+            .token;
+        let store = Arc::new(AuthStore::open_in(dir.path()));
+        let refreshed = store.refresh_token(&cli, true).expect("refresh");
+        let listed = store.list_tokens();
+        assert_eq!(listed.len(), 1);
+
+        store.revoke_token(&listed[0].id);
+
+        assert!(!store.validate_token(&cli));
+        assert!(!store.validate_token(&refreshed));
+    }
+
+    #[tokio::test]
+    async fn an_unsaved_removal_is_reported() {
+        let dir = tempfile::tempdir().expect("temp config dir");
+        let store = Arc::new(AuthStore::open_in(dir.path()));
+        let phone = paired_token(&store);
+        let other = paired_token(&store);
+        let mut router = test_router(store.clone());
+        let uri = format!("/v1/tokens/{}", store.list_tokens()[0].id);
+        let blocker = dir.path().join("remote_tokens.json.tmp");
+        std::fs::create_dir(&blocker).expect("block the write");
+
+        let (status, _) = call_json(&mut router, "DELETE", &uri, &other).await;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert!(!store.validate_token(&phone));
+
+        std::fs::remove_dir(&blocker).expect("unblock the write");
+        let (status, _) = call_json(&mut router, "DELETE", &uri, &other).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(!AuthStore::open_in(dir.path()).validate_token(&phone));
     }
 
     /// Connect over loopback TCP with a fresh token and read up to `auth_ok`.
