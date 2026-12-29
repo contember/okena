@@ -920,12 +920,9 @@ fn persisted_token(record: &TokenRecord) -> PersistedToken {
     }
 }
 
-/// Drop tokens over [`MAX_TOKENS`]. The desktop mints one at every start, so all
-/// but its newest [`DESKTOP_TOKENS_KEPT`] go before any paired device. Then the
-/// device with the most tokens loses its oldest, so that one device's refreshes
-/// cannot sign another out (a token without a pairing id counts as a device).
-/// `tokens` is ordered oldest first. Returns whether
-/// any was dropped.
+/// Drop tokens over [`MAX_TOKENS`], given oldest first: the desktop's surplus over
+/// [`DESKTOP_TOKENS_KEPT`], then the oldest of the device with the most, so that
+/// one device's refreshes cannot sign another out. Returns whether any went.
 fn evict_over_limit<T>(
     tokens: &mut Vec<T>,
     local_desktop: impl Fn(&T) -> bool,
@@ -2107,8 +2104,7 @@ mod tests {
         }
     }
 
-    /// Only a reload drops expired records from memory, so a daemon that runs for
-    /// long can hold many.
+    /// A daemon that runs for long can hold many expired records.
     #[test]
     fn expired_records_do_not_cost_a_device_its_old_token() {
         let store = test_store();
