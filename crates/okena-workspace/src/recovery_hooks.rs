@@ -425,7 +425,9 @@ fn persist(path: &Path, previous: Option<&str>, output: &str) -> Result<()> {
         file.persist(path)?;
     }
     #[cfg(unix)]
-    std::fs::File::open(dir)?.sync_all()?;
+    std::fs::File::open(dir)
+        .and_then(|directory| directory.sync_all())
+        .context("The hook file was updated, but syncing its directory failed.")?;
     Ok(())
 }
 

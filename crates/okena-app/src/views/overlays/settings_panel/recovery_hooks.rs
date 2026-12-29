@@ -61,7 +61,7 @@ fn run_check(hooks: &mut RecoveryHooks, edit: Option<Check>, cx: &mut Context<Wo
                     let error = edit.and_then(|check| {
                         RecoveryHooks::apply(&settings, &exe, &check)
                             .err()
-                            .map(|e| format!("Could not update the hook. {e}"))
+                            .map(|e| format!("Hook update error. {e}"))
                     });
                     (RecoveryHooks::inspect(&settings, &exe), error)
                 })
