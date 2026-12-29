@@ -433,6 +433,13 @@ impl AuthStore {
     /// Add a token to memory and to the file. Returns whether an old one was
     /// evicted.
     fn store_token(&self, inner: &mut AuthStoreInner, record: TokenRecord) -> bool {
+        // An expired record must not count against the limit. Unlike `is_expired`,
+        // this keeps one from the future: the clock may have stepped back.
+        let now = SystemTime::now();
+        inner.tokens.retain(|token| {
+            now.duration_since(token.created_at)
+                .map_or(true, |age| age < Duration::from_secs(TOKEN_TTL_SECS))
+        });
         inner.tokens.push(record);
         let evicted = evict_over_limit(
             &mut inner.tokens,
@@ -657,8 +664,8 @@ impl AuthStore {
 #[derive(Debug, PartialEq, Eq)]
 pub enum Revocation {
     Revoked,
-    /// Refused from now on, but the file still holds it: a restart before the
-    /// next successful write would let it back in.
+    /// Refused from now on, but the file still holds it, so a restart would let
+    /// it back in. Pairings, refreshes, reloads and removals retry the write.
     NotSaved,
     NotFound,
 }
@@ -916,7 +923,8 @@ fn persisted_token(record: &TokenRecord) -> PersistedToken {
 /// Drop tokens over [`MAX_TOKENS`]. The desktop mints one at every start, so all
 /// but its newest [`DESKTOP_TOKENS_KEPT`] go before any paired device. Then the
 /// device with the most tokens loses its oldest, so that one device's refreshes
-/// cannot sign another out. `tokens` is ordered oldest first. Returns whether
+/// cannot sign another out (a token without a pairing id counts as a device).
+/// `tokens` is ordered oldest first. Returns whether
 /// any was dropped.
 fn evict_over_limit<T>(
     tokens: &mut Vec<T>,
@@ -2097,5 +2105,48 @@ mod tests {
             assert_eq!(store.list_tokens().len(), 2);
             restart(&store);
         }
+    }
+
+    /// Only a reload drops expired records from memory, so a daemon that runs for
+    /// long can hold many.
+    #[test]
+    fn expired_records_do_not_cost_a_device_its_old_token() {
+        let store = test_store();
+        let phone = pair_token(&store);
+        let session = store.authenticate(&phone).unwrap();
+        let expired = SystemTime::now() - 15 * DAY;
+        let records: Vec<_> = (0..MAX_TOKENS - 1)
+            .map(|index| persisted(&format!("expired-{index}"), expired, false))
+            .map(|token| TokenRecord {
+                id: token.id,
+                token_hmac: token.token_hmac.into_bytes(),
+                created_at: expired,
+                last_use: Mutex::new(LastUse::default()),
+                name: None,
+                local_desktop: false,
+                pairing_id: None,
+                in_file: true,
+            })
+            .collect();
+        store.inner.lock().tokens.splice(0..0, records);
+
+        store.refresh_token(&phone, false).unwrap();
+
+        assert!(store.session_is_live(&session));
+        assert!(store.validate_token(&phone));
+    }
+
+    #[test]
+    fn a_clock_step_back_does_not_drop_a_token() {
+        let store = test_store();
+        let phone = pair_token(&store);
+        let created = store.inner.lock().tokens[0].created_at;
+        store.inner.lock().tokens[0].created_at = SystemTime::now() + Duration::from_secs(60);
+
+        let _ = pair_token(&store);
+
+        // The clock caught up.
+        store.inner.lock().tokens[0].created_at = created;
+        assert!(store.validate_token(&phone));
     }
 }
