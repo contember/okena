@@ -660,7 +660,7 @@ impl<D: ActionDispatch + Send + Sync> LayoutContainer<D> {
                     shell: None,
                     can_export_buffer: false,
                 }
-                .render("Start Page".to_owned(), false, None, cx),
+                .render(None, cx),
             );
         } else if !in_tab_group
             && !is_zoomed

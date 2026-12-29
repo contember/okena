@@ -526,15 +526,11 @@ impl ProjectColumn {
                         // A minimized terminal has no pane to carry the attention
                         // border, so its chip reports the same two signals.
                         let terminal = self.terminals.lock().get(&terminal_id).cloned();
-                        let terminal_name = project.terminal_display_name(
-                            &terminal_id,
-                            terminal.as_ref().and_then(|t| t.title()),
-                        );
                         let pane = project
                             .layout
                             .as_ref()
                             .and_then(|layout| layout.get_at_path(&layout_path));
-                        let indicator = TerminalIndicator::new(
+                        let (indicator, osc_title) = TerminalIndicator::for_pane(
                             self.workspace.read(cx),
                             pane,
                             terminal.as_deref(),
@@ -543,6 +539,7 @@ impl ProjectColumn {
                             &t,
                         );
 
+                        let terminal_name = project.terminal_display_name(&terminal_id, osc_title);
                         div()
                             .id(ElementId::Name(format!("minimized-{}", terminal_id).into()))
                             .cursor_pointer()
@@ -1184,13 +1181,11 @@ impl ProjectColumn {
     ) -> AnyElement {
         let t = theme(cx);
         let terminal = self.terminals.lock().get(terminal_id).cloned();
-        let label =
-            project.terminal_display_name(terminal_id, terminal.as_ref().and_then(|t| t.title()));
         let pane = project
             .layout
             .as_ref()
             .and_then(|layout| layout.get_at_path(&layout.find_terminal_path(terminal_id)?));
-        let indicator = TerminalIndicator::new(
+        let (indicator, osc_title) = TerminalIndicator::for_pane(
             self.workspace.read(cx),
             pane,
             terminal.as_deref(),
@@ -1198,6 +1193,7 @@ impl ProjectColumn {
             project.hook_terminals.contains_key(terminal_id),
             &t,
         );
+        let label = project.terminal_display_name(terminal_id, osc_title);
         h_flex()
             .min_w_0()
             .gap(px(4.0))
