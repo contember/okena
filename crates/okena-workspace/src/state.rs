@@ -352,6 +352,9 @@ pub struct Workspace {
     pub lifecycle: ProjectLifecycleTracker,
     /// Remote-sync coordination state (pending focus, remote snapshots).
     pub remote_sync: RemoteSyncState,
+    /// Local configuration only. Never persisted or sent to a daemon.
+    #[cfg(feature = "gpui")]
+    pub recovery_hooks: crate::recovery_hooks::RecoveryHooks,
     /// Per-project last-access timestamps, for "recently used" sorting.
     pub access_history: ProjectAccessHistory,
     /// Monotonic counter incremented only on persistent data mutations.
@@ -592,6 +595,8 @@ impl Workspace {
             data,
             lifecycle: ProjectLifecycleTracker::new(),
             remote_sync: RemoteSyncState::new(),
+            #[cfg(feature = "gpui")]
+            recovery_hooks: Default::default(),
             access_history: ProjectAccessHistory::new(),
             data_version: 0,
             data_replacement_epoch: 0,

@@ -8,6 +8,8 @@ mod components;
 mod controls;
 mod footer;
 mod header;
+mod recovery_hooks;
+pub(crate) use recovery_hooks::refresh_recovery_hooks;
 mod render_ai_proxy;
 mod render_extensions;
 mod render_font;
@@ -63,6 +65,7 @@ pub struct SettingsPanel {
     pub(super) project_dropdown_open: bool,
     pub(super) font_dropdown_open: Option<FontSetting>,
     pub(super) shell_dropdown_open: bool,
+    recovery_dialog: bool,
     pub(super) session_backend_dropdown_open: bool,
     pub(super) project_button_bounds: Option<Bounds<Pixels>>,
     pub(super) ui_font_button_bounds: Option<Bounds<Pixels>>,
@@ -926,6 +929,7 @@ impl SettingsPanel {
             project_dropdown_open: false,
             font_dropdown_open: None,
             shell_dropdown_open: false,
+            recovery_dialog: false,
             session_backend_dropdown_open: false,
             project_button_bounds: None,
             ui_font_button_bounds: None,
@@ -975,6 +979,18 @@ impl SettingsPanel {
             content_scroll: ScrollHandle::new(),
         };
 
+        let mut busy = panel.workspace.read(cx).recovery_hooks.busy;
+        cx.observe(&panel.workspace, move |_, workspace, cx| {
+            let next = workspace.read(cx).recovery_hooks.busy;
+            if next != busy {
+                busy = next;
+                cx.notify();
+            }
+        })
+        .detach();
+        if panel.active_category == SettingsCategory::Terminal {
+            refresh_recovery_hooks(&panel.workspace, None, cx);
+        }
         panel.load_paired_devices(cx);
         panel
     }
@@ -1096,6 +1112,9 @@ impl SettingsPanel {
     /// Switch the visible category, scrolling the content pane back to the top.
     pub(super) fn set_category(&mut self, category: SettingsCategory, cx: &mut Context<Self>) {
         self.stop_start_page_shortcut_recording(cx);
+        if category == SettingsCategory::Terminal {
+            refresh_recovery_hooks(&self.workspace, None, cx);
+        }
         self.active_category = category;
         self.close_all_dropdowns();
         self.content_scroll.set_offset(point(px(0.0), px(0.0)));
@@ -1458,7 +1477,10 @@ impl Render for SettingsPanel {
             .key_context("SettingsPanel")
             .items_center()
             .on_action(cx.listener(|this, _: &Cancel, _, cx| {
-                if this.has_open_dropdown() {
+                if this.recovery_dialog {
+                    this.recovery_dialog = false;
+                    cx.notify();
+                } else if this.has_open_dropdown() {
                     this.close_all_dropdowns();
                     cx.notify();
                 } else {
@@ -1572,6 +1594,9 @@ impl Render for SettingsPanel {
                         },
                     ),
             )
+            .when(self.recovery_dialog, |d| {
+                d.child(self.render_recovery_dialog(cx))
+            })
     }
 }
 

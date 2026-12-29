@@ -365,6 +365,30 @@ impl Okena {
             workspace
         });
         cx.set_global(GlobalWorkspace(workspace.clone()));
+        {
+            use crate::views::overlays::settings_panel::refresh_recovery_hooks;
+            let workspace = workspace.clone();
+            let settings = crate::settings::settings_entity(cx);
+            let key = |s: &okena_workspace::settings::AppSettings| {
+                (
+                    s.auto_resume_agent_sessions,
+                    s.extension_settings
+                        .get("claude-code")
+                        .and_then(|v| v.get("config_dir"))
+                        .cloned(),
+                )
+            };
+            let mut last = key(&settings.read(cx).settings);
+            refresh_recovery_hooks(&workspace, None, cx);
+            cx.observe(&settings, move |_, settings, cx| {
+                let next = key(&settings.read(cx).settings);
+                if last != next {
+                    last = next;
+                    refresh_recovery_hooks(&workspace, None, cx);
+                }
+            })
+            .detach();
+        }
 
         // Shared terminals registry — one per Okena instance, threaded into
         // every WindowView (main + extras). Each TerminalPane looks up the

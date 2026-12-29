@@ -1,0 +1,657 @@
+//! Inspect user-level SessionStart registrations. A configured hook is not proof
+//! of trust, delivery or a resumable conversation. Never execute config content.
+use crate::{claude_env::claude_pty_env_for_settings, settings::AppSettings};
+use anyhow::{Context, Result, bail, ensure};
+use serde::Deserialize;
+use serde_json::{Value, json, value::RawValue};
+use std::io::{ErrorKind, Read, Write};
+use std::path::{Path, PathBuf};
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Agent {
+    Codex,
+    Claude,
+}
+
+impl Agent {
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::Codex => "codex",
+            Self::Claude => "claude-code",
+        }
+    }
+
+    fn path(self, settings: &AppSettings) -> Result<PathBuf> {
+        let path = match self {
+            Self::Codex => std::env::var_os("CODEX_HOME")
+                .filter(|s| !s.is_empty())
+                .map(PathBuf::from)
+                .or_else(|| dirs::home_dir().map(|p| p.join(".codex")))
+                .context("Cannot locate Codex home")?
+                .join("hooks.json"),
+            Self::Claude => {
+                let overrides = claude_pty_env_for_settings(settings);
+                let dir = match overrides.first() {
+                    Some((_, Some(dir))) => PathBuf::from(dir),
+                    Some((_, None)) => dirs::home_dir()
+                        .context("Cannot locate Claude home")?
+                        .join(".claude"),
+                    None => std::env::var_os("CLAUDE_CONFIG_DIR")
+                        .map(PathBuf::from)
+                        .context("Cannot resolve the inherited Claude directory")?,
+                };
+                dir.join("settings.json")
+            }
+        };
+        ensure!(
+            path.is_absolute(),
+            "The configuration path must be absolute"
+        );
+        Ok(path)
+    }
+
+    // Use this installation, even when neither okena nor okena-cli is on PATH.
+    // The reporter reads OKENA_PROFILE from the pane, never from the installer.
+    fn group(self, exe: &Path) -> Result<Value> {
+        let path = exe.to_str().context("Unsupported executable path")?;
+        ensure!(
+            exe.is_absolute() && !path.contains(['\n', '\r']),
+            "Invalid executable path"
+        );
+        let id = self.id();
+        let sh = format!(
+            "if [ -n \"$OKENA_TERMINAL_ID\" ]; then '{}' agent report {id}; fi",
+            path.replace('\'', "'\\''")
+        );
+        let mut handler = json!({
+            "type": "command",
+            "statusMessage": "Okena session recovery",
+            "command": sh,
+            "timeout": 5
+        });
+        if cfg!(windows) {
+            // PowerShell treats typographic quotes as delimiters too.
+            ensure!(
+                !path.contains(['‘', '’', '‚', '‛']),
+                "Unsupported quotation mark in executable path"
+            );
+            // Redirect so PowerShell also waits for Windows GUI-subsystem builds.
+            let powershell = format!(
+                "if ($env:OKENA_TERMINAL_ID) {{ & '{}' agent report {id} >$null 2>&1 }}; exit 0",
+                path.replace('\'', "''")
+            );
+            match self {
+                Self::Codex => handler["commandWindows"] = json!(powershell),
+                Self::Claude => {
+                    handler["command"] = json!(powershell);
+                    handler["shell"] = json!("powershell");
+                }
+            }
+        }
+        Ok(json!({"hooks": [handler]}))
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Status {
+    Missing,
+    Installed,
+    OtherInstallation(PathBuf),
+    External,
+    Plugin,
+    Disabled,
+    Review,
+    Error(String),
+}
+
+impl Status {
+    pub fn configured(&self) -> bool {
+        matches!(self, Self::Installed | Self::External | Self::Plugin)
+    }
+
+    pub fn warning(&self, agent: Agent) -> &'static str {
+        match self {
+            Self::Missing => {
+                "No saved session. Install the hook in Settings → Terminal → Agent hooks."
+            }
+            Self::Disabled => {
+                "Hooks are disabled. Enable them in the agent, then resume the session."
+            }
+            Self::Error(_) | Self::Review | Self::OtherInstallation(_) => {
+                "No saved session. Check Settings → Terminal → Agent hooks."
+            }
+            _ if agent == Agent::Codex => {
+                "No saved session. Check trust in /hooks, then use /resume and send a prompt."
+            }
+            _ => "No saved session. Check /hooks, then use /resume.",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Check {
+    pub agent: Agent,
+    pub path: PathBuf,
+    pub status: Status,
+}
+
+#[derive(Default)]
+pub struct RecoveryHooks {
+    pub checks: Vec<Check>,
+    pub busy: bool,
+    pub recheck: bool,
+    pub error: Option<String>,
+}
+
+impl RecoveryHooks {
+    pub fn inspect(settings: &AppSettings, exe: &Path) -> Vec<Check> {
+        [Agent::Codex, Agent::Claude]
+            .into_iter()
+            .map(|agent| {
+                let mut path = PathBuf::new();
+                let status = (|| -> Result<Status> {
+                    path = agent.path(settings)?;
+                    inspect(agent, &path, exe, None)
+                })()
+                .unwrap_or_else(|e| Status::Error(e.to_string()));
+                Check {
+                    agent,
+                    path,
+                    status,
+                }
+            })
+            .collect()
+    }
+
+    /// Reject a stale dialog instead of silently editing a different account.
+    pub fn apply(settings: &AppSettings, exe: &Path, check: &Check) -> Result<()> {
+        let path = check.agent.path(settings)?;
+        ensure!(
+            path == check.path,
+            "The agent configuration path changed. Check again."
+        );
+        inspect(check.agent, &path, exe, Some(&check.status))?;
+        Ok(())
+    }
+
+    pub fn for_terminal(&self, id: &str) -> &[Check] {
+        use okena_transport::client::{LOCAL_DAEMON_CONNECTION_ID, is_remote_terminal};
+        if is_remote_terminal(id, LOCAL_DAEMON_CONNECTION_ID) {
+            &self.checks
+        } else {
+            &[]
+        }
+    }
+}
+
+fn read(path: &Path) -> Result<Option<String>> {
+    const LIMIT: u64 = 4 * 1024 * 1024;
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) => ensure!(
+            meta.is_file(),
+            "Expected a regular file. Check links manually."
+        ),
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.into()),
+    }
+    let mut text = String::new();
+    std::fs::File::open(path)?
+        .take(LIMIT + 1)
+        .read_to_string(&mut text)?;
+    ensure!(
+        text.len() as u64 <= LIMIT,
+        "Configuration file is too large"
+    );
+    Ok(Some(text))
+}
+
+// Keep the rest of the user's document byte-for-byte, including key order,
+// escaped strings and numbers. Serde rejects duplicate targeted keys.
+#[derive(Deserialize)]
+struct Document<'a> {
+    #[serde(borrow, default, deserialize_with = "present")]
+    hooks: Option<&'a RawValue>,
+    #[serde(rename = "disableAllHooks", default)]
+    disabled: bool,
+    #[serde(rename = "enabledPlugins", default)]
+    plugins: Value,
+}
+
+#[derive(Deserialize)]
+struct Events<'a> {
+    #[serde(rename = "SessionStart", borrow, default, deserialize_with = "present")]
+    start: Option<&'a RawValue>,
+}
+
+// A missing field can be created. Explicit null must fail validation.
+fn present<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<&'de RawValue>, D::Error> {
+    <&RawValue>::deserialize(d).map(Some)
+}
+
+fn inspect(agent: Agent, path: &Path, exe: &Path, edit: Option<&Status>) -> Result<Status> {
+    let owned = agent.group(exe)?;
+    let source = read(path)?;
+    let text = source.as_deref().unwrap_or("{}\n");
+    let root: &RawValue =
+        serde_json::from_str(text).context("Invalid JSON. Check the file manually.")?;
+    ensure!(root.get().starts_with('{'), "Expected a JSON object");
+    let doc: Document = serde_json::from_str(text).context("Invalid hook settings")?;
+    let events = doc.hooks.map(RawValue::get).unwrap_or("{}");
+    ensure!(events.starts_with('{'), "Expected an object under hooks");
+    let hooks: Events = serde_json::from_str(events).context("Invalid hook events")?;
+    let array = hooks.start.map(RawValue::get).unwrap_or("[]");
+    let groups: Vec<&RawValue> =
+        serde_json::from_str(array).context("Expected a SessionStart array")?;
+    let mut status = Status::Missing;
+    let mut own_index = None;
+    for (i, raw) in groups.iter().enumerate() {
+        let group: Value = serde_json::from_str(raw.get()).context("Invalid SessionStart entry")?;
+        if group == owned {
+            own_index = Some(i);
+            status = Status::Installed;
+        } else if let Some(previous) = other_installation(agent, &group) {
+            if own_index.is_none() {
+                own_index = Some(i);
+                status = Status::OtherInstallation(previous);
+            }
+        } else if let Some(found) = other_hook(agent, &group)?
+            && own_index.is_none()
+        {
+            status = found;
+        }
+    }
+
+    if agent == Agent::Claude {
+        if doc.disabled {
+            status = Status::Disabled;
+        } else if status == Status::Missing && doc.plugins["okena-lifecycle@okena"] == true {
+            status = Status::Plugin;
+        }
+    } else if let Some(config) = read(&path.with_file_name("config.toml"))? {
+        let config =
+            toml::from_str::<toml::Table>(&config).context("Cannot check Codex config.toml")?;
+        if config
+            .get("features")
+            .and_then(|v| v.get("hooks"))
+            .and_then(|v| v.as_bool())
+            == Some(false)
+        {
+            status = Status::Disabled;
+        } else if status == Status::Missing
+            && let Some(entries) = config.get("hooks").and_then(|v| v.get("SessionStart"))
+        {
+            for group in entries
+                .as_array()
+                .context("Invalid SessionStart in config.toml")?
+            {
+                if let Some(found) = other_hook(agent, &serde_json::to_value(group)?)? {
+                    status = found;
+                    break;
+                }
+            }
+        }
+    }
+
+    let Some(expected) = edit else {
+        return Ok(status);
+    };
+    ensure!(&status == expected, "Hook settings changed. Check again.");
+    let mut entries: Vec<_> = groups.iter().map(|v| v.get()).collect();
+    let new_group = serde_json::to_string(&owned)?;
+    match status {
+        Status::Missing => entries.push(&new_group),
+        Status::OtherInstallation(_) => {
+            entries[own_index.context("Missing registration")?] = &new_group;
+        }
+        Status::Installed => {
+            entries.remove(own_index.context("Missing registration")?);
+        }
+        _ => bail!("Only Okena's own registration can be changed here"),
+    }
+    let updated = format!("[{}]", entries.join(","));
+    let (target, replacement) = if hooks.start.is_some() {
+        (array, updated)
+    } else if doc.hooks.is_some() {
+        (events, add_key(events, "SessionStart", &updated))
+    } else {
+        (
+            root.get(),
+            add_key(
+                root.get(),
+                "hooks",
+                &format!(r#"{{"SessionStart":{updated}}}"#),
+            ),
+        )
+    };
+    // RawValue borrows its exact span from the original text. Searching for
+    // "[]" would also match unrelated arrays earlier in the document.
+    let offset = target.as_ptr() as usize - text.as_ptr() as usize;
+    let mut output = text.to_owned();
+    output.replace_range(offset..offset + target.len(), &replacement);
+    persist(path, source.as_deref(), &output)?;
+    Ok(status)
+}
+
+fn add_key(object: &str, key: &str, value: &str) -> String {
+    let prefix = &object[..object.len() - 1];
+    let comma = if prefix.trim_end() == "{" { "" } else { "," };
+    format!("{prefix}{comma}\n  \"{key}\": {value}\n}}")
+}
+
+// Recognize our complete template with a different executable. Never run,
+// stat or overwrite a custom command based on its name or a substring.
+fn other_installation(agent: Agent, group: &Value) -> Option<PathBuf> {
+    let handler = &group["hooks"][0];
+    let path = if cfg!(windows) {
+        handler
+            .get("commandWindows")
+            .unwrap_or(&handler["command"])
+            .as_str()?
+            .strip_prefix("if ($env:OKENA_TERMINAL_ID) { & '")?
+            .rsplit_once("' agent report ")?
+            .0
+            .replace("''", "'")
+    } else {
+        handler["command"]
+            .as_str()?
+            .strip_prefix("if [ -n \"$OKENA_TERMINAL_ID\" ]; then '")?
+            .rsplit_once("' agent report ")?
+            .0
+            .replace("'\\''", "'")
+    };
+    let path = PathBuf::from(path);
+    (agent.group(&path).ok()? == *group).then_some(path)
+}
+
+fn other_hook(agent: Agent, group: &Value) -> Result<Option<Status>> {
+    for h in group["hooks"]
+        .as_array()
+        .context("Invalid SessionStart hook group")?
+    {
+        if h["type"] != "command" {
+            continue;
+        }
+        let command = if cfg!(windows) && agent == Agent::Codex {
+            h.get("commandWindows")
+                .or_else(|| h.get("command_windows"))
+                .unwrap_or(&h["command"])
+        } else {
+            &h["command"]
+        };
+        let Some(command) = command.as_str() else {
+            continue;
+        };
+        if command.contains("okena") && command.contains(&format!("agent report {}", agent.id())) {
+            return Ok(Some(
+                if !matches!(group["matcher"].as_str(), None | Some("" | "*"))
+                    || h.get("if").is_some()
+                {
+                    Status::Review
+                } else {
+                    Status::External
+                },
+            ));
+        }
+        if h["statusMessage"] == "Okena session recovery" || command.contains("okena-agent-status")
+        {
+            return Ok(Some(Status::Review));
+        }
+    }
+    Ok(None)
+}
+
+fn persist(path: &Path, previous: Option<&str>, output: &str) -> Result<()> {
+    let dir = path.parent().context("Missing settings directory")?;
+    std::fs::create_dir_all(dir)?;
+    let mut file = tempfile::NamedTempFile::new_in(dir)?;
+    file.write_all(output.as_bytes())?;
+    if previous.is_some() {
+        let meta = std::fs::symlink_metadata(path)?;
+        ensure!(
+            meta.is_file() && !meta.permissions().readonly(),
+            "The configuration is read-only or linked"
+        );
+        #[cfg(unix)]
+        file.as_file().set_permissions(meta.permissions())?;
+    }
+    file.as_file().sync_all()?;
+    ensure!(
+        read(path)?.as_deref() == previous,
+        "The file changed. Check again."
+    );
+    if previous.is_none() {
+        file.persist_noclobber(path)?;
+    } else {
+        file.persist(path)?;
+    }
+    #[cfg(unix)]
+    std::fs::File::open(dir)?.sync_all()?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    #[test]
+    fn install_and_remove_one_registration_without_touching_siblings() {
+        let dir = tempfile::tempdir().unwrap();
+        let exe = dir.path().join("O'Kena $test & tools").join("okena.exe");
+        for agent in [Agent::Codex, Agent::Claude] {
+            let path = dir.path().join(agent.id());
+            let sibling = r#"{"hooks":[{"type":"command","command":"other"}]}"#;
+            let source = format!(
+                r#"  {{"label":"\u0061","hooks":{{"Stop":[],"SessionStart":[{sibling}]}},"number":1.00}}"#
+            );
+            fs::write(&path, &source).unwrap();
+            let check = |edit| inspect(agent, &path, &exe, edit);
+            assert_eq!(check(None).unwrap(), Status::Missing);
+            check(Some(&Status::Missing)).unwrap();
+            let installed = fs::read_to_string(&path).unwrap();
+            assert!(check(Some(&Status::Missing)).is_err());
+            assert_eq!(fs::read_to_string(&path).unwrap(), installed);
+            assert_eq!(check(None).unwrap(), Status::Installed);
+            let root: Value = serde_json::from_str(&installed).unwrap();
+            let groups = root["hooks"]["SessionStart"].as_array().unwrap();
+            assert_eq!(groups.len(), 2);
+            let handler = &groups[1]["hooks"][0];
+            assert_eq!(handler["statusMessage"], "Okena session recovery");
+            let command = if cfg!(windows) && agent == Agent::Codex {
+                &handler["commandWindows"]
+            } else {
+                &handler["command"]
+            }
+            .as_str()
+            .unwrap();
+            assert!(command.contains(&format!("agent report {}", agent.id())));
+            assert!(command.contains("OKENA_TERMINAL_ID"));
+            assert!(command.contains(if cfg!(windows) {
+                "O''Kena"
+            } else {
+                "O'\\''Kena"
+            }));
+            check(Some(&Status::Installed)).unwrap();
+            assert_eq!(fs::read_to_string(&path).unwrap(), source);
+        }
+    }
+
+    #[test]
+    fn missing_file_and_parent_sections_are_created_only_by_install() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("account/settings.json");
+        let exe = std::env::current_exe().unwrap();
+        for input in [
+            None,
+            Some("{}"),
+            Some(r#"{"hooks":{}}"#),
+            Some(r#"{"x":true,"hooks":{"Stop":[]}}"#),
+        ] {
+            if let Some(text) = input {
+                fs::write(&path, text).unwrap()
+            }
+            assert_eq!(
+                inspect(Agent::Claude, &path, &exe, None).unwrap(),
+                Status::Missing
+            );
+            assert_eq!(read(&path).unwrap().as_deref(), input);
+            inspect(Agent::Claude, &path, &exe, Some(&Status::Missing)).unwrap();
+            assert_eq!(
+                inspect(Agent::Claude, &path, &exe, None).unwrap(),
+                Status::Installed
+            );
+        }
+    }
+
+    #[test]
+    fn invalid_or_concurrently_modified_documents_are_left_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("hooks.json");
+        let exe = std::env::current_exe().unwrap();
+        for input in [
+            "",
+            "[]",
+            "{",
+            r#"{"hooks":null}"#,
+            r#"{"hooks":{},"hooks":{}}"#,
+            r#"{"hooks":{"SessionStart":null}}"#,
+            r#"{"hooks":{"SessionStart":[{}]}}"#,
+        ] {
+            fs::write(&path, input).unwrap();
+            assert!(inspect(Agent::Codex, &path, &exe, Some(&Status::Missing)).is_err());
+            assert_eq!(read(&path).unwrap().unwrap(), input);
+        }
+        assert!(persist(&path, Some("{}"), "new").is_err());
+        assert!(persist(&path, None, "new").is_err());
+    }
+
+    #[test]
+    fn external_hooks_plugin_and_disabled_settings_are_read_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let exe = std::env::current_exe().unwrap();
+        for (agent, input, status) in [
+            (
+                Agent::Claude,
+                r#"{"disableAllHooks":true}"#,
+                Status::Disabled,
+            ),
+            (
+                Agent::Claude,
+                r#"{"enabledPlugins":{"okena-lifecycle@okena":true}}"#,
+                Status::Plugin,
+            ),
+            (
+                Agent::Codex,
+                include_str!("../../../integrations/codex/hooks.json"),
+                Status::External,
+            ),
+            (
+                Agent::Claude,
+                include_str!("../../../integrations/claude-code/okena-lifecycle/hooks/hooks.json"),
+                Status::External,
+            ),
+            (
+                Agent::Claude,
+                r#"{"hooks":{"SessionStart":[{"matcher":"resume","hooks":[{"type":"command","command":"okena agent report claude-code"}]}]}}"#,
+                Status::Review,
+            ),
+        ] {
+            fs::write(&path, input).unwrap();
+            assert_eq!(inspect(agent, &path, &exe, None).unwrap(), status);
+            assert!(inspect(agent, &path, &exe, Some(&status)).is_err());
+            assert_eq!(read(&path).unwrap().unwrap(), input);
+        }
+    }
+
+    #[test]
+    fn codex_inline_registration_prevents_duplicate_json_install() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("hooks.json");
+        let exe = std::env::current_exe().unwrap();
+        fs::write(
+            dir.path().join("config.toml"),
+            r#"
+            [[hooks.SessionStart]]
+            [[hooks.SessionStart.hooks]]
+            type = "command"
+            command = "okena agent report codex"
+        "#,
+        )
+        .unwrap();
+        assert_eq!(
+            inspect(Agent::Codex, &path, &exe, None).unwrap(),
+            Status::External
+        );
+        assert!(inspect(Agent::Codex, &path, &exe, Some(&Status::Missing)).is_err());
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn replace_only_an_exact_registration_for_another_installation() {
+        let dir = tempfile::tempdir().unwrap();
+        let old = dir.path().join("O'Kena old").join("okena");
+        let exe = dir.path().join("okena");
+        for agent in [Agent::Codex, Agent::Claude] {
+            let path = dir.path().join(agent.id());
+            inspect(agent, &path, &old, Some(&Status::Missing)).unwrap();
+            let moved = inspect(agent, &path, &exe, None).unwrap();
+            assert_eq!(moved, Status::OtherInstallation(old.clone()));
+            assert!(!moved.configured());
+            inspect(agent, &path, &exe, Some(&moved)).unwrap();
+            assert_eq!(
+                inspect(agent, &path, &exe, None).unwrap(),
+                Status::Installed
+            );
+            let mut custom = agent.group(&old).unwrap();
+            custom["hooks"][0]["timeout"] = json!(9);
+            let source = json!({"hooks":{"SessionStart":[custom]}}).to_string();
+            fs::write(&path, &source).unwrap();
+            assert!(inspect(agent, &path, &exe, Some(&moved)).is_err());
+            assert_eq!(read(&path).unwrap().unwrap(), source);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn preserve_permissions_and_refuse_readonly_or_linked_files() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let link = dir.path().join("linked.json");
+        fs::write(&path, "{}").unwrap();
+        symlink(&path, &link).unwrap();
+        let install = |file| {
+            inspect(
+                Agent::Claude,
+                file,
+                Path::new("/usr/bin/okena"),
+                Some(&Status::Missing),
+            )
+        };
+        assert!(install(&link).is_err());
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o444)).unwrap();
+        assert!(install(&path).is_err());
+        assert_eq!(read(&path).unwrap().unwrap(), "{}");
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o640)).unwrap();
+        install(&path).unwrap();
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o640
+        );
+    }
+
+    #[test]
+    fn local_settings_are_not_evidence_for_other_daemons() {
+        let hooks = RecoveryHooks {
+            checks: vec![Check {
+                agent: Agent::Codex,
+                path: PathBuf::new(),
+                status: Status::Missing,
+            }],
+            ..Default::default()
+        };
+        assert_eq!(hooks.for_terminal("remote:local-daemon:id").len(), 1);
+        assert!(hooks.for_terminal("remote:other:id").is_empty());
+    }
+}
