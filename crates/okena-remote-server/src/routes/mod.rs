@@ -1303,6 +1303,102 @@ mod tests {
         );
     }
 
+    async fn call_json(
+        router: &mut Router,
+        method: &str,
+        uri: &str,
+        token: &str,
+    ) -> (StatusCode, serde_json::Value) {
+        let mut req = axum::http::Request::builder()
+            .method(method)
+            .uri(uri)
+            .header("authorization", format!("Bearer {token}"))
+            .body(Body::empty())
+            .expect("build request");
+        req.extensions_mut().insert(OFF_HOST);
+        let response = router.call(req).await.expect("the router is infallible");
+        let status = response.status();
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("read the body");
+        (status, serde_json::from_slice(&body).unwrap_or_default())
+    }
+
+    async fn stream_with_token(
+        addr: SocketAddr,
+        token: &str,
+    ) -> impl futures::Stream<Item = Result<TestFrame, TestFrameError>>
+    + futures::Sink<TestFrame, Error = TestFrameError>
+    + Unpin {
+        let mut socket = connect_stream(addr).await;
+        send_frame(
+            &mut socket,
+            serde_json::json!({ "type": "auth", "token": token }),
+        )
+        .await;
+        assert_eq!(
+            next_frame_type(&mut socket).await.as_deref(),
+            Some("auth_ok")
+        );
+        socket
+    }
+
+    /// okena#447: the token from before a refresh used to stay valid, and so did
+    /// the connection opened with it.
+    #[tokio::test]
+    async fn removing_a_refreshed_device_refuses_all_its_tokens_and_ends_its_streams() {
+        let store = Arc::new(AuthStore::with_secret(vec![7u8; 32]));
+        let other = paired_token(&store);
+        let old = paired_token(&store);
+        let mut router = test_router(store.clone());
+        let addr = spawn_stream_server(store).await;
+
+        let (status, body) = call_json(&mut router, "POST", "/v1/refresh", &old).await;
+        assert_eq!(status, StatusCode::OK);
+        let new = body["token"].as_str().expect("a new token").to_string();
+        let mut old_stream = stream_with_token(addr, &old).await;
+        let mut new_stream = stream_with_token(addr, &new).await;
+        let mut other_stream = stream_with_token(addr, &other).await;
+
+        // The device's newest row, the one a user would remove.
+        let (_, listed) = call_json(&mut router, "GET", "/v1/tokens", &other).await;
+        let id = listed["tokens"]
+            .as_array()
+            .and_then(|rows| rows.last())
+            .and_then(|row| row["id"].as_str())
+            .expect("the device is listed");
+        let uri = format!("/v1/tokens/{id}");
+        let (status, _) = call_json(&mut router, "DELETE", &uri, &other).await;
+        assert_eq!(status, StatusCode::OK);
+
+        for (name, token) in [("new", &new), ("old", &old)] {
+            for (method, uri) in [("GET", "/v1/tokens"), ("POST", "/v1/refresh")] {
+                let (status, _) = call_json(&mut router, method, uri, token).await;
+                assert_eq!(status, StatusCode::UNAUTHORIZED, "{name} token, {uri}");
+            }
+        }
+        for (name, stream) in [("new", &mut new_stream), ("old", &mut old_stream)] {
+            assert_eq!(
+                next_frame_type_skipping_periodic(stream).await.as_deref(),
+                Some("auth_failed"),
+                "{name} stream"
+            );
+            assert!(
+                next_frame_type_skipping_periodic(stream).await.is_none(),
+                "the daemon must close the {name} stream"
+            );
+        }
+
+        send_frame(&mut other_stream, serde_json::json!({ "type": "ping" })).await;
+        assert_eq!(
+            next_frame_type_skipping_periodic(&mut other_stream)
+                .await
+                .as_deref(),
+            Some("pong"),
+            "another device stays connected"
+        );
+    }
+
     /// okena#443: over loopback TCP every desktop start, reconnect and refresh
     /// used to show up in Settings, Devices.
     #[tokio::test]
