@@ -818,10 +818,12 @@ mod tests {
         let check = Check {
             agent: Agent::Codex,
             path: path.clone(),
-            status: Status::Missing,
+            // Never editable, so a broken guard cannot reach the real file.
+            status: Status::External,
         };
         let exe = std::env::current_exe().unwrap();
-        assert!(RecoveryHooks::apply(&AppSettings::default(), &exe, &check).is_err());
+        let error = RecoveryHooks::apply(&AppSettings::default(), &exe, &check).unwrap_err();
+        assert!(error.to_string().contains("path changed"), "{error}");
         assert!(!path.exists());
     }
 
