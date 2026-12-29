@@ -609,7 +609,7 @@ impl Sidebar {
             .and_then(|(layout, path)| layout.get_at_path(path));
         let is_start_page = pane.is_some_and(|pane| pane.start_page().is_some());
         let terminal = self.terminals.lock().get(terminal_id.as_str()).cloned();
-        let indicator = TerminalIndicator::new(
+        let (indicator, osc_title) = TerminalIndicator::for_pane(
             ws,
             pane,
             terminal.as_deref(),
@@ -621,7 +621,6 @@ impl Sidebar {
             ("Start Page".to_owned(), None)
         } else {
             let terminal = terminal.as_ref();
-            let osc_title = terminal.and_then(|t| t.title());
             let name = if let Some(custom_name) = terminal_names.get(terminal_id.as_str()) {
                 custom_name.clone()
             } else if let Some(p) = project {

@@ -111,26 +111,30 @@ fn navigation_button<D: ActionDispatch>(
 impl<D: ActionDispatch + Send + Sync> ZoomHeader<'_, D> {
     pub fn render(
         &self,
-        title: String,
-        is_hook: bool,
         terminal: Option<&okena_terminal::terminal::Terminal>,
         cx: &App,
     ) -> HeaderActionBar {
         let t = theme(cx);
         let id_suffix = "zoom";
-        let layout = self
-            .workspace
-            .read(cx)
-            .project(self.project_id)
-            .and_then(|p| p.layout.as_ref());
-        let indicator = super::terminal_indicator::TerminalIndicator::new(
+        let project = self.workspace.read(cx).project(self.project_id);
+        let layout = project.and_then(|p| p.layout.as_ref());
+        let pane = layout.and_then(|l| l.get_at_path(self.layout_path));
+        let start_page = pane.is_some_and(|p| p.start_page().is_some());
+        let named_pane = self.pane_id.zip(project).filter(|_| !start_page);
+        let is_hook = named_pane.is_some_and(|(id, p)| p.hook_terminals.contains_key(id));
+        let (indicator, osc_title) = super::terminal_indicator::TerminalIndicator::for_pane(
             self.workspace.read(cx),
-            layout.and_then(|l| l.get_at_path(self.layout_path)),
+            pane,
             terminal,
             true,
             is_hook,
             &t,
         );
+        let title = match named_pane {
+            Some((id, project)) => project.terminal_display_name(id, osc_title),
+            None if start_page => "Start Page".to_owned(),
+            None => "Terminal".to_owned(),
+        };
         let all_panes = layout
             .map(|layout| layout.collect_pane_ids())
             .unwrap_or_default();

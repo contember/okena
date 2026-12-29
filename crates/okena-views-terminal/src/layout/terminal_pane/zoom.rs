@@ -29,20 +29,6 @@ impl<D: ActionDispatch + Send + Sync> TerminalPane<D> {
     }
 
     pub(super) fn render_zoom_header(&self, cx: &Context<Self>) -> impl IntoElement {
-        let project = self.workspace.read(cx).project(&self.project_id);
-        let title = self
-            .terminal_id
-            .as_ref()
-            .zip(project)
-            .map(|(id, p)| {
-                p.terminal_display_name(id, self.terminal.as_ref().and_then(|t| t.title()))
-            })
-            .unwrap_or_else(|| "Terminal".to_owned());
-        let is_hook = self
-            .terminal_id
-            .as_ref()
-            .zip(project)
-            .is_some_and(|(id, p)| p.hook_terminals.contains_key(id));
         ZoomHeader {
             workspace: &self.workspace,
             request_broker: &self.request_broker,
@@ -55,6 +41,6 @@ impl<D: ActionDispatch + Send + Sync> TerminalPane<D> {
             shell: Some(self.shell_type.clone()),
             can_export_buffer: self.backend.supports_buffer_capture(),
         }
-        .render(title, is_hook, self.terminal.as_deref(), cx)
+        .render(self.terminal.as_deref(), cx)
     }
 }

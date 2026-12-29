@@ -10,6 +10,7 @@ use okena_core::{
 };
 use okena_terminal::terminal::Terminal;
 use okena_workspace::{
+    recovery_hooks::Check,
     remote_sync::AgentRecovery,
     state::{LayoutNode, Workspace},
 };
@@ -56,6 +57,18 @@ impl Kind {
         }
     }
 
+    fn detect(direct: Option<Self>, status: Option<&AgentStatus>) -> Self {
+        let reported = status
+            .and_then(|s| s.labels.get("app"))
+            .map_or(Kind::Terminal, |id| Kind::reported(id));
+        // A tool reporting its own progress, or an unnamed legacy hook,
+        // should not obscure a known direct launch.
+        match reported {
+            Kind::Codex | Kind::Claude => reported,
+            _ => direct.unwrap_or(reported),
+        }
+    }
+
     fn visual(self) -> (&'static str, &'static str) {
         match self {
             Self::Terminal => ("Terminal", "icons/terminal.svg"),
@@ -66,10 +79,34 @@ impl Kind {
     }
 }
 
+/// Use the same automatic title for the terminal menu's rename prefill.
+pub fn rename_title(terminal: &Terminal, shell: &ShellType) -> Option<String> {
+    let mut title = terminal.title()?;
+    if Kind::detect(Kind::direct(shell), terminal.agent_status().as_ref()) == Kind::Claude {
+        strip_claude_marker(&mut title);
+    }
+    Some(title)
+}
+
+/// Strip Claude's activity marker from automatic OSC titles. Custom names bypass this step.
+fn strip_claude_marker(title: &mut String) {
+    if let Some((prefix, label)) = title.split_once(' ')
+        && !label.trim().is_empty()
+        && matches!(
+            prefix.trim_end_matches('\u{fe0f}'),
+            "✳" | "✱" | "◐" | "◑" | "⠁" | "⠂" | "⠄" | "⠈" | "⠐" | "⠠"
+        )
+    {
+        title.drain(..prefix.len() + 1);
+    }
+}
+
 #[derive(Default)]
 struct State<'a> {
     shell: Option<&'a ShellType>,
+    checks: &'a [Check],
     status: Option<AgentStatus>,
+    osc_title: Option<&'a mut String>,
     bell: bool,
     minimized: bool,
     waiting: bool,
@@ -91,15 +128,18 @@ pub struct TerminalIndicator {
 }
 
 impl TerminalIndicator {
-    pub fn new(
+    /// Pair the indicator with the OSC title to display beside it.
+    pub fn for_pane(
         workspace: &Workspace,
         pane: Option<&LayoutNode>,
         terminal: Option<&Terminal>,
         active: bool,
         hook: bool,
         t: &ThemeColors,
-    ) -> Self {
+    ) -> (Self, Option<String>) {
+        let mut title = terminal.and_then(Terminal::title);
         let mut state = State {
+            osc_title: title.as_mut(),
             active,
             hook,
             ..Default::default()
@@ -118,6 +158,7 @@ impl TerminalIndicator {
             if let Some(id) = terminal_id {
                 state.shell = Some(shell_type);
                 recovery = workspace.remote_sync.agent_recovery(id);
+                state.checks = workspace.recovery_hooks.for_terminal(id);
             }
         }
         if let Some(terminal) = terminal {
@@ -126,21 +167,22 @@ impl TerminalIndicator {
             state.waiting = terminal.is_waiting_for_input();
             state.submitted = terminal.submitted_input();
         }
-        Self::resolve(state, recovery, t)
+        (Self::resolve(state, recovery, t), title)
     }
 
     fn resolve(state: State<'_>, recovery: AgentRecovery<'_>, t: &ThemeColors) -> Self {
-        let status = state.status.as_ref();
-        let reported = status
-            .and_then(|s| s.labels.get("app"))
-            .map_or(Kind::Terminal, |id| Kind::reported(id));
-        // A tool reporting its own progress, or an unnamed legacy hook,
-        // should not obscure a known direct launch.
-        let direct = state.shell.and_then(Kind::direct);
-        let kind = match reported {
-            Kind::Codex | Kind::Claude => reported,
-            _ => direct.unwrap_or(reported),
+        // The wire layout may leave an inherited Windows shell unresolved.
+        // WSL uses a different agent home, so keep the generic hint there.
+        #[cfg(windows)]
+        let checks = match state.shell {
+            Some(ShellType::Wsl { .. } | ShellType::Default) => &[][..],
+            _ => state.checks,
         };
+        #[cfg(not(windows))]
+        let checks = state.checks;
+        let status = state.status.as_ref();
+        let direct = state.shell.and_then(Kind::direct);
+        let kind = Kind::detect(direct, status);
         let (name, identity) = kind.visual();
         let name = if state.start_page {
             "Start Page"
@@ -193,7 +235,12 @@ impl TerminalIndicator {
             }
             AgentRecovery::Missing | AgentRecovery::Attached(_) if harness.is_some() && started => {
                 missing = true;
-                Some("No saved session. Check the hook or use /resume.".to_owned())
+                let hint = checks
+                    .iter()
+                    .find(|check| Some(check.agent.id()) == harness)
+                    .map(|check| check.status.warning(check.agent))
+                    .unwrap_or("No saved session. Check the hook or use /resume.");
+                Some(hint.to_owned())
             }
             _ => None,
         };
@@ -207,6 +254,11 @@ impl TerminalIndicator {
         } else {
             (identity, color)
         };
+        if kind == Kind::Claude
+            && let Some(title) = state.osc_title
+        {
+            strip_claude_marker(title);
+        }
         Self {
             path,
             color: icon_color,
@@ -271,6 +323,40 @@ mod tests {
     const ID: &str = "12345678-9abc-4def-8901-234567890abc";
 
     #[test]
+    fn claude_titles_omit_the_automatic_marker_even_under_a_bell_or_warning() {
+        let shell = ShellType::Program {
+            path: "claude.exe".into(),
+            args: vec![],
+        };
+        let render = |text: &str, shell, bell, recovery| {
+            let mut title = text.to_owned();
+            let state = State {
+                shell,
+                bell,
+                osc_title: Some(&mut title),
+                submitted: true,
+                ..Default::default()
+            };
+            (TerminalIndicator::resolve(state, recovery, &THEME), title)
+        };
+        for marker in ["✳", "✳\u{fe0f}", "◐", "◑", "⠂", "⠐"] {
+            let title = format!("{marker} Hook v rámci okna");
+            let (icon, label) = render(&title, Some(&shell), false, Unavailable);
+            assert_eq!(label, "Hook v rámci okna");
+            assert_eq!(icon.path, "icons/claude.svg");
+            assert_eq!(render(&title, None, false, Unavailable).1, title);
+        }
+        for (bell, path) in [(true, "icons/bell.svg"), (false, "icons/unlink.svg")] {
+            let (icon, label) = render("◐ Topic", Some(&shell), bell, Missing);
+            assert_eq!(icon.path, path);
+            assert_eq!(label, "Topic");
+        }
+        for title in ["✳", "✳ ", "✳keep", "Keep ✳ this", "⭐ Other"] {
+            assert_eq!(render(title, Some(&shell), false, Unavailable).1, title);
+        }
+    }
+
+    #[test]
     fn direct_program_and_wire_shell_share_icon_and_only_warn_when_enabled() {
         for shell in [
             ShellType::Program {
@@ -308,7 +394,7 @@ mod tests {
         }
     }
 
-    fn terminal_status(bytes: &[u8]) -> AgentStatus {
+    fn test_terminal(bytes: &[u8]) -> okena_terminal::terminal::Terminal {
         use okena_terminal::terminal::{Terminal, TerminalSize, TerminalTransport};
         struct Sink;
         impl TerminalTransport for Sink {
@@ -325,7 +411,37 @@ mod tests {
             String::new(),
         );
         terminal.process_output(bytes);
-        terminal.agent_status().expect("parsed status")
+        terminal
+    }
+
+    fn terminal_status(bytes: &[u8]) -> AgentStatus {
+        test_terminal(bytes).agent_status().expect("parsed status")
+    }
+
+    #[test]
+    fn rename_uses_the_same_osc_label_without_changing_the_terminal_title() {
+        let terminal = test_terminal(b"");
+        let claude = ShellType::Program {
+            path: "claude".into(),
+            args: vec![],
+        };
+        for frame in ["◐", "◑", "✳"] {
+            let raw = format!("{frame} Topic");
+            terminal.process_output(format!("\x1b]2;{raw}\x07").as_bytes());
+            assert_eq!(
+                super::rename_title(&terminal, &claude).as_deref(),
+                Some("Topic")
+            );
+            assert_eq!(
+                super::rename_title(&terminal, &ShellType::Default),
+                Some(raw)
+            );
+        }
+        terminal.process_output(b"\x1b]7501;state=working:app=claude-code\x07");
+        assert_eq!(
+            super::rename_title(&terminal, &ShellType::Default).as_deref(),
+            Some("Topic")
+        );
     }
 
     #[test]
@@ -352,6 +468,72 @@ mod tests {
         // Inside a shell, the Enter that launched the agent is not a prompt.
         assert_eq!(path(None, Some(idle), true), "icons/codex.svg");
         assert_eq!(path(None, Some(working), false), "icons/unlink.svg");
+    }
+
+    #[test]
+    fn local_hook_status_only_changes_the_action_on_a_missing_link() {
+        use okena_workspace::recovery_hooks::{Agent, Check, Status};
+        let shell = ShellType::Program {
+            path: "codex.cmd".into(),
+            args: vec![],
+        };
+        for (status, action) in [
+            (Status::Missing, "Install the hook"),
+            (Status::Installed, "/resume"),
+            (Status::Disabled { installed: false }, "Enable"),
+            (Status::Error("private path".into()), "Check Settings"),
+        ] {
+            let checks = [Check {
+                agent: Agent::Codex,
+                path: Default::default(),
+                status,
+            }];
+            let render = |recovery| {
+                TerminalIndicator::resolve(
+                    State {
+                        shell: Some(&shell),
+                        submitted: true,
+                        checks: &checks,
+                        ..Default::default()
+                    },
+                    recovery,
+                    &THEME,
+                )
+            };
+            let missing = render(Missing);
+            assert_eq!(missing.path, "icons/unlink.svg");
+            let note = missing.note().unwrap();
+            assert!(note.contains(action));
+            assert!(!note.contains("private path"));
+            assert!(render(Unavailable).detail.is_none());
+            let saved = okena_core::api::ApiAgentAttachment {
+                agent: "codex".into(),
+                session_id: ID.into(),
+            };
+            assert!(render(Attached(&saved)).detail.unwrap().contains(ID));
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn wsl_and_unresolved_shells_do_not_recommend_a_windows_hook() {
+        use okena_workspace::recovery_hooks::{Agent, Check, Status};
+        let checks = [Check {
+            agent: Agent::Codex,
+            path: Default::default(),
+            status: Status::Missing,
+        }];
+        for shell in [ShellType::Wsl { distro: None }, ShellType::Default] {
+            let state = State {
+                shell: Some(&shell),
+                checks: &checks,
+                status: Some(terminal_status(b"\x1b]7501;state=working:app=codex\x07")),
+                ..Default::default()
+            };
+            let warning = TerminalIndicator::resolve(state, Missing, &THEME);
+            assert_eq!(warning.path, "icons/unlink.svg");
+            assert!(!warning.note().unwrap().contains("Install"));
+        }
     }
 
     #[test]

@@ -12,6 +12,7 @@ use gpui::*;
 
 use okena_core::api::ActionRequest;
 use okena_views_terminal::ActionDispatch;
+use okena_views_terminal::layout::terminal_indicator::rename_title;
 use okena_workspace::settings::StartPageButton;
 
 use super::WindowView;
@@ -1471,27 +1472,19 @@ impl WindowView {
                         can_export_buffer,
                         invocation,
                     } => {
-                        let (has_bell, osc_title) = {
-                            let terminals = self.terminals.lock();
-                            terminals
-                                .get(&terminal_id)
-                                .map_or((false, None), |terminal| {
-                                    (terminal.has_bell(), terminal.title())
-                                })
-                        };
-                        let (current_name, current_shell) = {
-                            let workspace = self.workspace.read(cx);
-                            let name = workspace
-                                .project(&project_id)
-                                .map(|project| {
-                                    project.terminal_display_name(&terminal_id, osc_title)
-                                })
-                                .unwrap_or_else(|| "Terminal".to_string());
-                            let shell = workspace
-                                .get_terminal_shell(&project_id, &layout_path)
-                                .unwrap_or_default();
-                            (name, shell)
-                        };
+                        let terminal = self.terminals.lock().get(&terminal_id).cloned();
+                        let has_bell = terminal.as_ref().is_some_and(|t| t.has_bell());
+                        let workspace = self.workspace.read(cx);
+                        let current_shell = workspace
+                            .get_terminal_shell(&project_id, &layout_path)
+                            .unwrap_or_default();
+                        let title = terminal
+                            .as_ref()
+                            .and_then(|t| rename_title(t, &current_shell));
+                        let current_name = workspace
+                            .project(&project_id)
+                            .map(|p| p.terminal_display_name(&terminal_id, title))
+                            .unwrap_or_else(|| "Terminal".to_string());
                         self.overlay_manager.update(cx, |manager, cx| {
                             manager.show_terminal_menu(
                                 terminal_id,

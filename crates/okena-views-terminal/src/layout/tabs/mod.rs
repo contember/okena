@@ -262,7 +262,7 @@ impl<D: ActionDispatch + Send + Sync> LayoutContainer<D> {
             let is_hook = terminal_id.as_ref().is_some_and(|tid| {
                 project_for_names.as_ref().is_some_and(|p| p.hook_terminals.contains_key(tid))
             });
-            let indicator = TerminalIndicator::new(
+            let (indicator, osc_title) = TerminalIndicator::for_pane(
                 workspace_reader, Some(child), terminal.as_deref(), is_active, is_hook, &t,
             );
             let tooltip = indicator.clone();
@@ -271,7 +271,6 @@ impl<D: ActionDispatch + Send + Sync> LayoutContainer<D> {
                 "Start Page".to_owned()
             } else if let Some(ref tid) = terminal_id {
                 if let Some(ref p) = project_for_names {
-                    let osc_title = terminal.as_ref().and_then(|t| t.title());
                     p.terminal_display_name(tid, osc_title)
                 } else {
                     format!("Tab {}", i + 1)

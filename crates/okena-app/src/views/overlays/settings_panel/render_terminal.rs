@@ -75,6 +75,9 @@ impl SettingsPanel {
                     |state, val, cx| state.set_auto_resume_agent_sessions(val, cx),
                     cx,
                 ))
+                .when(s.auto_resume_agent_sessions, |d| {
+                    d.child(self.render_recovery_summary(cx))
+                })
                 .child(self.render_toggle(
                     "expand-terminal-list-on-open",
                     "Expand Terminal List When Opening a New Terminal",
