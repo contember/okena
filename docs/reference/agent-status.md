@@ -352,7 +352,9 @@ external edits.
   and profiles sharing that agent configuration. **Remove** is available for
   an exact match to this installation. **Replace** switches a registration
   pointing to another copy of Okena to this executable. Review the changed
-  command again in the agent.
+  command again in the agent. A symlinked configuration file stays a link; the
+  file it points to is changed. If this copy of Okena is later moved or
+  deleted, the hook does nothing.
   Turning off auto-resume hides recovery details and leaves hooks in place.
 - **Codex** uses `$CODEX_HOME/hooks.json` (default `~/.codex/hooks.json`).
   Okena also checks for inline registrations in the adjacent `config.toml`.

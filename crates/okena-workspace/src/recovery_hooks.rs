@@ -59,8 +59,10 @@ impl Agent {
             "Invalid executable path"
         );
         let id = self.id();
+        // Stay silent and succeed even when this executable has moved: agents
+        // show a failing hook and feed its stdout to the model.
         let sh = format!(
-            "if [ -n \"$OKENA_TERMINAL_ID\" ]; then '{}' agent report {id}; fi",
+            "if [ -n \"$OKENA_TERMINAL_ID\" ]; then '{}' agent report {id} >/dev/null 2>&1 || true; fi",
             path.replace('\'', "'\\''")
         );
         let mut handler = json!({
@@ -184,14 +186,18 @@ impl RecoveryHooks {
     }
 }
 
+fn is_link(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok_and(|meta| meta.is_symlink())
+}
+
 fn read(path: &Path) -> Result<Option<String>> {
     const LIMIT: u64 = 4 * 1024 * 1024;
-    match std::fs::symlink_metadata(path) {
-        Ok(meta) => ensure!(
-            meta.is_file(),
-            "Expected a regular file. Check links manually."
-        ),
-        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+    match std::fs::metadata(path) {
+        Ok(meta) => ensure!(meta.is_file(), "Expected a regular file"),
+        Err(e) if e.kind() == ErrorKind::NotFound => {
+            ensure!(!is_link(path), "The configuration is a broken link");
+            return Ok(None);
+        }
         Err(e) => return Err(e.into()),
     }
     let mut text = String::new();
@@ -401,15 +407,21 @@ fn other_hook(agent: Agent, group: &Value) -> Result<Option<Status>> {
 }
 
 fn persist(path: &Path, previous: Option<&str>, output: &str) -> Result<()> {
-    let dir = path.parent().context("Missing settings directory")?;
+    // Replace the file behind a dotfiles link, never the link itself.
+    let target = if is_link(path) {
+        std::fs::canonicalize(path)?
+    } else {
+        path.to_owned()
+    };
+    let dir = target.parent().context("Missing settings directory")?;
     std::fs::create_dir_all(dir)?;
     let mut file = tempfile::NamedTempFile::new_in(dir)?;
     file.write_all(output.as_bytes())?;
     if previous.is_some() {
-        let meta = std::fs::symlink_metadata(path)?;
+        let meta = std::fs::metadata(&target)?;
         ensure!(
-            meta.is_file() && !meta.permissions().readonly(),
-            "The configuration is read-only or linked"
+            !meta.permissions().readonly(),
+            "The configuration is read-only"
         );
         #[cfg(unix)]
         file.as_file().set_permissions(meta.permissions())?;
@@ -420,9 +432,9 @@ fn persist(path: &Path, previous: Option<&str>, output: &str) -> Result<()> {
         "The file changed. Check again."
     );
     if previous.is_none() {
-        file.persist_noclobber(path)?;
+        file.persist_noclobber(&target)?;
     } else {
-        file.persist(path)?;
+        file.persist(&target)?;
     }
     #[cfg(unix)]
     std::fs::File::open(dir)
@@ -616,31 +628,98 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn preserve_permissions_and_refuse_readonly_or_linked_files() {
-        use std::os::unix::fs::{PermissionsExt, symlink};
+    fn preserve_permissions_and_refuse_readonly_files() {
+        use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("settings.json");
-        let link = dir.path().join("linked.json");
         fs::write(&path, "{}").unwrap();
-        symlink(&path, &link).unwrap();
-        let install = |file| {
+        let install = || {
             inspect(
                 Agent::Claude,
-                file,
+                &path,
                 Path::new("/usr/bin/okena"),
                 Some(&Status::Missing),
             )
         };
-        assert!(install(&link).is_err());
         fs::set_permissions(&path, fs::Permissions::from_mode(0o444)).unwrap();
-        assert!(install(&path).is_err());
+        assert!(install().is_err());
         assert_eq!(read(&path).unwrap().unwrap(), "{}");
         fs::set_permissions(&path, fs::Permissions::from_mode(0o640)).unwrap();
-        install(&path).unwrap();
+        install().unwrap();
         assert_eq!(
             fs::metadata(&path).unwrap().permissions().mode() & 0o777,
             0o640
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn linked_dotfiles_are_edited_in_place_and_stay_linked() {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir().unwrap();
+        let dotfiles = dir.path().join("dotfiles");
+        let home = dir.path().join("home");
+        fs::create_dir_all(&dotfiles).unwrap();
+        fs::create_dir_all(&home).unwrap();
+        let exe = Path::new("/usr/bin/okena");
+        for (agent, name) in [
+            (Agent::Codex, "hooks.json"),
+            (Agent::Claude, "settings.json"),
+        ] {
+            let link = home.join(name);
+            fs::write(dotfiles.join(name), r#"{"model":"x"}"#).unwrap();
+            fs::write(dotfiles.join("config.toml"), "model = 'x'").unwrap();
+            symlink(Path::new("../dotfiles").join(name), &link).unwrap();
+            let _ = symlink("../dotfiles/config.toml", home.join("config.toml"));
+            inspect(agent, &link, exe, Some(&Status::Missing)).unwrap();
+            assert!(fs::symlink_metadata(&link).unwrap().is_symlink());
+            let text = fs::read_to_string(dotfiles.join(name)).unwrap();
+            assert!(text.contains(r#""model":"x""#) && text.contains("agent report"));
+            assert_eq!(inspect(agent, &link, exe, None).unwrap(), Status::Installed);
+        }
+        let broken = home.join("broken.json");
+        symlink("missing.json", &broken).unwrap();
+        assert!(inspect(Agent::Claude, &broken, exe, Some(&Status::Missing)).is_err());
+        assert!(fs::symlink_metadata(&broken).unwrap().is_symlink());
+        assert!(!home.join("missing.json").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_moved_or_failing_okena_never_disturbs_the_agent() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let exe = dir.path().join("O'Kena $(touch pwned) `id`");
+        let run = |terminal: Option<&str>| {
+            let group = Agent::Claude.group(&exe).unwrap();
+            let mut sh = std::process::Command::new("sh");
+            sh.args(["-c", group["hooks"][0]["command"].as_str().unwrap()])
+                .current_dir(dir.path())
+                .env_remove("OKENA_TERMINAL_ID")
+                .stdin(std::process::Stdio::null());
+            if let Some(id) = terminal {
+                sh.env("OKENA_TERMINAL_ID", id);
+            }
+            let out = sh.output().unwrap();
+            assert!(out.status.success(), "{out:?}");
+            assert!(out.stdout.is_empty() && out.stderr.is_empty(), "{out:?}");
+        };
+        let ran = dir.path().join("ran");
+        run(Some("id"));
+        fs::write(
+            &exe,
+            "#!/bin/sh\necho \"$@\" | tee ran\necho oops >&2\nexit 3\n",
+        )
+        .unwrap();
+        fs::set_permissions(&exe, fs::Permissions::from_mode(0o755)).unwrap();
+        run(None);
+        assert!(!ran.exists());
+        run(Some("'; touch pwned; '"));
+        assert_eq!(
+            fs::read_to_string(&ran).unwrap(),
+            "agent report claude-code\n"
+        );
+        assert!(!dir.path().join("pwned").exists());
     }
 
     #[test]
