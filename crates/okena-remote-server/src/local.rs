@@ -303,6 +303,7 @@ pub(crate) fn mint_local_token_in(dir: &Path, local_desktop: bool) -> Result<Min
         last_used_at: None,
         local_desktop,
         name: None,
+        pairing_id: (!local_desktop).then(auth::new_pairing_id),
     };
     auth::append_persisted_token(&dir.join("remote_tokens.json"), persisted)
         .map_err(|e| format!("Failed to write remote_tokens.json: {e}"))?;
@@ -1290,7 +1291,7 @@ pub fn list_paired_devices(endpoint: &DaemonEndpoint) -> Result<Vec<TokenInfo>, 
     Ok(body.tokens)
 }
 
-/// Revoke one paired device by token id (`DELETE /v1/tokens/{id}`).
+/// Remove one paired device by its listed id (`DELETE /v1/tokens/{id}`).
 pub fn revoke_paired_device(endpoint: &DaemonEndpoint, id: &str) -> Result<(), String> {
     let (client, url) = endpoint.client_and_url(&format!("/v1/tokens/{id}"));
     let resp = client

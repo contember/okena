@@ -37,11 +37,18 @@ pub struct TokenRecord {
     pub name: Option<String>,
     /// See [`PersistedToken::local_desktop`].
     pub local_desktop: bool,
+    /// See [`PersistedToken::pairing_id`].
+    pub pairing_id: Option<String>,
     /// Whether the file has held this record.
     in_file: bool,
 }
 
 impl TokenRecord {
+    /// The id its device is listed under and removed by.
+    fn device_id(&self) -> &str {
+        self.pairing_id.as_deref().unwrap_or(&self.id)
+    }
+
     fn is_expired(&self, now: SystemTime) -> bool {
         now.duration_since(self.created_at).unwrap_or(Duration::MAX)
             >= Duration::from_secs(TOKEN_TTL_SECS)
@@ -158,7 +165,8 @@ struct AuthStoreInner {
     code_created_at: Instant,
     /// Stored token records (HMAC digests only)
     tokens: Vec<TokenRecord>,
-    /// Ids of revoked tokens the file still holds, because removing them failed.
+    /// Revoked token and pairing ids the file still holds, because removing them
+    /// failed.
     unsaved_revocations: Vec<String>,
     /// Rate limiter for pairing
     rate_limiter: RateLimiter,
@@ -338,6 +346,7 @@ impl AuthStore {
             }),
             name,
             local_desktop: false,
+            pairing_id: Some(new_pairing_id()),
             in_file: false,
         };
         let evicted = self.store_token(&mut inner, record);
@@ -424,8 +433,19 @@ impl AuthStore {
     /// Add a token to memory and to the file. Returns whether an old one was
     /// evicted.
     fn store_token(&self, inner: &mut AuthStoreInner, record: TokenRecord) -> bool {
+        // An expired record must not count against the limit. Unlike `is_expired`,
+        // this keeps one from the future: the clock may have stepped back.
+        let now = SystemTime::now();
+        inner.tokens.retain(|token| {
+            now.duration_since(token.created_at)
+                .map_or(true, |age| age < Duration::from_secs(TOKEN_TTL_SECS))
+        });
         inner.tokens.push(record);
-        let evicted = evict_over_limit(&mut inner.tokens, |token| token.local_desktop);
+        let evicted = evict_over_limit(
+            &mut inner.tokens,
+            |token| token.local_desktop,
+            TokenRecord::device_id,
+        );
         self.save_pending(inner);
         evicted
     }
@@ -434,15 +454,12 @@ impl AuthStore {
     /// those an earlier write failed on. Writes no other token: one that was
     /// removed from the file must not come back.
     fn save_pending(&self, inner: &mut AuthStoreInner) {
-        inner.unsaved_revocations.retain(|id| {
-            match remove_persisted_token(&self.tokens_path, id) {
-                Ok(()) => false,
-                Err(error) => {
-                    log::error!("Failed to persist token revocation: {error}");
-                    true
-                }
+        if !inner.unsaved_revocations.is_empty() {
+            match remove_persisted_tokens(&self.tokens_path, &inner.unsaved_revocations) {
+                Ok(()) => inner.unsaved_revocations.clear(),
+                Err(error) => log::error!("Failed to persist token revocation: {error}"),
             }
-        });
+        }
         for record in inner.tokens.iter_mut().filter(|record| !record.in_file) {
             match append_persisted_token(&self.tokens_path, persisted_token(record)) {
                 Ok(()) => record.in_file = true,
@@ -458,44 +475,74 @@ impl AuthStore {
         self.revocations.send_modify(|epoch| *epoch += 1);
     }
 
-    /// List the paired devices: every non-expired token with metadata, except
-    /// the local desktop's own.
+    /// List the paired devices, one entry per pairing, except the local desktop.
+    /// An entry spans the device's valid tokens: created with the oldest,
+    /// expiring with the newest.
     pub fn list_tokens(&self) -> Vec<TokenInfo> {
         let inner = self.inner.lock();
         let now = SystemTime::now();
-        inner
-            .tokens
-            .iter()
-            .filter(|record| !record.local_desktop && !record.is_expired(now))
-            .map(|record| {
-                let created_unix = unix_secs(record.created_at);
-                let expires_at = created_unix + TOKEN_TTL_SECS;
-                TokenInfo {
-                    id: record.id.clone(),
-                    created_at: created_unix,
-                    last_used_at: record.last_use.lock().at.map(unix_secs),
+        let mut devices: Vec<TokenInfo> = Vec::new();
+        for record in &inner.tokens {
+            if record.local_desktop || record.is_expired(now) {
+                continue;
+            }
+            let created_at = unix_secs(record.created_at);
+            let expires_at = created_at + TOKEN_TTL_SECS;
+            let last_used_at = record.last_use.lock().at.map(unix_secs);
+            let id = record.device_id();
+            if let Some(device) = devices.iter_mut().find(|device| device.id == id) {
+                device.created_at = device.created_at.min(created_at);
+                device.expires_at = device.expires_at.max(expires_at);
+                device.last_used_at = device.last_used_at.max(last_used_at);
+            } else {
+                devices.push(TokenInfo {
+                    id: id.to_string(),
+                    created_at,
+                    last_used_at,
                     expires_at,
                     name: record.name.clone(),
-                }
-            })
-            .collect()
+                });
+            }
+        }
+        devices
     }
 
-    /// Revoke a token by ID. Returns true if the token was found and removed.
-    pub fn revoke_token(&self, id: &str) -> bool {
+    /// Remove a paired device: revoke every token of its pairing. `id` is the
+    /// listed id, or the id of any one of its tokens. Repeating it retries a
+    /// removal that was not saved.
+    pub fn revoke_token(&self, id: &str) -> Revocation {
         let mut inner = self.inner.lock();
-        let before = inner.tokens.len();
-        inner.tokens.retain(|r| r.id != id);
-        let removed = inner.tokens.len() < before;
-        if removed {
-            inner.unsaved_revocations.push(id.to_string());
+        let Some(device_id) = inner
+            .tokens
+            .iter()
+            .find(|record| record.id == id || record.device_id() == id)
+            .map(|record| record.device_id().to_string())
+        else {
+            if !inner
+                .unsaved_revocations
+                .iter()
+                .any(|unsaved| unsaved == id)
+            {
+                return Revocation::NotFound;
+            }
             self.save_pending(&mut inner);
-        }
+            return Revocation::of_pending(&inner);
+        };
+        let (revoked, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut inner.tokens)
+            .into_iter()
+            .partition(|record| record.device_id() == device_id);
+        inner.tokens = kept;
+        // The pairing id catches tokens only the file holds, the token ids those
+        // an older version rewrote without it.
+        inner
+            .unsaved_revocations
+            .extend(revoked.into_iter().map(|record| record.id));
+        inner.unsaved_revocations.push(device_id);
+        self.save_pending(&mut inner);
+        let outcome = Revocation::of_pending(&inner);
         drop(inner);
-        if removed {
-            self.note_revocation();
-        }
-        removed
+        self.note_revocation();
+        outcome
     }
 
     /// Reload tokens from disk, replacing the in-memory token list.
@@ -512,7 +559,13 @@ impl AuthStore {
                 return false;
             }
         };
-        tokens.retain(|token| !inner.unsaved_revocations.contains(&token.id));
+        tokens.retain(|token| {
+            !is_revoked(
+                &inner.unsaved_revocations,
+                &token.id,
+                token.pairing_id.as_deref(),
+            )
+        });
         for token in &mut tokens {
             if let Some(known) = inner
                 .tokens
@@ -521,12 +574,14 @@ impl AuthStore {
             {
                 let last_use = token.last_use.get_mut();
                 last_use.at = last_use.at.max(known.last_use.lock().at);
-                // An older CLI drops both fields when it adds its own token.
+                // An older CLI drops these fields when it adds its own token.
                 let marked = known.local_desktop && !token.local_desktop;
                 let named = known.name.is_some() && token.name.is_none();
-                if marked || named {
+                let paired = known.pairing_id.is_some() && token.pairing_id.is_none();
+                if marked || named || paired {
                     token.local_desktop = known.local_desktop;
                     token.name = known.name.clone();
+                    token.pairing_id = known.pairing_id.clone();
                     if let Err(error) =
                         update_persisted_token(&self.tokens_path, persisted_token(token))
                     {
@@ -545,7 +600,8 @@ impl AuthStore {
     /// and keep both valid until their respective expiry times.
     ///
     /// A local desktop token refreshed from this host stays one; for any other
-    /// caller the new token is a listed device.
+    /// caller the new token is a listed device of its own. Every other refresh
+    /// stays in its pairing; a token without one gets none.
     pub fn refresh_token(
         &self,
         current_token: &str,
@@ -564,6 +620,11 @@ impl AuthStore {
         };
         let local_desktop = current.local_desktop && from_this_host;
         let name = current.name.clone();
+        let pairing_id = if current.local_desktop && !from_this_host {
+            Some(new_pairing_id())
+        } else {
+            current.pairing_id.clone()
+        };
 
         // Generate a new token
         let mut token_bytes = [0u8; 32];
@@ -585,6 +646,7 @@ impl AuthStore {
             }),
             name,
             local_desktop,
+            pairing_id,
             in_file: false,
         };
         let evicted = self.store_token(&mut inner, record);
@@ -598,7 +660,27 @@ impl AuthStore {
     }
 }
 
-/// Information about a stored token, safe to expose to clients.
+/// What came of removing a device.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Revocation {
+    Revoked,
+    /// Refused from now on, but the file still holds it, so a restart would let
+    /// it back in. Pairings, refreshes, reloads and removals retry the write.
+    NotSaved,
+    NotFound,
+}
+
+impl Revocation {
+    fn of_pending(inner: &AuthStoreInner) -> Self {
+        if inner.unsaved_revocations.is_empty() {
+            Self::Revoked
+        } else {
+            Self::NotSaved
+        }
+    }
+}
+
+/// A paired device, safe to expose to clients.
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct TokenInfo {
     pub id: String,
@@ -729,6 +811,10 @@ pub fn generate_pairing_code() -> String {
     code
 }
 
+pub(crate) fn new_pairing_id() -> String {
+    uuid::Uuid::new_v4().to_string()
+}
+
 fn generate_secret() -> Vec<u8> {
     let mut secret = vec![0u8; 32];
     rand::thread_rng().fill(&mut secret[..]);
@@ -809,6 +895,11 @@ pub struct PersistedToken {
     /// What the client said it is when it paired, e.g. `Mobile · Android 15`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
+    /// Shared by all tokens of one paired device: set when it pairs, carried
+    /// over by a refresh. Absent for a device paired before it was recorded,
+    /// whose tokens each count as a device.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pairing_id: Option<String>,
 }
 
 fn unix_secs(time: SystemTime) -> u64 {
@@ -825,19 +916,35 @@ fn persisted_token(record: &TokenRecord) -> PersistedToken {
         last_used_at: record.last_use.lock().at.map(unix_secs),
         local_desktop: record.local_desktop,
         name: record.name.clone(),
+        pairing_id: record.pairing_id.clone(),
     }
 }
 
-/// Drop the oldest tokens over [`MAX_TOKENS`]. The desktop mints one at every
-/// start, so all but its newest [`DESKTOP_TOKENS_KEPT`] go before any paired
-/// device. `tokens` is ordered oldest first. Returns whether any was dropped.
-fn evict_over_limit<T>(tokens: &mut Vec<T>, local_desktop: impl Fn(&T) -> bool) -> bool {
+/// Drop tokens over [`MAX_TOKENS`], given oldest first: the desktop's surplus over
+/// [`DESKTOP_TOKENS_KEPT`], then the oldest of the device with the most, so that
+/// one device's refreshes cannot sign another out. Returns whether any went.
+fn evict_over_limit<T>(
+    tokens: &mut Vec<T>,
+    local_desktop: impl Fn(&T) -> bool,
+    device_id: impl Fn(&T) -> &str,
+) -> bool {
     let mut evicted = false;
     while tokens.len() > MAX_TOKENS {
         let mut desktop = (0..tokens.len()).filter(|&index| local_desktop(&tokens[index]));
         let oldest_desktop = desktop.next();
         let surplus = desktop.count() >= DESKTOP_TOKENS_KEPT;
-        tokens.remove(oldest_desktop.filter(|_| surplus).unwrap_or(0));
+        let index = oldest_desktop.filter(|_| surplus).unwrap_or_else(|| {
+            let mut per_device: HashMap<&str, usize> = HashMap::new();
+            for token in tokens.iter() {
+                *per_device.entry(device_id(token)).or_default() += 1;
+            }
+            let most = per_device.values().max();
+            tokens
+                .iter()
+                .position(|token| per_device.get(device_id(token)) == most)
+                .unwrap_or(0)
+        });
+        tokens.remove(index);
         evicted = true;
     }
     evicted
@@ -886,7 +993,11 @@ fn normalize_persisted_tokens(tokens: &mut Vec<PersistedToken>) {
         }
     }
     tokens.sort_by_key(|token| token.created_at);
-    evict_over_limit(tokens, |token| token.local_desktop);
+    evict_over_limit(
+        tokens,
+        |token| token.local_desktop,
+        |token| token.pairing_id.as_deref().unwrap_or(&token.id),
+    );
 }
 
 fn write_persisted_unlocked(
@@ -926,7 +1037,14 @@ pub(crate) fn append_persisted_token(
     write_persisted_unlocked(path, &tokens)
 }
 
-fn remove_persisted_token(path: &std::path::Path, id: &str) -> std::io::Result<()> {
+/// Whether `revoked` names the token or its pairing.
+fn is_revoked(revoked: &[String], id: &str, pairing_id: Option<&str>) -> bool {
+    revoked
+        .iter()
+        .any(|revoked| revoked == id || Some(revoked.as_str()) == pairing_id)
+}
+
+fn remove_persisted_tokens(path: &std::path::Path, revoked: &[String]) -> std::io::Result<()> {
     let _guard = lock_tokens_file(path)?;
     let mut tokens = match load_persisted_unlocked(path) {
         Ok(tokens) => tokens,
@@ -935,7 +1053,7 @@ fn remove_persisted_token(path: &std::path::Path, id: &str) -> std::io::Result<(
         }
         Err(error) => return Err(std::io::Error::other(error.to_string())),
     };
-    tokens.retain(|token| token.id != id);
+    tokens.retain(|token| !is_revoked(revoked, &token.id, token.pairing_id.as_deref()));
     normalize_persisted_tokens(&mut tokens);
     write_persisted_unlocked(path, &tokens)
 }
@@ -1007,6 +1125,7 @@ fn load_tokens_from(path: &std::path::Path) -> Result<Vec<TokenRecord>, TokenLoa
                 }),
                 name: p.name,
                 local_desktop: p.local_desktop,
+                pairing_id: p.pairing_id,
                 in_file: true,
             })
         })
@@ -1043,10 +1162,7 @@ mod tests {
             .authenticate(&token)
             .expect("a freshly paired token authenticates");
         assert!(store.session_is_live(&session));
-        assert_eq!(
-            store.list_tokens().first().map(|info| info.id.clone()),
-            Some(session.token_id)
-        );
+        assert_eq!(store.inner.lock().tokens[0].id, session.token_id);
     }
 
     /// The handshake takes its receiver and its session together, so a
@@ -1058,7 +1174,7 @@ mod tests {
 
         let (revocations, session) = store.authenticate_watched(&token);
         let session = session.expect("token authenticates");
-        assert!(store.revoke_token(&session.token_id));
+        assert_eq!(store.revoke_token(&session.token_id), Revocation::Revoked);
 
         assert!(
             revocations
@@ -1076,7 +1192,7 @@ mod tests {
         let session = store.authenticate(&token).expect("token authenticates");
         let revocations = store.subscribe_revocations();
 
-        assert!(store.revoke_token(&session.token_id));
+        assert_eq!(store.revoke_token(&session.token_id), Revocation::Revoked);
 
         assert!(revocations.has_changed().unwrap_or(false));
         assert!(
@@ -1247,10 +1363,7 @@ mod tests {
 
         // Revoke the first token by ID
         let id_to_revoke = tokens[0].id.clone();
-        assert!(
-            store.revoke_token(&id_to_revoke),
-            "revoke should return true"
-        );
+        assert_eq!(store.revoke_token(&id_to_revoke), Revocation::Revoked);
 
         let remaining = store.list_tokens();
         assert_eq!(remaining.len(), 1, "should have 1 token after revoke");
@@ -1271,10 +1384,7 @@ mod tests {
     #[test]
     fn revoke_nonexistent_returns_false() {
         let store = test_store();
-        assert!(
-            !store.revoke_token("nonexistent-id"),
-            "revoking nonexistent token should return false"
-        );
+        assert_eq!(store.revoke_token("nonexistent-id"), Revocation::NotFound);
     }
 
     #[test]
@@ -1310,6 +1420,7 @@ mod tests {
             last_used_at: None,
             local_desktop,
             name: None,
+            pairing_id: None,
         }
     }
 
@@ -1356,6 +1467,7 @@ mod tests {
                 last_used_at: None,
                 local_desktop: false,
                 name: None,
+                pairing_id: None,
             },
             PersistedToken {
                 id: "external".into(),
@@ -1364,6 +1476,7 @@ mod tests {
                 last_used_at: None,
                 local_desktop: false,
                 name: None,
+                pairing_id: None,
             },
         ];
         let json = serde_json::to_string(&persisted).unwrap();
@@ -1402,6 +1515,7 @@ mod tests {
                 last_used_at: None,
                 local_desktop: false,
                 name: None,
+                pairing_id: None,
             },
         )
         .unwrap();
@@ -1510,7 +1624,7 @@ mod tests {
         store.refresh_token(&refreshed, false).unwrap();
 
         assert!(store.reload_tokens());
-        assert_eq!(store.list_tokens().len(), 3);
+        assert_eq!(store.list_tokens().len(), 1, "one row per device");
     }
 
     #[test]
@@ -1566,7 +1680,7 @@ mod tests {
         let blocker = store.tokens_path.with_extension("json.tmp");
         std::fs::create_dir(&blocker).unwrap();
 
-        assert!(store.revoke_token(&id));
+        assert_eq!(store.revoke_token(&id), Revocation::NotSaved);
         assert_eq!(load_tokens_from(&store.tokens_path).unwrap().len(), 1);
         assert!(store.reload_tokens());
         assert!(!store.validate_token(&token), "still not writable");
@@ -1703,7 +1817,7 @@ mod tests {
         let id = store.list_tokens()[0].id.clone();
         let blocker = store.tokens_path.with_extension("json.tmp");
         std::fs::create_dir(&blocker).unwrap();
-        assert!(store.revoke_token(&id));
+        assert_eq!(store.revoke_token(&id), Revocation::NotSaved);
         let unsaved = pair_token(&store);
         std::fs::remove_dir(&blocker).unwrap();
 
@@ -1724,10 +1838,10 @@ mod tests {
         let ids: Vec<_> = store.list_tokens().into_iter().map(|t| t.id).collect();
         let blocker = store.tokens_path.with_extension("json.tmp");
         std::fs::create_dir(&blocker).unwrap();
-        assert!(store.revoke_token(&ids[0]));
+        assert_eq!(store.revoke_token(&ids[0]), Revocation::NotSaved);
         std::fs::remove_dir(&blocker).unwrap();
 
-        assert!(store.revoke_token(&ids[1]));
+        assert_eq!(store.revoke_token(&ids[1]), Revocation::Revoked);
 
         // What a restarted daemon would load.
         store.inner.lock().tokens = load_tokens_from(&store.tokens_path).unwrap();
@@ -1765,7 +1879,8 @@ mod tests {
         // What a restarted daemon loads.
         store.inner.lock().tokens = load_tokens_from(&store.tokens_path).unwrap();
 
-        let names: Vec<_> = store.list_tokens().into_iter().map(|t| t.name).collect();
+        let inner = store.inner.lock();
+        let names: Vec<_> = inner.tokens.iter().map(|t| t.name.clone()).collect();
         assert_eq!(names, [label.clone(), label]);
     }
 
@@ -1784,5 +1899,250 @@ mod tests {
         assert_eq!(store.list_tokens()[0].name, label);
         let saved = load_persisted_unlocked(&store.tokens_path).unwrap();
         assert_eq!(saved[0].name, label);
+    }
+
+    fn restart(store: &AuthStore) {
+        store.inner.lock().tokens = load_tokens_from(&store.tokens_path).unwrap();
+    }
+
+    fn set_age(store: &AuthStore, index: usize, age: Duration) {
+        store.inner.lock().tokens[index].created_at = SystemTime::now() - age;
+    }
+
+    #[test]
+    fn a_device_row_spans_its_valid_tokens() {
+        let store = test_store();
+        let first = pair_token(&store);
+        store.refresh_token(&first, false).unwrap();
+        store.refresh_token(&first, false).unwrap();
+        for (index, days) in [(0, 10), (1, 6), (2, 1)] {
+            set_age(&store, index, days * DAY);
+        }
+        let last_use = SystemTime::now() - 2 * DAY;
+        for (index, at) in [(0, Some(last_use)), (1, None), (2, None)] {
+            store.inner.lock().tokens[index].last_use.get_mut().at = at;
+        }
+        let created = |index: usize| unix_secs(store.inner.lock().tokens[index].created_at);
+
+        let listed = store.list_tokens();
+
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].created_at, created(0));
+        assert_eq!(listed[0].expires_at, created(2) + TOKEN_TTL_SECS);
+        assert_eq!(listed[0].last_used_at, Some(unix_secs(last_use)));
+
+        // The pairing outlives its first token.
+        let id = listed[0].id.clone();
+        set_age(&store, 0, 15 * DAY);
+        let listed = store.list_tokens();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].id, id);
+        assert_eq!(listed[0].created_at, created(1));
+    }
+
+    #[test]
+    fn removing_a_device_holds_after_a_restart() {
+        let store = test_store();
+        let phone = pair_token(&store);
+        let refreshed = store.refresh_token(&phone, false).unwrap();
+        let other = pair_token(&store);
+        restart(&store);
+        let id = store.list_tokens()[0].id.clone();
+
+        assert_eq!(store.revoke_token(&id), Revocation::Revoked);
+        restart(&store);
+
+        assert!(!store.validate_token(&phone));
+        assert!(!store.validate_token(&refreshed));
+        assert!(store.validate_token(&other));
+        assert_eq!(store.revoke_token(&id), Revocation::NotFound);
+    }
+
+    #[test]
+    fn a_token_id_removes_its_whole_device() {
+        let store = test_store();
+        let phone = pair_token(&store);
+        let refreshed = store.refresh_token(&phone, false).unwrap();
+        let token_id = store.authenticate(&phone).unwrap().token_id;
+
+        assert_eq!(store.revoke_token(&token_id), Revocation::Revoked);
+
+        assert!(!store.validate_token(&refreshed));
+        assert!(store.list_tokens().is_empty());
+    }
+
+    /// The memory and the file can evict different tokens.
+    #[test]
+    fn removing_a_device_drops_tokens_only_the_file_holds() {
+        let store = test_store();
+        let phone = pair_token(&store);
+        let refreshed = store.refresh_token(&phone, false).unwrap();
+        store.inner.lock().tokens.remove(0);
+        let id = store.list_tokens()[0].id.clone();
+
+        assert_eq!(store.revoke_token(&id), Revocation::Revoked);
+        assert!(store.reload_tokens());
+
+        assert!(!store.validate_token(&phone));
+        assert!(!store.validate_token(&refreshed));
+    }
+
+    #[test]
+    fn a_device_removal_the_file_missed_survives_a_reload() {
+        let store = test_store();
+        let phone = pair_token(&store);
+        let refreshed = store.refresh_token(&phone, false).unwrap();
+        let id = store.list_tokens()[0].id.clone();
+        let blocker = store.tokens_path.with_extension("json.tmp");
+        std::fs::create_dir(&blocker).unwrap();
+
+        assert_eq!(store.revoke_token(&id), Revocation::NotSaved);
+        assert!(store.reload_tokens());
+        assert!(store.list_tokens().is_empty(), "still not writable");
+        assert_eq!(store.revoke_token(&id), Revocation::NotSaved);
+
+        std::fs::remove_dir(&blocker).unwrap();
+        assert_eq!(store.revoke_token(&id), Revocation::Revoked, "a retry");
+        assert!(store.reload_tokens());
+        assert!(!store.validate_token(&phone));
+        assert!(!store.validate_token(&refreshed));
+        assert!(load_tokens_from(&store.tokens_path).unwrap().is_empty());
+    }
+
+    #[test]
+    fn devices_paired_before_pairing_ids_stay_separate() {
+        let store = test_store();
+        let phone = pair_token(&store);
+        store.inner.lock().tokens[0].pairing_id = None;
+
+        let refreshed = store.refresh_token(&phone, false).unwrap();
+        let listed = store.list_tokens();
+        assert_eq!(listed.len(), 2);
+
+        assert_eq!(store.revoke_token(&listed[0].id), Revocation::Revoked);
+        assert!(!store.validate_token(&phone));
+        assert!(store.validate_token(&refreshed));
+    }
+
+    #[test]
+    fn a_file_rewritten_by_an_older_cli_keeps_the_pairing() {
+        let store = test_store();
+        let phone = pair_token(&store);
+        store.refresh_token(&phone, false).unwrap();
+        let id = store.list_tokens()[0].id.clone();
+        let mut tokens = load_persisted_unlocked(&store.tokens_path).unwrap();
+        for token in &mut tokens {
+            token.pairing_id = None;
+        }
+        write_persisted_unlocked(&store.tokens_path, &tokens).unwrap();
+
+        assert!(store.reload_tokens());
+        restart(&store);
+
+        let listed = store.list_tokens();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].id, id);
+    }
+
+    /// What 0.49.0 reads and writes. It must keep every client signed in, and
+    /// its rewrite must leave every token listed and removable.
+    #[test]
+    fn an_older_version_reads_the_file_and_its_rewrite_hides_no_token() {
+        #[derive(Serialize, Deserialize)]
+        struct TokenOf0490 {
+            id: String,
+            token_hmac: String,
+            created_at: u64,
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            last_used_at: Option<u64>,
+            #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+            local_desktop: bool,
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            name: Option<String>,
+        }
+
+        let store = test_store();
+        let phone = pair_token(&store);
+        let refreshed = store.refresh_token(&phone, false).unwrap();
+        let file = std::fs::read_to_string(&store.tokens_path).unwrap();
+        let old: Vec<TokenOf0490> = serde_json::from_str(&file).unwrap();
+        assert_eq!(old.len(), 2);
+        std::fs::write(&store.tokens_path, serde_json::to_string(&old).unwrap()).unwrap();
+
+        restart(&store);
+
+        assert!(store.validate_token(&phone));
+        assert!(store.validate_token(&refreshed));
+        let listed = store.list_tokens();
+        assert_eq!(listed.len(), 2);
+        assert!(
+            listed
+                .iter()
+                .all(|device| store.revoke_token(&device.id) == Revocation::Revoked)
+        );
+        assert!(!store.validate_token(&phone));
+        assert!(!store.validate_token(&refreshed));
+    }
+
+    #[test]
+    fn one_device_refreshing_does_not_sign_another_out() {
+        let store = test_store();
+        let quiet = pair_token(&store);
+        let busy = pair_token(&store);
+        let mut newest = busy.clone();
+        for _ in 0..MAX_TOKENS + 5 {
+            newest = store.refresh_token(&newest, false).unwrap();
+        }
+
+        for _ in 0..2 {
+            assert!(store.validate_token(&quiet));
+            assert!(store.validate_token(&newest));
+            assert!(!store.validate_token(&busy), "the busy device's oldest");
+            assert_eq!(store.inner.lock().tokens.len(), MAX_TOKENS);
+            assert_eq!(store.list_tokens().len(), 2);
+            restart(&store);
+        }
+    }
+
+    /// A daemon that runs for long can hold many expired records.
+    #[test]
+    fn expired_records_do_not_cost_a_device_its_old_token() {
+        let store = test_store();
+        let phone = pair_token(&store);
+        let session = store.authenticate(&phone).unwrap();
+        let expired = SystemTime::now() - 15 * DAY;
+        let records: Vec<_> = (0..MAX_TOKENS - 1)
+            .map(|index| persisted(&format!("expired-{index}"), expired, false))
+            .map(|token| TokenRecord {
+                id: token.id,
+                token_hmac: token.token_hmac.into_bytes(),
+                created_at: expired,
+                last_use: Mutex::new(LastUse::default()),
+                name: None,
+                local_desktop: false,
+                pairing_id: None,
+                in_file: true,
+            })
+            .collect();
+        store.inner.lock().tokens.splice(0..0, records);
+
+        store.refresh_token(&phone, false).unwrap();
+
+        assert!(store.session_is_live(&session));
+        assert!(store.validate_token(&phone));
+    }
+
+    #[test]
+    fn a_clock_step_back_does_not_drop_a_token() {
+        let store = test_store();
+        let phone = pair_token(&store);
+        let created = store.inner.lock().tokens[0].created_at;
+        store.inner.lock().tokens[0].created_at = SystemTime::now() + Duration::from_secs(60);
+
+        let _ = pair_token(&store);
+
+        // The clock caught up.
+        store.inner.lock().tokens[0].created_at = created;
+        assert!(store.validate_token(&phone));
     }
 }
