@@ -50,6 +50,8 @@ impl Agent {
         Ok(path)
     }
 
+    // Installed files hold this exact template. When it changes,
+    // `other_installation` must keep recognizing the previous one.
     // Use this installation, even when neither okena nor okena-cli is on PATH.
     // The reporter reads OKENA_PROFILE from the pane, never from the installer.
     fn group(self, exe: &Path) -> Result<Value> {
@@ -101,7 +103,10 @@ pub enum Status {
     OtherInstallation(PathBuf),
     External,
     Plugin,
-    Disabled,
+    /// `installed` keeps our own registration removable.
+    Disabled {
+        installed: bool,
+    },
     Review,
     Error(String),
 }
@@ -116,7 +121,7 @@ impl Status {
             Self::Missing => {
                 "No saved session. Install the hook in Settings → Terminal → Agent hooks."
             }
-            Self::Disabled => {
+            Self::Disabled { .. } => {
                 "Hooks are disabled. Enable them in the agent, then resume the session."
             }
             Self::Error(_) | Self::Review | Self::OtherInstallation(_) => {
@@ -186,12 +191,13 @@ impl RecoveryHooks {
     }
 }
 
+const LIMIT: u64 = 4 * 1024 * 1024;
+
 fn is_link(path: &Path) -> bool {
     std::fs::symlink_metadata(path).is_ok_and(|meta| meta.is_symlink())
 }
 
 fn read(path: &Path) -> Result<Option<String>> {
-    const LIMIT: u64 = 4 * 1024 * 1024;
     match std::fs::metadata(path) {
         Ok(meta) => ensure!(meta.is_file(), "Expected a regular file"),
         Err(e) if e.kind() == ErrorKind::NotFound => {
@@ -269,7 +275,9 @@ fn inspect(agent: Agent, path: &Path, exe: &Path, edit: Option<&Status>) -> Resu
 
     if agent == Agent::Claude {
         if doc.disabled {
-            status = Status::Disabled;
+            status = Status::Disabled {
+                installed: status == Status::Installed,
+            };
         } else if status == Status::Missing && doc.plugins["okena-lifecycle@okena"] == true {
             status = Status::Plugin;
         }
@@ -282,7 +290,9 @@ fn inspect(agent: Agent, path: &Path, exe: &Path, edit: Option<&Status>) -> Resu
             .and_then(|v| v.as_bool())
             == Some(false)
         {
-            status = Status::Disabled;
+            status = Status::Disabled {
+                installed: status == Status::Installed,
+            };
         } else if status == Status::Missing
             && let Some(entries) = config.get("hooks").and_then(|v| v.get("SessionStart"))
         {
@@ -302,45 +312,56 @@ fn inspect(agent: Agent, path: &Path, exe: &Path, edit: Option<&Status>) -> Resu
         return Ok(status);
     };
     ensure!(&status == expected, "Hook settings changed. Check again.");
-    let mut entries: Vec<_> = groups.iter().map(|v| v.get()).collect();
     let new_group = serde_json::to_string(&owned)?;
-    match status {
-        Status::Missing => entries.push(&new_group),
-        Status::OtherInstallation(_) => {
-            entries[own_index.context("Missing registration")?] = &new_group;
-        }
-        Status::Installed => {
-            entries.remove(own_index.context("Missing registration")?);
-        }
-        _ => bail!("Only Okena's own registration can be changed here"),
-    }
-    let updated = format!("[{}]", entries.join(","));
-    let (target, replacement) = if hooks.start.is_some() {
-        (array, updated)
-    } else if doc.hooks.is_some() {
-        (events, add_key(events, "SessionStart", &updated))
-    } else {
-        (
-            root.get(),
-            add_key(
-                root.get(),
-                "hooks",
-                &format!(r#"{{"SessionStart":{updated}}}"#),
-            ),
-        )
-    };
     // RawValue borrows its exact span from the original text. Searching for
     // "[]" would also match unrelated arrays earlier in the document.
-    let offset = target.as_ptr() as usize - text.as_ptr() as usize;
+    let span = |part: &str| {
+        let start = part.as_ptr() as usize - text.as_ptr() as usize;
+        start..start + part.len()
+    };
+    let own = || own_index.context("Missing registration");
+    let (range, replacement) = match status {
+        Status::Missing => {
+            if let Some(last) = groups.last() {
+                let last = span(last.get());
+                let before = &text[..last.start];
+                let gap = &before[before.trim_end().len()..];
+                (last.end..last.end, format!(",{gap}{new_group}"))
+            } else if hooks.start.is_some() {
+                (span(array), format!("[{new_group}]"))
+            } else if doc.hooks.is_some() {
+                let updated = add_key(events, "SessionStart", &format!("[{new_group}]"));
+                (span(events), updated)
+            } else {
+                let value = format!(r#"{{"SessionStart":[{new_group}]}}"#);
+                (span(root.get()), add_key(root.get(), "hooks", &value))
+            }
+        }
+        Status::OtherInstallation(_) => (span(groups[own()?].get()), new_group),
+        Status::Installed | Status::Disabled { installed: true } => {
+            let index = own()?;
+            let entry = span(groups[index].get());
+            // One separating comma goes with the entry.
+            let range = if index > 0 {
+                span(groups[index - 1].get()).end..entry.end
+            } else if let Some(next) = groups.get(1) {
+                entry.start..span(next.get()).start
+            } else {
+                entry
+            };
+            (range, String::new())
+        }
+        _ => bail!("Only Okena's own registration can be changed here"),
+    };
     let mut output = text.to_owned();
-    output.replace_range(offset..offset + target.len(), &replacement);
+    output.replace_range(range, &replacement);
     persist(path, source.as_deref(), &output)?;
     Ok(status)
 }
 
 fn add_key(object: &str, key: &str, value: &str) -> String {
-    let prefix = &object[..object.len() - 1];
-    let comma = if prefix.trim_end() == "{" { "" } else { "," };
+    let prefix = object[..object.len() - 1].trim_end();
+    let comma = if prefix == "{" { "" } else { "," };
     format!("{prefix}{comma}\n  \"{key}\": {value}\n}}")
 }
 
@@ -406,7 +427,13 @@ fn other_hook(agent: Agent, group: &Value) -> Result<Option<Status>> {
     Ok(None)
 }
 
+// Agents offer no lock. A write between the last read and the rename would be
+// lost, so nothing may happen between those two steps.
 fn persist(path: &Path, previous: Option<&str>, output: &str) -> Result<()> {
+    ensure!(
+        output.len() as u64 <= LIMIT,
+        "Configuration file is too large"
+    );
     // Replace the file behind a dotfiles link, never the link itself.
     let target = if is_link(path) {
         std::fs::canonicalize(path)?
@@ -424,7 +451,14 @@ fn persist(path: &Path, previous: Option<&str>, output: &str) -> Result<()> {
             "The configuration is read-only"
         );
         #[cfg(unix)]
-        file.as_file().set_permissions(meta.permissions())?;
+        {
+            use std::os::unix::fs::{MetadataExt, fchown};
+            ensure!(meta.nlink() == 1, "The configuration has hard links");
+            // Before the mode, so no other group can ever read the copy.
+            fchown(file.as_file(), Some(meta.uid()), Some(meta.gid()))
+                .context("Cannot keep the owner of the configuration")?;
+            file.as_file().set_permissions(meta.permissions())?;
+        }
     }
     file.as_file().sync_all()?;
     ensure!(
@@ -548,7 +582,7 @@ mod tests {
             (
                 Agent::Claude,
                 r#"{"disableAllHooks":true}"#,
-                Status::Disabled,
+                Status::Disabled { installed: false },
             ),
             (
                 Agent::Claude,
@@ -720,6 +754,102 @@ mod tests {
             "agent report claude-code\n"
         );
         assert!(!dir.path().join("pwned").exists());
+    }
+
+    #[test]
+    fn edits_keep_the_layout_of_a_formatted_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let exe = std::env::current_exe().unwrap();
+        let edit = |status| inspect(Agent::Claude, &path, &exe, Some(&status)).unwrap();
+        let one = r#"{ "hooks": [ { "type": "command", "command": "one" } ] }"#;
+        let two = one.replace("one", "two");
+        let source = format!(
+            "{{\n  \"hooks\": {{\n    \"SessionStart\": [\n      {one},\n\n      {two}\n    ]\n  }}\n}}\n"
+        );
+        fs::write(&path, &source).unwrap();
+        edit(Status::Missing);
+        assert!(
+            fs::read_to_string(&path)
+                .unwrap()
+                .starts_with(source.split_once("\n    ]").unwrap().0)
+        );
+        edit(Status::Installed);
+        assert_eq!(fs::read_to_string(&path).unwrap(), source);
+
+        // Our entry first: its separator goes with it, the rest stays.
+        let own = Agent::Claude.group(&exe).unwrap();
+        fs::write(
+            &path,
+            source.replacen(one, &format!("{own},\n      {one}"), 1),
+        )
+        .unwrap();
+        edit(Status::Installed);
+        assert_eq!(fs::read_to_string(&path).unwrap(), source);
+
+        fs::write(&path, "{\n  \"n\": 1.00\n}\n").unwrap();
+        edit(Status::Missing);
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(text.starts_with("{\n  \"n\": 1.00,\n  \"hooks\""), "{text}");
+    }
+
+    #[test]
+    fn an_installed_hook_can_be_removed_while_hooks_are_disabled() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let exe = std::env::current_exe().unwrap();
+        let own = Agent::Claude.group(&exe).unwrap();
+        let source = json!({"disableAllHooks": true, "hooks": {"SessionStart": [own]}});
+        fs::write(&path, source.to_string()).unwrap();
+        let status = inspect(Agent::Claude, &path, &exe, None).unwrap();
+        assert_eq!(status, Status::Disabled { installed: true });
+        assert!(!status.configured());
+        inspect(Agent::Claude, &path, &exe, Some(&status)).unwrap();
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            r#"{"disableAllHooks":true,"hooks":{"SessionStart":[]}}"#
+        );
+    }
+
+    #[test]
+    fn a_dialog_for_another_account_is_rejected() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("hooks.json");
+        let check = Check {
+            agent: Agent::Codex,
+            path: path.clone(),
+            status: Status::Missing,
+        };
+        let exe = std::env::current_exe().unwrap();
+        assert!(RecoveryHooks::apply(&AppSettings::default(), &exe, &check).is_err());
+        assert!(!path.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn hard_links_are_refused_and_the_group_is_kept() {
+        use std::os::unix::fs::{MetadataExt, chown};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let exe = Path::new("/usr/bin/okena");
+        let install = || inspect(Agent::Claude, &path, exe, Some(&Status::Missing));
+        fs::write(&path, "{}").unwrap();
+        let copy = dir.path().join("copy.json");
+        fs::hard_link(&path, &copy).unwrap();
+        assert!(install().is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), "{}");
+        fs::remove_file(&copy).unwrap();
+
+        // SAFETY: the buffer holds as many ids as the call is told.
+        let mut groups = [0; 256];
+        let count = unsafe { libc::getgroups(256, groups.as_mut_ptr()) };
+        let current = fs::metadata(&path).unwrap().gid();
+        let other = groups
+            .into_iter()
+            .take(usize::try_from(count).unwrap_or(0))
+            .find(|gid| *gid != current && chown(&path, None, Some(*gid)).is_ok());
+        install().unwrap();
+        assert_eq!(fs::metadata(&path).unwrap().gid(), other.unwrap_or(current));
     }
 
     #[test]

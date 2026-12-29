@@ -231,7 +231,7 @@ impl SettingsPanel {
                 "Check manually",
                 "A custom hook may already report sessions. Review it in /hooks before making changes.",
             ),
-            Status::Disabled => (
+            Status::Disabled { .. } => (
                 "Disabled",
                 "Hooks are turned off in the agent settings. Enable them there and check again.",
             ),
@@ -244,7 +244,7 @@ impl SettingsPanel {
         };
         let action = match check.status {
             Status::Missing => Some("Install"),
-            Status::Installed => Some("Remove"),
+            Status::Installed | Status::Disabled { installed: true } => Some("Remove"),
             Status::OtherInstallation(_) => Some("Replace"),
             _ => None,
         };

@@ -480,7 +480,7 @@ mod tests {
         for (status, action) in [
             (Status::Missing, "Install the hook"),
             (Status::Installed, "/resume"),
-            (Status::Disabled, "Enable"),
+            (Status::Disabled { installed: false }, "Enable"),
             (Status::Error("private path".into()), "Check Settings"),
         ] {
             let checks = [Check {
