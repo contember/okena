@@ -347,6 +347,11 @@ impl RemoteSyncState {
 
     // === snapshots ===
 
+    /// An enabled daemon can report an empty map before the first session.
+    pub fn has_recovery_snapshot(&self) -> bool {
+        !self.agent_recovery.is_empty()
+    }
+
     /// The owning daemon decides whether to show recovery information.
     pub fn agent_recovery(&self, terminal_id: &str) -> AgentRecovery<'_> {
         let Some((conn, id)) = terminal_id

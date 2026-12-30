@@ -12,7 +12,7 @@ use gpui::*;
 
 use okena_core::api::ActionRequest;
 use okena_views_terminal::ActionDispatch;
-use okena_views_terminal::layout::terminal_indicator::rename_title;
+use okena_views_terminal::layout::terminal_indicator::{TerminalIndicator, rename_title};
 use okena_workspace::settings::StartPageButton;
 
 use super::WindowView;
@@ -92,7 +92,67 @@ fn start_page_shortcut_action<'a>(
     }))
 }
 
+fn count_session_links(
+    mut panes: Vec<&LayoutNode>,
+    mut linked: impl FnMut(&LayoutNode, &str) -> Option<bool>,
+) -> (usize, usize) {
+    let (mut saved, mut missing) = (0, 0);
+    while let Some(pane) = panes.pop() {
+        match pane {
+            LayoutNode::Split { children, .. } | LayoutNode::Tabs { children, .. } => {
+                panes.extend(children)
+            }
+            LayoutNode::Terminal {
+                terminal_id: Some(id),
+                ..
+            } => match linked(pane, id) {
+                Some(true) => saved += 1,
+                Some(false) => missing += 1,
+                None => {}
+            },
+            _ => {}
+        }
+    }
+    (saved, missing)
+}
+
 impl WindowView {
+    pub(super) fn check_agent_session_links(&self, cx: &mut Context<Self>) {
+        use crate::views::overlays::settings_panel::refresh_recovery_hooks;
+        use okena_workspace::toast::ToastManager;
+
+        refresh_recovery_hooks(&self.workspace, None, cx);
+        let ws = self.workspace.read(cx);
+        if !ws.recovery_hooks.enabled {
+            ToastManager::info(
+                "Auto-Resume Agent Sessions is off in Settings → Terminal.",
+                cx,
+            );
+            return;
+        }
+        if !ws.remote_sync.has_recovery_snapshot() {
+            ToastManager::info("Agent session data is not available yet.", cx);
+            return;
+        }
+        let t = crate::theme::theme(cx);
+        let layouts = ws
+            .projects()
+            .iter()
+            .filter_map(|p| p.layout.as_ref())
+            .collect();
+        let (saved, missing) = count_session_links(layouts, |pane, id| {
+            let terminal = self.terminals.lock().get(id).cloned();
+            let (indicator, _) =
+                TerminalIndicator::for_pane(ws, Some(pane), terminal.as_deref(), false, false, &t);
+            indicator.session_linked
+        });
+        cx.refresh_windows();
+        ToastManager::info(
+            format!("Agent sessions · {saved} saved · {missing} missing"),
+            cx,
+        );
+    }
+
     pub(super) fn local_daemon_action_client(
         &self,
         cx: &Context<Self>,
@@ -1776,6 +1836,23 @@ mod start_page_shortcut_tests {
             id: id.into(),
             cwd: "project".into(),
         })
+    }
+
+    #[test]
+    fn session_counts_include_inactive_tabs_and_skip_start_pages() {
+        let tabs = LayoutNode::Tabs {
+            active_tab: 0,
+            children: vec![running("saved"), running("missing")],
+        };
+        let other = running("shell");
+        let start = start_page("page");
+        let counts = super::count_session_links(vec![&tabs, &other, &start], |_, id| match id {
+            "saved" => Some(true),
+            "missing" => Some(false),
+            "shell" => None,
+            _ => panic!("unexpected pane {id}"),
+        });
+        assert_eq!(counts, (1, 1));
     }
 
     fn button() -> StartPageButton {

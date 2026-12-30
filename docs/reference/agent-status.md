@@ -342,15 +342,24 @@ terminals remain the primary model; no Work grouping is required.
 
 In **Settings → Terminal**, turn on **Auto-Resume Agent Sessions** and
 select **Manage…** next to **Agent hooks**. The count describes user
-configuration on this computer. It cannot verify hook trust or delivery.
-**Check again** refreshes the count and the missing-session tooltip after
-external edits.
+registrations matching this copy of Okena and the enabled Claude lifecycle
+plugin. Codex also needs a matching saved approval. **Different installation**
+shows both executable paths. **Unverified hook** means Okena detected a
+reporter but cannot confirm its target. Check the command in the agent
+before changing it. Okena leaves custom commands untouched.
+After external edits, use **Check again** or **Check Agent Session Links**
+in the Command Palette. Both refresh the local hook checks and indicators
+across windows. The command counts panes with saved IDs and those showing
+a missing link, using the latest daemon snapshot. It cannot recover an
+unreported ID. A saved ID can belong to a previous conversation in that pane.
 
 - **Install** adds a single command to the user's `hooks.SessionStart` array.
   The command invokes this copy of Okena with `agent report codex` or
   `agent report claude-code` inside an Okena pane. It applies across projects
   and profiles sharing that agent configuration. **Remove** is available for
-  an exact match to this installation. **Replace** switches a registration
+  an exact match to this installation. When other Codex groups follow,
+  removal leaves an empty group to preserve their approval keys.
+  **Replace** switches a registration
   pointing to another copy of Okena to this executable. Review the changed
   command again in the agent. A symlinked configuration file stays a link; the
   file it points to is changed. Read-only and hard-linked files are refused. If this copy of Okena is later moved or
@@ -358,8 +367,13 @@ external edits.
   Turning off auto-resume hides recovery details and leaves hooks in place.
 - **Codex** uses `$CODEX_HOME/hooks.json` (default `~/.codex/hooks.json`).
   Okena also checks for inline registrations in the adjacent `config.toml`.
+  For its own registration, Okena compares the saved approval to the effective
+  command using the Codex 0.180 format. **Trusted** describes this local
+  approval only. Check `/hooks` in the running agent if its state differs.
   Run `codex --no-daemon`, review **Okena session recovery** in `/hooks`,
-  then resume and send a prompt. See the [Codex setup](../../integrations/codex/README.md).
+  then send a prompt. Approval does not replay SessionStart. If necessary,
+  exit that chat and reopen it with `codex resume --no-daemon`.
+  See the [Codex setup](../../integrations/codex/README.md).
 - **Claude Code** uses `settings.json` in the Claude configuration directory
   selected for this profile. An enabled `okena-lifecycle@okena` plugin is
   listed separately. Check `/hooks`, then start or resume a conversation.
