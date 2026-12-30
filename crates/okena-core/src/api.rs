@@ -90,6 +90,11 @@ pub struct StateResponse {
     /// An empty map means no conversations captured. Older peers omit this field.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent_recovery: Option<std::collections::HashMap<String, ApiAgentAttachment>>,
+    /// Terminals that were sent Enter, so an agent launched there can have a
+    /// conversation to lose. Sent with `agent_recovery`; outlives a desktop
+    /// restart. Empty from older peers.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub submitted_terminal_ids: Vec<String>,
     /// The daemon's status board: the columns every `ApiProject::status` in
     /// this snapshot refers to. A status id means nothing without the board
     /// of the daemon that set it, so it travels with the projects. `None`
@@ -2033,6 +2038,7 @@ mod tests {
             live_terminal_ids: Vec::new(),
             terminal_attention: Default::default(),
             agent_recovery: None,
+            submitted_terminal_ids: Vec::new(),
             status_board: None,
         };
         let json = serde_json::to_string(&resp).unwrap();

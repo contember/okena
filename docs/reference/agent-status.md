@@ -255,10 +255,15 @@ status.
 With **Auto-Resume Agent Sessions** enabled, the local desktop shows the
 last saved conversation ID in the terminal icon tooltip. An orange broken link
 means a recognized Codex or Claude Code pane has no matching saved ID.
-This includes idle agents and panes reattached after a desktop restart.
-A new Codex conversation can show a broken link until the first prompt
-reports an ID. The indicator describes the saved link, independently of
-hook approval. A saved ID may belong to a previous conversation.
+A fresh Codex reports its ID only with the first prompt, so the link appears
+only while the agent reports a status other than `idle`, or after Enter was sent
+to a directly launched agent. Any Enter counts, also one in a startup dialog.
+The daemon remembers it, so the link stays when only the desktop restarts. After
+Okena was quit and opened again, a new daemon cannot know what was typed into a
+surviving pane and assumes Enter, so an agent still waiting for its first prompt
+shows the link then.
+The indicator describes the saved link, independently of hook approval. A saved
+ID may belong to a previous conversation.
 A direct launch or a program status report identifies the agent. A saved
 conversation alone does not establish which process is running.
 An agent running over SSH or in a container can keep the broken link: its hook
@@ -266,7 +271,8 @@ cannot reach Okena, so there is nothing Okena could resume. A saved ID does not
 promise a resume either: a direct launch with extra options is restored as it
 was configured.
 Local state snapshots include the agent name and ID while recovery is on.
-They omit transcript paths. Non-local snapshots omit the recovery map.
+They omit transcript paths. Non-local snapshots omit the recovery map and the
+list of terminals that were sent Enter.
 
 The reserved `agent` + `session_id` (+ optional `transcript_path`) labels let
 Okena remember which AI session a pane is running and bring it back after a
@@ -340,11 +346,12 @@ terminals remain the primary model; no Work grouping is required.
 
 In **Settings → Terminal**, turn on **Auto-Resume Agent Sessions** and
 select **Manage…** next to **Agent hooks**. The count describes user
-registrations matching this copy of Okena and the enabled Claude lifecycle
-plugin. Codex also needs a matching saved approval. **Different installation**
-shows both executable paths. **Unverified hook** means Okena detected a
-reporter but cannot confirm its target. Check the command in the agent
-before changing it. Okena leaves custom commands untouched.
+registrations matching this copy of Okena, custom hooks that report sessions
+(also the one from the manual Codex setup) and the enabled Claude lifecycle
+plugin. Okena's own Codex registration also needs a matching saved approval.
+**Different installation** shows both executable paths. **Custom hook** means
+Okena detected a reporter but cannot confirm its target. Okena leaves custom
+commands untouched.
 After external edits, use **Check again** or **Check Agent Session Links**
 in the Command Palette. Both refresh the local hook checks and indicators
 across windows. The command counts panes with saved IDs and those showing
@@ -354,19 +361,21 @@ unreported ID. A saved ID can belong to a previous conversation in that pane.
 - **Install** adds a single command to the user's `hooks.SessionStart` array.
   The command invokes this copy of Okena with `agent report codex` or
   `agent report claude-code` inside an Okena pane. It applies across projects
-  and profiles sharing that agent configuration. **Remove** is available for
+  and profiles sharing that agent configuration, and so do **Remove** and
+  **Replace**. **Remove** is available for
   an exact match to this installation. When other Codex groups follow,
   removal leaves an empty group to preserve their approval keys.
   **Replace** switches a registration
   pointing to another copy of Okena to this executable. Review the changed
   command again in the agent. A symlinked configuration file stays a link; the
-  file it points to is changed. Read-only and hard-linked files are refused. If this copy of Okena is later moved or
+  file it points to is changed. Read-only files, and on Linux and macOS
+  hard-linked ones, are refused. If this copy of Okena is later moved or
   deleted, the hook does nothing.
   Turning off auto-resume hides recovery details and leaves hooks in place.
 - **Codex** uses `$CODEX_HOME/hooks.json` (default `~/.codex/hooks.json`).
   Okena also checks for inline registrations in the adjacent `config.toml`.
   For its own registration, Okena compares the saved approval to the effective
-  command using the Codex 0.180 format. **Trusted** describes this local
+  command using the format of Codex 0.177 to 0.180. **Trusted** describes this local
   approval only. Check `/hooks` in the running agent if its state differs.
   Run `codex --no-daemon`, review **Okena session recovery** in `/hooks`,
   then send a prompt. Approval does not replay SessionStart. If necessary,

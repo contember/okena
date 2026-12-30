@@ -3117,6 +3117,7 @@ mod workspace_tests {
                 live_terminal_ids: Vec::new(),
                 terminal_attention: Default::default(),
                 agent_recovery: None,
+                submitted_terminal_ids: Vec::new(),
                 status_board: None,
             }),
         }
@@ -4963,6 +4964,7 @@ mod gpui_tests {
                 live_terminal_ids: Vec::new(),
                 terminal_attention: Default::default(),
                 agent_recovery: None,
+                submitted_terminal_ids: Vec::new(),
                 status_board: None,
             }),
         }

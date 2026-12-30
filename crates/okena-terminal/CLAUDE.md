@@ -167,7 +167,7 @@ The PTY reader OS thread does **not** touch `Terminal` directly — it sends `Pt
 
 - **`Arc<Mutex<T>>`** — the `Arc` is needed when the value is shared with a sub-struct (`ZedEventListener`, `OscSidecar`) or handed to a background thread (`resize_state`). A few fields (`term`, `last_output_time`, `last_viewed_time`) have a historical `Arc` that is never cloned.
 - **`Mutex<T>`** — interior mutability for `&self` methods. All `Mutex`-only fields are currently host-reactor-thread-only; the mutex is for interior mutability, not cross-thread safety.
-- **`AtomicBool` / `AtomicU64`** — lock-free signaling: `dirty` (cross-thread with tokio reader), `content_generation` / `waiting_for_input` / `had_user_input` (avoid mutex overhead in the render hot path).
+- **`AtomicBool` / `AtomicU64`** — lock-free signaling: `dirty` (cross-thread with tokio reader), `content_generation` / `waiting_for_input` / `had_user_input` / `submitted_input` (avoid mutex overhead in the render hot path).
 
 See the doc comments on `pub struct Terminal` in `terminal.rs` for per-field thread-ownership documentation.
 

@@ -4683,6 +4683,16 @@ pub async fn daemon_command_loop(
                             })
                             .collect(),
                     );
+                    // A pane of an earlier daemon is registered only when a client
+                    // subscribes. Until then answer as `ensure_terminal` will.
+                    let registry = terminals.lock();
+                    resp.submitted_terminal_ids = data
+                        .projects
+                        .iter()
+                        .filter_map(|project| project.layout.as_ref())
+                        .flat_map(|layout| layout.collect_terminal_ids())
+                        .filter(|id| registry.get(id).is_none_or(|t| t.submitted_input()))
+                        .collect();
                 }
                 resp.terminal_attention = {
                     let registry = terminals.lock();
@@ -6953,9 +6963,53 @@ mod tests {
                             serde_json::json!({"agent":"codex","session_id":id})
                         );
                     } else {
+                        assert!(value.get("submitted_terminal_ids").is_none());
                         assert!(value.get("agent_recovery").is_none());
                     }
                 }
+                drop(bridge_tx);
+                handle.await.expect("loop task joins");
+            })
+            .await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn get_state_lists_panes_sent_enter_and_those_of_an_earlier_daemon() {
+        let h = harness();
+        let mut data = workspace_with_uninitialized_terminal("/tmp");
+        let Some(LayoutNode::Terminal { terminal_id, .. }) = data.projects[0].layout.as_mut()
+        else {
+            panic!("terminal fixture")
+        };
+        *terminal_id = Some("pane".into());
+        *h.workspace.lock() = Workspace::new(data);
+        h.settings.lock().auto_resume_agent_sessions = true;
+        let terminals = h.terminals.clone();
+        let fresh = Arc::new(Terminal::new(
+            "pane".to_string(),
+            okena_terminal::terminal::TerminalSize::default(),
+            h.backend.transport(),
+            "/tmp".to_string(),
+        ));
+        let (bridge_tx, bridge_rx) = bridge_channel();
+        tokio::task::LocalSet::new()
+            .run_until(async move {
+                let handle = h.spawn_loop(bridge_rx);
+                let submitted = async || {
+                    let result = request(&bridge_tx, RemoteCommand::GetState, "GetState").await;
+                    let CommandResult::Ok(Some(value)) = result else {
+                        panic!("expected state")
+                    };
+                    let state: StateResponse = serde_json::from_value(value).expect("state");
+                    state.submitted_terminal_ids
+                };
+                // Restored from disk, not reattached yet.
+                assert_eq!(submitted().await, ["pane"]);
+                terminals.lock().insert("pane".into(), fresh.clone());
+                fresh.send_input("typed");
+                assert!(submitted().await.is_empty());
+                fresh.send_input("\r");
+                assert_eq!(submitted().await, ["pane"]);
                 drop(bridge_tx);
                 handle.await.expect("loop task joins");
             })

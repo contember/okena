@@ -24,6 +24,7 @@ fn filter_recovery(value: &mut serde_json::Value, peer: PeerInfo) {
         && let Some(state) = value.as_object_mut()
     {
         state.remove("agent_recovery");
+        state.remove("submitted_terminal_ids");
     }
 }
 
@@ -78,7 +79,11 @@ mod tests {
 
     #[test]
     fn only_local_state_carries_agent_recovery() {
-        let mut state = serde_json::json!({"state_version": 1, "agent_recovery": {"t": {}}});
+        let mut state = serde_json::json!({
+            "state_version": 1,
+            "agent_recovery": {"t": {}},
+            "submitted_terminal_ids": ["t"],
+        });
         filter_recovery(&mut state, PeerInfo::Local);
         assert!(state.get("agent_recovery").is_some());
         filter_recovery(&mut state, PeerInfo::Tcp(([192, 0, 2, 1], 1234).into()));

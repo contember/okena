@@ -382,11 +382,23 @@ pub fn apply_remote_snapshot(
             Some((snap.config.id.clone(), sessions.clone()))
         })
         .collect();
+    let submitted = snapshots
+        .iter()
+        .filter_map(|snap| Some((&snap.config.id, snap.state.as_ref()?)))
+        .flat_map(|(conn, state)| {
+            state
+                .submitted_terminal_ids
+                .iter()
+                .map(move |id| format!("remote:{conn}:{id}"))
+        })
+        .collect();
     let mut outcome = RemoteSyncOutcome {
-        recovery_changed: remote_sync.agent_recovery != recovery,
+        recovery_changed: remote_sync.agent_recovery != recovery
+            || remote_sync.submitted_terminals != submitted,
         ..Default::default()
     };
     remote_sync.agent_recovery = recovery;
+    remote_sync.submitted_terminals = submitted;
     for window in std::iter::once(&mut data.main_window).chain(&mut data.extra_windows) {
         outcome.sidebar_tree_changed |= window.sidebar_tree.retain_projects(|id| {
             remote_connection_id(id).is_none_or(|connection_id| {
@@ -691,6 +703,7 @@ mod tests {
             live_terminal_ids: Vec::new(),
             terminal_attention: Default::default(),
             agent_recovery: None,
+            submitted_terminal_ids: Vec::new(),
             status_board: None,
         }
     }
@@ -761,6 +774,27 @@ mod tests {
         );
         assert_eq!(rs.agent_recovery("remote:c1:t"), Unavailable);
         assert_eq!(rs.agent_recovery("remote:c2:t"), Unavailable);
+    }
+
+    #[test]
+    fn enter_seen_by_the_daemon_is_known_to_a_new_desktop() {
+        let mut data = empty_data();
+        let mut rs = RemoteSyncState::new();
+        let mut apply = |rs: &mut RemoteSyncState, submitted: &[&str]| {
+            let mut state = state_with(vec![], vec![], vec![]);
+            state.submitted_terminal_ids = submitted.iter().map(|id| id.to_string()).collect();
+            let snap = RemoteSnapshot {
+                config: config("c1"),
+                state: Some(state),
+            };
+            apply_remote_snapshot(&mut data, rs, &[snap], WindowId::Main).recovery_changed
+        };
+        assert!(!apply(&mut rs, &[]));
+        assert!(apply(&mut rs, &["t"]));
+        assert!(rs.submitted_input("remote:c1:t"));
+        assert!(!rs.submitted_input("remote:c1:fresh"));
+        assert!(!rs.submitted_input("remote:c2:t"));
+        assert!(!apply(&mut rs, &["t"]));
     }
 
     #[test]

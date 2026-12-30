@@ -80,6 +80,8 @@ pub struct RemoteSyncState {
     status_boards: HashMap<String, ApiStatusBoard>,
     /// Auto-resume enabled connections only. Never persisted on the client.
     pub(crate) agent_recovery: HashMap<String, HashMap<String, ApiAgentAttachment>>,
+    /// Prefixed ids of terminals whose daemon saw Enter, from the latest snapshots.
+    pub(crate) submitted_terminals: HashSet<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -352,7 +354,14 @@ impl RemoteSyncState {
         !self.agent_recovery.is_empty()
     }
 
-    /// The owning daemon decides whether to show recovery information.
+    /// Whether the owning daemon saw Enter in this terminal, also before this
+    /// desktop started.
+    pub fn submitted_input(&self, terminal_id: &str) -> bool {
+        self.submitted_terminals.contains(terminal_id)
+    }
+
+    /// What the owning daemon knows. `RecoveryHooks::for_terminal` applies the
+    /// local setting on top.
     pub fn agent_recovery(&self, terminal_id: &str) -> AgentRecovery<'_> {
         let Some((conn, id)) = terminal_id
             .strip_prefix("remote:")

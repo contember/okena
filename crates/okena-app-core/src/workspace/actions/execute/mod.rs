@@ -859,6 +859,7 @@ pub fn ensure_terminal(
         backend.transport(),
         cwd.clone(),
     ));
+    terminal.assume_submitted_input();
     if let Some(project_id) = ws.find_project_id_owning_terminal(terminal_id)
         && let Some(session) = ws.agent_session(&project_id, terminal_id)
     {
@@ -2087,7 +2088,9 @@ mod reconnect_shell_tests {
         };
         let settings = AppSettings::default();
 
-        assert!(ensure_terminal("terminal", &terminals, &backend, &ws, &settings).is_some());
+        let terminal =
+            ensure_terminal("terminal", &terminals, &backend, &ws, &settings).expect("reconnected");
+        assert!(terminal.submitted_input(), "earlier input is unknown");
         assert_eq!(
             backend
                 .registered_at_reconnect

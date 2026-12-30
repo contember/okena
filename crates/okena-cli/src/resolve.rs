@@ -497,6 +497,7 @@ mod tests {
             live_terminal_ids: Vec::new(),
             terminal_attention: Default::default(),
             agent_recovery: None,
+            submitted_terminal_ids: Vec::new(),
             status_board: None,
         }
     }
