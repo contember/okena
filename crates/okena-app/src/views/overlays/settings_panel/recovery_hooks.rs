@@ -158,7 +158,7 @@ impl SettingsPanel {
         let mut content = v_flex().gap(px(12.0))
             .child(div().text_size(ui_text_xl(cx)).font_weight(FontWeight::SEMIBOLD)
                 .child("Agent hooks"))
-            .child("Install a SessionStart hook to save conversation IDs for Auto-Resume. Changes apply to the agent’s user settings across projects. Turning off Auto-Resume keeps installed hooks.");
+            .child("Install a SessionStart hook to save conversation IDs for Auto-Resume. Install, Replace and Remove edit the agent’s user settings, so they affect every project and Okena profile that uses them. Turning off Auto-Resume keeps installed hooks.");
         for check in checks {
             content = content.child(self.recovery_card(check, busy, cx));
         }
@@ -244,15 +244,19 @@ impl SettingsPanel {
             ),
             Status::Modified => (
                 "Approval mismatch",
-                "The saved approval does not match this command. Review it again in Codex /hooks.",
+                "The saved approval does not match this command. Check it in Codex /hooks. If Codex shows it as trusted, nothing else is needed.",
             ),
             Status::OtherInstallation { .. } => (
                 "Different installation",
-                "Replace the hook to use this copy of Okena, then review it in /hooks.",
+                if check.agent == Agent::Codex {
+                    "Replace the hook only if you want to use this copy of Okena instead, then approve it in Codex /hooks."
+                } else {
+                    "Replace the hook only if you want to use this copy of Okena instead."
+                },
             ),
             Status::External => (
-                "Unverified hook",
-                "Okena cannot verify which executable this command runs. Check it in /hooks.",
+                "Custom hook",
+                "This hook reports sessions, but Okena cannot verify which copy of Okena it runs. Check it in /hooks.",
             ),
             Status::Plugin => ("Plugin enabled", next),
             Status::Missing => (
@@ -269,7 +273,9 @@ impl SettingsPanel {
             ),
             Status::Error(error) => ("Cannot check", error.as_str()),
         };
-        let color = if check.status.configured() {
+        let color = if check.status == Status::External {
+            t.text_muted
+        } else if check.status.configured() {
             t.success
         } else {
             t.folder_orange

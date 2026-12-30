@@ -138,7 +138,7 @@ impl Status {
     }
 
     pub fn configured(&self) -> bool {
-        matches!(self, Self::Installed | Self::Plugin)
+        matches!(self, Self::Installed | Self::External | Self::Plugin)
     }
 
     pub fn warning(&self, agent: Agent) -> &'static str {
@@ -150,7 +150,9 @@ impl Status {
                 "Hooks are disabled. Enable the hook in /hooks or in the agent settings."
             }
             Self::NeedsTrust => "No saved session. Review Okena session recovery in /hooks.",
-            Self::Modified => "The hook changed. Review Okena session recovery again in /hooks.",
+            Self::Modified => {
+                "No saved session. Check the approval of Okena session recovery in /hooks."
+            }
             Self::OtherInstallation { .. } => {
                 "The hook points to another Okena. Replace it in Settings → Terminal → Agent hooks."
             }
@@ -327,12 +329,7 @@ fn inspect(agent: Agent, path: &Path, exe: &Path, edit: Option<&Status>) -> Resu
     for (i, raw) in groups.iter().enumerate() {
         let group: Value = serde_json::from_str(raw.get()).context("Invalid SessionStart entry")?;
         if let Some(registered) = installation(agent, &group) {
-            if registration.replace((i, group)).is_some() {
-                // Multiple reporters can target different installations.
-                status = Status::Review;
-                break;
-            }
-            status = if registered == exe {
+            let found = if registered == exe {
                 Status::Installed
             } else {
                 Status::OtherInstallation {
@@ -340,6 +337,15 @@ fn inspect(agent: Agent, path: &Path, exe: &Path, edit: Option<&Status>) -> Resu
                     current: exe.to_owned(),
                 }
             };
+            if registration.is_none() {
+                registration = Some((i, group));
+                status = found;
+            } else if found != status {
+                // Never pick between two installations. An identical copy is
+                // harmless, and removing the first one leaves the other.
+                status = Status::Review;
+                break;
+            }
         } else if let Some(found) = other_hook(agent, &group)?
             && registration.is_none()
         {
@@ -459,7 +465,7 @@ fn add_key(object: &str, key: &str, value: &str) -> String {
     format!("{prefix}{comma}\n  \"{key}\": {value}\n}}")
 }
 
-// Recognize only our complete templates. Never run,
+// Recognize only our complete template. Never run,
 // stat or overwrite a custom command based on its name or a substring.
 fn installation(agent: Agent, group: &Value) -> Option<PathBuf> {
     let handler = &group["hooks"][0];
@@ -480,17 +486,8 @@ fn installation(agent: Agent, group: &Value) -> Option<PathBuf> {
             .0
             .replace("'\\''", "'")
     };
-    let mut expected = agent.group(Path::new(&path)).ok()?;
-    // The preview wrote the original Unix command even in Windows Codex files.
-    // Match that complete group too, including the same path in commandWindows.
-    if expected != *group && (!cfg!(windows) || agent == Agent::Codex) {
-        expected["hooks"][0]["command"] = json!(format!(
-            "if [ -n \"$OKENA_TERMINAL_ID\" ]; then '{}' agent report {}; fi",
-            path.replace('\'', "'\\''"),
-            agent.id()
-        ));
-    }
-    (expected == *group).then(|| PathBuf::from(path))
+    let path = PathBuf::from(path);
+    (agent.group(&path).ok()? == *group).then_some(path)
 }
 
 fn other_hook(agent: Agent, group: &Value) -> Result<Option<Status>> {
@@ -826,57 +823,6 @@ mod tests {
     }
 
     #[test]
-    fn preview_codex_hook_can_be_replaced_without_relaxing_ownership() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("hooks.json");
-        let old = dir.path().join("O'Kena preview").join("okena.exe");
-        let exe = dir.path().join("okena.exe");
-        let mut group = Agent::Codex.group(&old).unwrap();
-        let handler = &mut group["hooks"][0];
-        handler["command"] = json!(
-            handler["command"]
-                .as_str()
-                .unwrap()
-                .replace(" >/dev/null 2>&1 || true", "")
-        );
-        let write = |group: &Value| {
-            let source = json!({"hooks":{"SessionStart":[group]}}).to_string();
-            fs::write(&path, &source).unwrap();
-            source
-        };
-        let inspect_as = |exe: &Path, edit| inspect(Agent::Codex, &path, exe, edit);
-        write(&group);
-        assert_eq!(inspect_as(&old, None).unwrap(), Status::NeedsTrust);
-        let status = inspect_as(&exe, None).unwrap();
-        assert_eq!(
-            status,
-            Status::OtherInstallation {
-                registered: old,
-                current: exe.clone(),
-            }
-        );
-        assert!(!status.configured());
-        inspect_as(&exe, Some(&status)).unwrap();
-        assert_eq!(inspect_as(&exe, None).unwrap(), Status::NeedsTrust);
-        let saved: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
-        assert_eq!(
-            saved["hooks"]["SessionStart"],
-            json!([Agent::Codex.group(&exe).unwrap()])
-        );
-
-        // A different fallback command is not ours, even if commandWindows matches.
-        group["hooks"][0]["command"] = json!("custom-okena agent report codex");
-        let source = write(&group);
-        let unverified = inspect_as(&exe, None).unwrap();
-        assert_eq!(unverified, Status::External);
-        assert!(!unverified.configured());
-        for edit in [&status, &unverified] {
-            assert!(inspect_as(&exe, Some(edit)).is_err());
-        }
-        assert_eq!(fs::read_to_string(path).unwrap(), source);
-    }
-
-    #[test]
     fn conflicting_installations_require_manual_review_in_either_order() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("settings.json");
@@ -894,6 +840,24 @@ mod tests {
             assert_eq!(fs::read_to_string(&path).unwrap(), source);
             groups.reverse();
         }
+    }
+
+    #[test]
+    fn an_identical_second_copy_can_be_removed_one_at_a_time() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let exe = dir.path().join("okena");
+        let own = Agent::Claude.group(&exe).unwrap();
+        let other = json!({"hooks":[{"type":"command","command":"other"}]});
+        let source = json!({"hooks":{"SessionStart":[own, other, own]}});
+        fs::write(&path, source.to_string()).unwrap();
+        let check = |edit| inspect(Agent::Claude, &path, &exe, edit);
+        for left in [json!([other, own]), json!([other])] {
+            check(Some(&Status::Installed)).unwrap();
+            let saved: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+            assert_eq!(saved["hooks"]["SessionStart"], left);
+        }
+        assert_eq!(check(None).unwrap(), Status::Missing);
     }
 
     #[test]

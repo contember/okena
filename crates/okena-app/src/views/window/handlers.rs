@@ -146,7 +146,6 @@ impl WindowView {
                 TerminalIndicator::for_pane(ws, Some(pane), terminal.as_deref(), false, false, &t);
             indicator.session_linked
         });
-        cx.refresh_windows();
         ToastManager::info(
             format!("Agent sessions · {saved} saved · {missing} missing"),
             cx,
