@@ -49,11 +49,6 @@ impl Terminal {
         self.had_user_input.load(Ordering::Relaxed)
     }
 
-    /// Whether Enter was ever sent to this terminal from this process.
-    pub fn submitted_input(&self) -> bool {
-        self.submitted_input.load(Ordering::Relaxed)
-    }
-
     /// Update the cached waiting state (called from background thread only)
     pub fn set_waiting_for_input(&self, waiting: bool) {
         self.waiting_for_input.store(waiting, Ordering::Relaxed);

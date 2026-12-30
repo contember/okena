@@ -253,14 +253,6 @@ impl Terminal {
         });
     }
 
-    /// Plain Enter is always CR, under the kitty keyboard protocol too. Not called
-    /// for a bracketed paste, where a newline is text.
-    fn mark_submitted(&self, data: &[u8]) {
-        if data.contains(&b'\r') {
-            self.submitted_input.store(true, Ordering::Relaxed);
-        }
-    }
-
     /// Consume the one-shot request once parsed output crosses the output epoch
     /// captured immediately before user input reached the transport.
     pub fn take_input_repaint_request(&self) -> bool {
@@ -297,7 +289,6 @@ impl Terminal {
 
     fn send_input_inner(&self, input: &str, viewer: Option<u64>) {
         self.mark_user_input(!input.is_empty());
-        self.mark_submitted(input.as_bytes());
         self.scroll_to_bottom();
         if let Some(viewer) = viewer {
             okena_core::latency_probe::client_start(&self.terminal_id, viewer, input.as_bytes());
@@ -320,7 +311,6 @@ impl Terminal {
             // No bracketed paste mode: convert all newlines to CR so each line lands
             // as Enter for the shell. (Multi-line content will execute line-by-line.)
             let normalized = text.replace("\r\n", "\r").replace('\n', "\r");
-            self.mark_submitted(normalized.as_bytes());
             self.transport
                 .send_input(&self.terminal_id, normalized.as_bytes());
         }
@@ -371,7 +361,6 @@ impl Terminal {
 
     fn send_bytes_inner(&self, data: &[u8], viewer: Option<u64>) {
         self.mark_user_input(!data.is_empty());
-        self.mark_submitted(data);
         self.scroll_to_bottom();
         if let Some(viewer) = viewer {
             okena_core::latency_probe::client_start(&self.terminal_id, viewer, data);

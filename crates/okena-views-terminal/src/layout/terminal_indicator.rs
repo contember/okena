@@ -4,7 +4,7 @@ use gpui::*;
 use gpui_component::{h_flex, tooltip::Tooltip, v_flex};
 use okena_core::{
     agent_session::is_uuid_like,
-    agent_status::{AgentLifecycle, AgentStatus, display_snippet},
+    agent_status::{AgentStatus, display_snippet},
     shell::ShellType,
     theme::ThemeColors,
 };
@@ -110,7 +110,6 @@ struct State<'a> {
     bell: bool,
     minimized: bool,
     waiting: bool,
-    submitted: bool,
     active: bool,
     hook: bool,
     start_page: bool,
@@ -119,7 +118,7 @@ struct State<'a> {
 #[derive(Clone)]
 pub struct TerminalIndicator {
     /// Same result for the palette and icon, even when a bell covers the icon.
-    /// None means recovery is unavailable or no session is expected yet.
+    /// None means recovery is unavailable or the pane has no recognized agent or saved ID.
     pub session_linked: Option<bool>,
     path: &'static str,
     color: u32,
@@ -169,7 +168,6 @@ impl TerminalIndicator {
             state.bell = terminal.has_bell() || terminal.has_notification();
             state.status = terminal.agent_status();
             state.waiting = terminal.is_waiting_for_input();
-            state.submitted = terminal.submitted_input();
         }
         (Self::resolve(state, recovery, t), title)
     }
@@ -225,10 +223,8 @@ impl TerminalIndicator {
         // A saved session survives an agent's exit. It can describe a past
         // conversation, but cannot by itself identify a running process.
         let harness = kind.resumable_id();
-        // Codex reports its session ID with the first prompt, so a fresh agent
-        // has nothing to lose yet. In a shell, Enter only proves a command ran.
-        let started = status.is_some_and(|s| s.lifecycle != AgentLifecycle::Idle)
-            || (direct.is_some() && state.submitted);
+        // Input and activity are transient. A reattached pane can be idle
+        // or have no status at all and still need a session ID.
         let (session_linked, detail) = match recovery {
             AgentRecovery::Attached(session)
                 if is_uuid_like(&session.session_id)
@@ -239,12 +235,12 @@ impl TerminalIndicator {
                     Some(format!("Last saved session ID  {}", session.session_id)),
                 )
             }
-            AgentRecovery::Missing | AgentRecovery::Attached(_) if harness.is_some() && started => {
+            AgentRecovery::Missing | AgentRecovery::Attached(_) if harness.is_some() => {
                 let hint = checks
                     .iter()
                     .find(|check| Some(check.agent.id()) == harness)
                     .map(|check| check.status.warning(check.agent))
-                    .unwrap_or("No saved session. Check the hook or use /resume.");
+                    .unwrap_or("No saved session. Send the first prompt or check /hooks.");
                 (Some(false), Some(hint.to_owned()))
             }
             _ => (None, None),
@@ -340,7 +336,6 @@ mod tests {
                 shell,
                 bell,
                 osc_title: Some(&mut title),
-                submitted: true,
                 ..Default::default()
             };
             (TerminalIndicator::resolve(state, recovery, &THEME), title)
@@ -376,7 +371,6 @@ mod tests {
         ] {
             let state = || State {
                 shell: Some(&shell),
-                submitted: true,
                 ..Default::default()
             };
             let off = TerminalIndicator::resolve(state(), Unavailable, &THEME);
@@ -454,29 +448,42 @@ mod tests {
     }
 
     #[test]
-    fn a_fresh_agent_does_not_warn_before_its_conversation_starts() {
-        let shell = ShellType::Program {
-            path: "codex".into(),
-            args: vec![],
-        };
-        let path = |shell, status: Option<&[u8]>, submitted| {
+    fn direct_agents_without_activity_still_report_missing_links() {
+        for agent in ["codex", "claude"] {
+            let shell = ShellType::Custom {
+                path: format!("{agent}.exe"),
+                args: vec![],
+            };
             let state = State {
-                shell,
-                status: status.map(terminal_status),
-                submitted,
+                shell: Some(&shell),
                 ..Default::default()
             };
-            TerminalIndicator::resolve(state, Missing, &THEME).path
-        };
-        let idle: &[u8] = b"\x1b]7501;state=idle:app=codex\x07";
-        let working: &[u8] = b"\x1b]7501;state=working:app=codex\x07";
+            let icon = TerminalIndicator::resolve(state, Missing, &THEME);
+            assert_eq!(icon.path, "icons/unlink.svg");
+            assert_eq!(icon.session_linked, Some(false));
+            assert!(
+                icon.note()
+                    .is_some_and(|note| note.contains("first prompt"))
+            );
+        }
+    }
 
-        assert_eq!(path(Some(&shell), None, false), "icons/codex.svg");
-        assert_eq!(path(Some(&shell), Some(idle), false), "icons/codex.svg");
-        assert_eq!(path(Some(&shell), None, true), "icons/unlink.svg");
-        // Inside a shell, the Enter that launched the agent is not a prompt.
-        assert_eq!(path(None, Some(idle), true), "icons/codex.svg");
-        assert_eq!(path(None, Some(working), false), "icons/unlink.svg");
+    #[test]
+    fn idle_agent_in_a_shell_counts_as_missing_until_linked() {
+        let state = || State {
+            status: Some(terminal_status(b"\x1b]7501;state=idle:app=codex\x07")),
+            ..Default::default()
+        };
+        let icon = TerminalIndicator::resolve(state(), Missing, &THEME);
+        assert_eq!(icon.path, "icons/unlink.svg");
+        assert_eq!(icon.session_linked, Some(false));
+        let session = ApiAgentAttachment {
+            agent: "codex".into(),
+            session_id: ID.into(),
+        };
+        let linked = TerminalIndicator::resolve(state(), Attached(&session), &THEME);
+        assert_eq!(linked.path, "icons/codex.svg");
+        assert_eq!(linked.session_linked, Some(true));
     }
 
     #[test]
@@ -511,7 +518,6 @@ mod tests {
                 TerminalIndicator::resolve(
                     State {
                         shell: Some(&shell),
-                        submitted: true,
                         checks: &checks,
                         ..Default::default()
                     },

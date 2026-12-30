@@ -255,12 +255,10 @@ status.
 With **Auto-Resume Agent Sessions** enabled, the local desktop shows the
 last saved conversation ID in the terminal icon tooltip. An orange broken link
 means a recognized Codex or Claude Code pane has no matching saved ID.
-A fresh Codex reports its ID only with the first prompt, so the link appears
-only while the agent reports a status other than `idle`, or after this desktop
-sent Enter to a directly launched agent. Any Enter counts, also one in a startup
-dialog, and it is forgotten when the desktop restarts.
-Check the hook and resume the conversation to capture it. The icon cannot
-verify that a hook is installed or that a saved ID is still current.
+This includes idle agents and panes reattached after a desktop restart.
+A new Codex conversation can show a broken link until the first prompt
+reports an ID. The indicator describes the saved link, independently of
+hook approval. A saved ID may belong to a previous conversation.
 A direct launch or a program status report identifies the agent. A saved
 conversation alone does not establish which process is running.
 An agent running over SSH or in a container can keep the broken link: its hook
