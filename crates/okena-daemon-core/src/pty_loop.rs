@@ -756,6 +756,7 @@ fn handle_exits(
         for (tid, _, _) in exit_events {
             let _stale_toast = ws.cancel_pending_close(tid);
             ws.reap_restored_close(tid, &mut cx);
+            ws.forget_restored_terminal(tid);
         }
     }
 }

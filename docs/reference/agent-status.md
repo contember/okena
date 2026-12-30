@@ -259,9 +259,9 @@ A fresh Codex reports its ID only with the first prompt, so the link appears
 only while the agent reports a status other than `idle`, or after Enter was sent
 to a directly launched agent. Any Enter counts, also one in a startup dialog.
 The daemon remembers it, so the link stays when only the desktop restarts. After
-Okena was quit and opened again, a new daemon cannot know what was typed into a
-surviving pane and assumes Enter, so an agent still waiting for its first prompt
-shows the link then.
+Okena was quit and opened again, a new daemon cannot know what was typed into the
+panes it restored and assumes Enter, so an agent still waiting for its first
+prompt shows the link then, until its process exits.
 The indicator describes the saved link, independently of hook approval. A saved
 ID may belong to a previous conversation.
 A direct launch or a program status report identifies the agent. A saved

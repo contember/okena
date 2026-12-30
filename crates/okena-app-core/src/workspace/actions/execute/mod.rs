@@ -859,7 +859,9 @@ pub fn ensure_terminal(
         backend.transport(),
         cwd.clone(),
     ));
-    terminal.assume_submitted_input();
+    if ws.is_restored_terminal(terminal_id) {
+        terminal.assume_submitted_input();
+    }
     if let Some(project_id) = ws.find_project_id_owning_terminal(terminal_id)
         && let Some(session) = ws.agent_session(&project_id, terminal_id)
     {
