@@ -6980,6 +6980,17 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn an_agent_that_exits_without_enter_never_counts_as_submitted() {
+        agent_exits_without_enter(false).await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_restored_pane_is_forgotten_when_its_process_exits() {
+        agent_exits_without_enter(true).await;
+    }
+
+    #[cfg(unix)]
+    async fn agent_exits_without_enter(restored: bool) {
         use okena_terminal::pty_manager::PtyManager;
         let (pty, events) = PtyManager::new(SessionBackend::None);
         let pty = Arc::new(pty);
@@ -6994,7 +7005,6 @@ mod tests {
         let mut h = harness();
         h.backend = Arc::new(okena_terminal::backend::LocalBackend::new(pty.clone()));
         *h.workspace.lock() = Workspace::new(data.clone());
-        // Opened by this daemon, not restored.
         let Some(LayoutNode::Terminal {
             terminal_id,
             shell_type,
@@ -7005,7 +7015,11 @@ mod tests {
         };
         *terminal_id = Some(id.clone());
         *shell_type = shell;
-        h.workspace.lock().data = data;
+        if restored {
+            *h.workspace.lock() = Workspace::new(data);
+        } else {
+            h.workspace.lock().data = data;
+        }
         h.settings.lock().auto_resume_agent_sessions = true;
         let terminals = h.terminals.clone();
         terminals.lock().insert(
