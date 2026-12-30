@@ -118,6 +118,10 @@ struct State<'a> {
 
 #[derive(Clone)]
 pub struct TerminalIndicator {
+    /// Same result for the palette and icon, even when a bell covers the icon.
+    /// None means recovery is unavailable, or there is no saved ID and no
+    /// recognized agent with a conversation to lose.
+    pub session_linked: Option<bool>,
     path: &'static str,
     color: u32,
     title: String,
@@ -157,15 +161,18 @@ impl TerminalIndicator {
             state.start_page = start_page.is_some();
             if let Some(id) = terminal_id {
                 state.shell = Some(shell_type);
-                recovery = workspace.remote_sync.agent_recovery(id);
-                state.checks = workspace.recovery_hooks.for_terminal(id);
+                (recovery, state.checks) = workspace
+                    .recovery_hooks
+                    .for_terminal(&workspace.remote_sync, id);
+                state.submitted = workspace.remote_sync.submitted_input(id);
             }
         }
         if let Some(terminal) = terminal {
             state.bell = terminal.has_bell() || terminal.has_notification();
             state.status = terminal.agent_status();
             state.waiting = terminal.is_waiting_for_input();
-            state.submitted = terminal.submitted_input();
+            // Known here at once, before the daemon's next snapshot.
+            state.submitted |= terminal.submitted_input();
         }
         (Self::resolve(state, recovery, t), title)
     }
@@ -225,29 +232,30 @@ impl TerminalIndicator {
         // has nothing to lose yet. In a shell, Enter only proves a command ran.
         let started = status.is_some_and(|s| s.lifecycle != AgentLifecycle::Idle)
             || (direct.is_some() && state.submitted);
-        let mut missing = false;
-        let detail = match recovery {
+        let (session_linked, detail) = match recovery {
             AgentRecovery::Attached(session)
                 if is_uuid_like(&session.session_id)
                     && harness.is_none_or(|id| id == session.agent) =>
             {
-                Some(format!("Last saved session ID  {}", session.session_id))
+                (
+                    Some(true),
+                    Some(format!("Last saved session ID  {}", session.session_id)),
+                )
             }
             AgentRecovery::Missing | AgentRecovery::Attached(_) if harness.is_some() && started => {
-                missing = true;
                 let hint = checks
                     .iter()
                     .find(|check| Some(check.agent.id()) == harness)
                     .map(|check| check.status.warning(check.agent))
                     .unwrap_or("No saved session. Check the hook or use /resume.");
-                Some(hint.to_owned())
+                (Some(false), Some(hint.to_owned()))
             }
-            _ => None,
+            _ => (None, None),
         };
         let informative = kind != Kind::Terminal || status.is_some() || detail.is_some();
         let (path, icon_color) = if state.bell {
             ("icons/bell.svg", t.border_bell)
-        } else if missing {
+        } else if session_linked == Some(false) {
             ("icons/unlink.svg", t.folder_orange)
         } else if state.minimized {
             ("icons/terminal-minimized.svg", color)
@@ -260,6 +268,7 @@ impl TerminalIndicator {
             strip_claude_marker(title);
         }
         Self {
+            session_linked,
             path,
             color: icon_color,
             title,
@@ -374,6 +383,7 @@ mod tests {
                 ..Default::default()
             };
             let off = TerminalIndicator::resolve(state(), Unavailable, &THEME);
+            assert_eq!(off.session_linked, None);
             assert_eq!(off.path, "icons/codex.svg");
             assert!(off.detail.is_none());
             let missing = TerminalIndicator::resolve(state(), Missing, &THEME);
@@ -385,10 +395,12 @@ mod tests {
                 session_id: ID.into(),
             };
             let linked = TerminalIndicator::resolve(state(), Attached(&session), &THEME);
+            assert_eq!(linked.session_linked, Some(true));
             assert_eq!(linked.path, off.path);
             assert!(linked.note().is_some_and(|note| note.contains(ID)));
             session.agent = "claude-code".into();
             let stale = TerminalIndicator::resolve(state(), Attached(&session), &THEME);
+            assert_eq!(stale.session_linked, Some(false));
             assert_eq!(stale.path, missing.path);
             assert!(stale.note().is_some_and(|note| !note.contains(ID)));
         }
@@ -457,7 +469,10 @@ mod tests {
                 submitted,
                 ..Default::default()
             };
-            TerminalIndicator::resolve(state, Missing, &THEME).path
+            let icon = TerminalIndicator::resolve(state, Missing, &THEME);
+            let warned = icon.path == "icons/unlink.svg";
+            assert_eq!(icon.session_linked, warned.then_some(false));
+            icon.path
         };
         let idle: &[u8] = b"\x1b]7501;state=idle:app=codex\x07";
         let working: &[u8] = b"\x1b]7501;state=working:app=codex\x07";
@@ -479,7 +494,17 @@ mod tests {
         };
         for (status, action) in [
             (Status::Missing, "Install the hook"),
-            (Status::Installed, "/resume"),
+            (Status::Installed, "codex resume"),
+            (Status::NeedsTrust, "/hooks"),
+            (Status::Modified, "approval"),
+            (
+                Status::OtherInstallation {
+                    registered: "private path".into(),
+                    current: "current path".into(),
+                },
+                "Replace",
+            ),
+            (Status::External, "Check Settings"),
             (Status::Disabled { installed: false }, "Enable"),
             (Status::Error("private path".into()), "Check Settings"),
         ] {
@@ -549,6 +574,9 @@ mod tests {
         };
         let alias = TerminalIndicator::resolve(state(), Attached(&session), &THEME);
         assert_eq!(alias.path, "icons/unlink.svg");
+        let off = TerminalIndicator::resolve(state(), Unavailable, &THEME);
+        assert_eq!(off.path, "icons/claude.svg");
+        assert!(off.detail.is_none());
         session.agent = "claude-code".into();
         let saved = TerminalIndicator::resolve(state(), Attached(&session), &THEME);
         assert_eq!(saved.path, "icons/claude.svg");

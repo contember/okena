@@ -19,6 +19,16 @@ pub(crate) fn refresh_recovery_hooks(
 ) {
     workspace.update(cx, |ws, cx| {
         let hooks = &mut ws.recovery_hooks;
+        let enabled = settings_entity(cx)
+            .read(cx)
+            .settings
+            .auto_resume_agent_sessions;
+        if hooks.enabled != enabled {
+            hooks.enabled = enabled;
+            hooks.checks.clear();
+            // A workspace notification alone cannot reach nested cached tabs.
+            cx.refresh_windows();
+        }
         if hooks.busy {
             if edit.is_some() {
                 hooks.error =
@@ -34,13 +44,12 @@ pub(crate) fn refresh_recovery_hooks(
 }
 
 fn run_check(hooks: &mut RecoveryHooks, edit: Option<Check>, cx: &mut Context<Workspace>) {
-    let settings = &settings_entity(cx).read(cx).settings;
-    if !settings.auto_resume_agent_sessions {
+    if !hooks.enabled {
         *hooks = RecoveryHooks::default();
         cx.notify();
         return;
     }
-    let settings = settings.clone();
+    let settings = settings_entity(cx).read(cx).settings.clone();
     hooks.busy = true;
     cx.notify();
     cx.spawn(async move |this, cx| {
@@ -67,20 +76,31 @@ fn run_check(hooks: &mut RecoveryHooks, edit: Option<Check>, cx: &mut Context<Wo
                 })
                 .await;
         let _ = this.update(cx, |ws, cx| {
-            let hooks = &mut ws.recovery_hooks;
-            if error.is_some() {
-                hooks.error = error;
-            }
-            if std::mem::take(&mut hooks.recheck) {
-                run_check(hooks, None, cx);
-            } else {
-                hooks.checks = checks;
-                hooks.busy = false;
-                cx.notify();
-            }
+            finish_check(&mut ws.recovery_hooks, checks, error, cx);
         });
     })
     .detach();
+}
+
+fn finish_check(
+    hooks: &mut RecoveryHooks,
+    checks: Vec<Check>,
+    error: Option<String>,
+    cx: &mut Context<Workspace>,
+) {
+    if error.is_some() {
+        hooks.error = error;
+    }
+    if std::mem::take(&mut hooks.recheck) {
+        run_check(hooks, None, cx);
+    } else {
+        if hooks.checks != checks {
+            hooks.checks = checks;
+            cx.refresh_windows();
+        }
+        hooks.busy = false;
+        cx.notify();
+    }
 }
 
 impl SettingsPanel {
@@ -138,7 +158,7 @@ impl SettingsPanel {
         let mut content = v_flex().gap(px(12.0))
             .child(div().text_size(ui_text_xl(cx)).font_weight(FontWeight::SEMIBOLD)
                 .child("Agent hooks"))
-            .child("Install a SessionStart hook to save conversation IDs for Auto-Resume. Changes apply to the agent’s user settings across projects. Turning off Auto-Resume keeps installed hooks.");
+            .child("Install a SessionStart hook to save conversation IDs for Auto-Resume. Install, Replace and Remove edit the agent’s user settings, so they affect every project and Okena profile that uses them. Turning off Auto-Resume keeps installed hooks.");
         for check in checks {
             content = content.child(self.recovery_card(check, busy, cx));
         }
@@ -207,7 +227,7 @@ impl SettingsPanel {
             Agent::Codex => (
                 "Codex",
                 "icons/codex.svg",
-                "Run codex --no-daemon. Trust “Okena session recovery” in /hooks, then resume and send a prompt.",
+                "The saved approval matches this command. Run codex --no-daemon and send a prompt. Existing chats may need to be reopened.",
             ),
             Agent::Claude => (
                 "Claude Code",
@@ -216,12 +236,28 @@ impl SettingsPanel {
             ),
         };
         let (label, help) = match &check.status {
+            Status::Installed if check.agent == Agent::Codex => ("Trusted", next),
             Status::Installed => ("Installed", next),
-            Status::OtherInstallation(_) => (
-                "Different installation",
-                "This hook points to another copy of Okena. Replace it only if you want to use this copy instead.",
+            Status::NeedsTrust => (
+                "Approval needed",
+                "Review “Okena session recovery” in Codex /hooks, then check again here.",
             ),
-            Status::External => ("Existing hook", next),
+            Status::Modified => (
+                "Approval mismatch",
+                "The saved approval does not match this command. Check it in Codex /hooks. If Codex shows it as trusted, nothing else is needed.",
+            ),
+            Status::OtherInstallation { .. } => (
+                "Different installation",
+                if check.agent == Agent::Codex {
+                    "Replace the hook only if you want to use this copy of Okena instead, then approve it in Codex /hooks."
+                } else {
+                    "Replace the hook only if you want to use this copy of Okena instead."
+                },
+            ),
+            Status::External => (
+                "Custom hook",
+                "This hook reports sessions, but Okena cannot verify which copy of Okena it runs. Check it in /hooks.",
+            ),
             Status::Plugin => ("Plugin enabled", next),
             Status::Missing => (
                 "Not found",
@@ -229,28 +265,38 @@ impl SettingsPanel {
             ),
             Status::Review => (
                 "Check manually",
-                "A custom hook may already report sessions. Review it in /hooks before making changes.",
+                "Check for custom or duplicate session hooks in /hooks before making changes.",
             ),
             Status::Disabled { .. } => (
                 "Disabled",
-                "Hooks are turned off in the agent settings. Enable them there and check again.",
+                "Enable the hook in /hooks or in the agent settings, then check again.",
             ),
             Status::Error(error) => ("Cannot check", error.as_str()),
         };
-        let color = if check.status.configured() {
+        let color = if check.status == Status::External {
+            t.text_muted
+        } else if check.status.configured() {
             t.success
         } else {
             t.folder_orange
         };
         let action = match check.status {
             Status::Missing => Some("Install"),
-            Status::Installed | Status::Disabled { installed: true } => Some("Remove"),
-            Status::OtherInstallation(_) => Some("Replace"),
+            _ if check.status.removable() => Some("Remove"),
+            Status::OtherInstallation { .. } => Some("Replace"),
             _ => None,
         };
         let path = check.path.display().to_string();
-        let help = if let Status::OtherInstallation(old) = &check.status {
-            format!("{help} {}", old.display())
+        let help = if let Status::OtherInstallation {
+            registered,
+            current,
+        } = &check.status
+        {
+            format!(
+                "Hook → {}\nOkena → {}\n{help}",
+                registered.display(),
+                current.display()
+            )
         } else {
             help.to_owned()
         };
@@ -313,6 +359,36 @@ mod tests {
     use crate::views::overlays::settings_panel::SettingsCategory;
     use gpui::{AppContext, TestAppContext, VisualTestContext, px, size};
     use okena_workspace::state::WorkspaceData;
+
+    #[gpui::test]
+    fn disabling_recovery_takes_effect_during_a_pending_check(cx: &mut TestAppContext) {
+        init_appearance_globals(cx);
+        let workspace = cx.new(|_| Workspace::new(WorkspaceData::empty()));
+        cx.update(|cx| {
+            workspace.update(cx, |ws, _| {
+                ws.recovery_hooks.enabled = true;
+                ws.recovery_hooks.busy = true;
+            });
+            settings_entity(cx).update(cx, |state, _| {
+                state.settings.auto_resume_agent_sessions = false;
+            });
+            super::refresh_recovery_hooks(&workspace, None, cx);
+            let hooks = &workspace.read(cx).recovery_hooks;
+            assert!(!hooks.enabled);
+            assert!(hooks.recheck);
+            workspace.update(cx, |ws, cx| {
+                let hooks = &mut ws.recovery_hooks;
+                let late = super::Check {
+                    agent: super::Agent::Codex,
+                    path: Default::default(),
+                    status: super::Status::Installed,
+                };
+                super::finish_check(hooks, vec![late], None, cx);
+                assert!(!hooks.enabled && !hooks.busy && !hooks.recheck);
+                assert!(hooks.checks.is_empty());
+            });
+        });
+    }
 
     #[gpui::test]
     fn manage_opens_an_inner_dialog_and_done_returns_to_terminal_settings(cx: &mut TestAppContext) {

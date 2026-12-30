@@ -54,6 +54,11 @@ impl Terminal {
         self.submitted_input.load(Ordering::Relaxed)
     }
 
+    /// The terminal ran under an earlier daemon, whose input is unknown.
+    pub fn assume_submitted_input(&self) {
+        self.submitted_input.store(true, Ordering::Relaxed);
+    }
+
     /// Update the cached waiting state (called from background thread only)
     pub fn set_waiting_for_input(&self, waiting: bool) {
         self.waiting_for_input.store(waiting, Ordering::Relaxed);

@@ -2,14 +2,14 @@ use super::grid_layout::{GridLayout, GridSpan, LANE_SEPARATOR, LANE_SPINE_WIDTH}
 use super::tile_grid::TileGrid;
 use crate::app_menu::AppMenuAction;
 use crate::keybindings::{
-    About, AddTab, CheckForUpdates, ClearFocus, CloseWindow, CreateWorktree, EqualizeLayout,
-    FocusActiveProject, FocusSidebar, InstallUpdate, NewProject, NewWindow, OpenSettingsFile,
-    RestartDaemon, ReviewChanges, ShowAiProxyActivity, ShowBranchSwitcher, ShowCommandPalette,
-    ShowContentSearch, ShowDiffViewer, ShowFileSearch, ShowHookLog, ShowKeybindings,
-    ShowLogConsole, ShowPairingDialog, ShowProfileManager, ShowProjectSwitcher, ShowSessionManager,
-    ShowSettings, ShowThemeSelector, ShowWhatsNew, StartAllServices, StopAllServices,
-    TogglePaneSwitcher, ToggleProjectLayout, ToggleProjectVisibility, ToggleSidebar,
-    ToggleSidebarAutoHide, ToggleStatusLanes,
+    About, AddTab, CheckAgentSessionLinks, CheckForUpdates, ClearFocus, CloseWindow,
+    CreateWorktree, EqualizeLayout, FocusActiveProject, FocusSidebar, InstallUpdate, NewProject,
+    NewWindow, OpenSettingsFile, RestartDaemon, ReviewChanges, ShowAiProxyActivity,
+    ShowBranchSwitcher, ShowCommandPalette, ShowContentSearch, ShowDiffViewer, ShowFileSearch,
+    ShowHookLog, ShowKeybindings, ShowLogConsole, ShowPairingDialog, ShowProfileManager,
+    ShowProjectSwitcher, ShowSessionManager, ShowSettings, ShowThemeSelector, ShowWhatsNew,
+    StartAllServices, StopAllServices, TogglePaneSwitcher, ToggleProjectLayout,
+    ToggleProjectVisibility, ToggleSidebar, ToggleSidebarAutoHide, ToggleStatusLanes,
 };
 use crate::settings::{open_settings_file, settings_entity};
 use crate::theme::theme;
@@ -1578,6 +1578,11 @@ impl Render for WindowView {
             .on_action(cx.listener(|_this, _: &OpenSettingsFile, _window, _cx| {
                 open_settings_file();
             }))
+            .on_action(
+                cx.listener(|this, _: &CheckAgentSessionLinks, _window, cx| {
+                    this.check_agent_session_links(cx);
+                }),
+            )
             // Handle check for updates action
             .on_action(cx.listener(|_this, _: &CheckForUpdates, _window, cx| {
                 if let Some(update_info) = cx.try_global::<okena_ext_updater::GlobalUpdateInfo>() {

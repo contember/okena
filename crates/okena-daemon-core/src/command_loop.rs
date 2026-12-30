@@ -4683,6 +4683,20 @@ pub async fn daemon_command_loop(
                             })
                             .collect(),
                     );
+                    // A restored pane is registered only when a client subscribes.
+                    // Until then answer as `ensure_terminal` will.
+                    let registry = terminals.lock();
+                    resp.submitted_terminal_ids = data
+                        .projects
+                        .iter()
+                        .filter_map(|project| project.layout.as_ref())
+                        .flat_map(|layout| layout.collect_terminal_ids())
+                        .filter(|id| {
+                            registry
+                                .get(id)
+                                .map_or(ws.is_restored_terminal(id), |t| t.submitted_input())
+                        })
+                        .collect();
                 }
                 resp.terminal_attention = {
                     let registry = terminals.lock();
@@ -6953,9 +6967,161 @@ mod tests {
                             serde_json::json!({"agent":"codex","session_id":id})
                         );
                     } else {
+                        assert!(value.get("submitted_terminal_ids").is_none());
                         assert!(value.get("agent_recovery").is_none());
                     }
                 }
+                drop(bridge_tx);
+                handle.await.expect("loop task joins");
+            })
+            .await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_agent_that_exits_without_enter_never_counts_as_submitted() {
+        agent_exits_without_enter(false).await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_restored_pane_is_forgotten_when_its_process_exits() {
+        agent_exits_without_enter(true).await;
+    }
+
+    #[cfg(unix)]
+    async fn agent_exits_without_enter(restored: bool) {
+        use okena_terminal::pty_manager::PtyManager;
+        let (pty, events) = PtyManager::new(SessionBackend::None);
+        let pty = Arc::new(pty);
+        let shell = ShellType::Program {
+            path: "cat".into(),
+            args: vec![],
+        };
+        let id = pty
+            .create_terminal_with_shell("/tmp", Some(&shell))
+            .expect("pty");
+        let mut data = workspace_with_uninitialized_terminal("/tmp");
+        let mut h = harness();
+        h.backend = Arc::new(okena_terminal::backend::LocalBackend::new(pty.clone()));
+        *h.workspace.lock() = Workspace::new(data.clone());
+        let Some(LayoutNode::Terminal {
+            terminal_id,
+            shell_type,
+            ..
+        }) = data.projects[0].layout.as_mut()
+        else {
+            panic!("terminal fixture")
+        };
+        *terminal_id = Some(id.clone());
+        *shell_type = shell;
+        if restored {
+            *h.workspace.lock() = Workspace::new(data);
+        } else {
+            h.workspace.lock().data = data;
+        }
+        h.settings.lock().auto_resume_agent_sessions = true;
+        let terminals = h.terminals.clone();
+        terminals.lock().insert(
+            id.clone(),
+            Arc::new(Terminal::new(
+                id.clone(),
+                okena_terminal::terminal::TerminalSize::default(),
+                pty.clone(),
+                "/tmp".into(),
+            )),
+        );
+        let reactor = crate::pty_loop::PtyLoopReactor {
+            workspace: h.workspace.clone(),
+            backend: h.backend.clone(),
+            hook_runner: None,
+            hook_monitor: None,
+            workspace_tick: h.workspace_tick.clone(),
+            settings: h.settings.clone(),
+        };
+        let (bridge_tx, bridge_rx) = bridge_channel();
+        tokio::task::LocalSet::new()
+            .run_until(async move {
+                tokio::task::spawn_local(crate::pty_loop::run_pty_loop(
+                    events,
+                    terminals.clone(),
+                    pty.clone(),
+                    h.service_manager.clone(),
+                    tokio::runtime::Handle::current(),
+                    h.service_tick.clone(),
+                    reactor,
+                    (*h.state_version).clone(),
+                ));
+                let _handle = h.spawn_loop(bridge_rx);
+                let submitted = async || {
+                    let result = request(&bridge_tx, RemoteCommand::GetState, "GetState").await;
+                    let CommandResult::Ok(Some(value)) = result else {
+                        panic!("expected state")
+                    };
+                    let state: StateResponse = serde_json::from_value(value).expect("state");
+                    state.submitted_terminal_ids
+                };
+                let send = async |data: &[u8]| {
+                    let action = okena_core::api::ActionRequest::SendBytes {
+                        terminal_id: id.clone(),
+                        data: data.to_vec(),
+                    };
+                    request(&bridge_tx, RemoteCommand::Action(action), "SendBytes").await;
+                };
+                assert!(submitted().await.is_empty(), "running");
+                send(b"\x03").await;
+                tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                    while terminals.lock().contains_key(&id) {
+                        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                    }
+                })
+                .await
+                .expect("exit handled");
+                assert!(submitted().await.is_empty(), "exited");
+                send(b"x").await;
+                assert!(terminals.lock().contains_key(&id), "started again");
+                assert!(submitted().await.is_empty(), "started again");
+            })
+            .await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn get_state_lists_panes_sent_enter_and_those_of_an_earlier_daemon() {
+        let h = harness();
+        let mut data = workspace_with_uninitialized_terminal("/tmp");
+        let Some(LayoutNode::Terminal { terminal_id, .. }) = data.projects[0].layout.as_mut()
+        else {
+            panic!("terminal fixture")
+        };
+        *terminal_id = Some("pane".into());
+        *h.workspace.lock() = Workspace::new(data);
+        h.settings.lock().auto_resume_agent_sessions = true;
+        let terminals = h.terminals.clone();
+        let fresh = Arc::new(Terminal::new(
+            "pane".to_string(),
+            okena_terminal::terminal::TerminalSize::default(),
+            h.backend.transport(),
+            "/tmp".to_string(),
+        ));
+        let (bridge_tx, bridge_rx) = bridge_channel();
+        tokio::task::LocalSet::new()
+            .run_until(async move {
+                let handle = h.spawn_loop(bridge_rx);
+                let submitted = async || {
+                    let result = request(&bridge_tx, RemoteCommand::GetState, "GetState").await;
+                    let CommandResult::Ok(Some(value)) = result else {
+                        panic!("expected state")
+                    };
+                    let state: StateResponse = serde_json::from_value(value).expect("state");
+                    state.submitted_terminal_ids
+                };
+                // Restored from disk, not reattached yet.
+                assert_eq!(submitted().await, ["pane"]);
+                terminals.lock().insert("pane".into(), fresh.clone());
+                fresh.send_input("typed");
+                assert!(submitted().await.is_empty());
+                fresh.send_input("\r");
+                assert_eq!(submitted().await, ["pane"]);
                 drop(bridge_tx);
                 handle.await.expect("loop task joins");
             })

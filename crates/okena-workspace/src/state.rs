@@ -376,6 +376,9 @@ pub struct Workspace {
     /// Ownership retained after a terminal leaves the layout but before its PTY
     /// exit is processed, so daemon lifecycle hooks still have project context.
     pub(crate) closing_terminal_owners: HashMap<String, ClosingTerminalOwner>,
+    /// Terminals already in the data this process started with, until their
+    /// process exits here. What was typed into them before is unknown.
+    restored_terminals: HashSet<String>,
     /// Counter for reconciliations that reshaped a layout, and the tree from
     /// just before the latest one. Windows sync one after another against this
     /// shared data, so a window that has not synced yet must resolve its focus
@@ -591,8 +594,15 @@ fn take_project_layout_runtime(
 
 impl Workspace {
     pub fn new(data: WorkspaceData) -> Self {
+        let restored_terminals = data
+            .projects
+            .iter()
+            .filter_map(|project| project.layout.as_ref())
+            .flat_map(LayoutNode::collect_terminal_ids)
+            .collect();
         Self {
             data,
+            restored_terminals,
             lifecycle: ProjectLifecycleTracker::new(),
             remote_sync: RemoteSyncState::new(),
             #[cfg(feature = "gpui")]
@@ -611,6 +621,16 @@ impl Workspace {
             show_hidden_worktrees_when_focused: false,
             hide_projects_without_terminals: false,
         }
+    }
+
+    pub fn is_restored_terminal(&self, terminal_id: &str) -> bool {
+        self.restored_terminals.contains(terminal_id)
+    }
+
+    /// The process an earlier Okena started is gone. A new one in the same pane
+    /// starts with no input.
+    pub fn forget_restored_terminal(&mut self, terminal_id: &str) {
+        self.restored_terminals.remove(terminal_id);
     }
 
     /// Mirror the `worktree.show_hidden_when_focused` setting. Returns whether
@@ -3117,6 +3137,7 @@ mod workspace_tests {
                 live_terminal_ids: Vec::new(),
                 terminal_attention: Default::default(),
                 agent_recovery: None,
+                submitted_terminal_ids: Vec::new(),
                 status_board: None,
             }),
         }
@@ -4963,6 +4984,7 @@ mod gpui_tests {
                 live_terminal_ids: Vec::new(),
                 terminal_attention: Default::default(),
                 agent_recovery: None,
+                submitted_terminal_ids: Vec::new(),
                 status_board: None,
             }),
         }

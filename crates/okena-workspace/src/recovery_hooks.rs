@@ -1,6 +1,10 @@
 //! Inspect user-level SessionStart registrations. A configured hook is not proof
-//! of trust, delivery or a resumable conversation. Never execute config content.
-use crate::{claude_env::claude_pty_env_for_settings, settings::AppSettings};
+//! of delivery or a resumable conversation. Never execute config content.
+use crate::{
+    claude_env::claude_pty_env_for_settings,
+    remote_sync::{AgentRecovery, RemoteSyncState},
+    settings::AppSettings,
+};
 use anyhow::{Context, Result, bail, ensure};
 use serde::Deserialize;
 use serde_json::{Value, json, value::RawValue};
@@ -25,7 +29,13 @@ impl Agent {
         let path = match self {
             Self::Codex => std::env::var_os("CODEX_HOME")
                 .filter(|s| !s.is_empty())
-                .map(PathBuf::from)
+                // Codex canonicalizes only an explicit CODEX_HOME before
+                // using the path in approval keys.
+                .map(|dir| -> Result<_> {
+                    ensure!(Path::new(&dir).is_absolute(), "CODEX_HOME must be absolute");
+                    dunce::canonicalize(dir).context("Cannot resolve CODEX_HOME")
+                })
+                .transpose()?
                 .or_else(|| dirs::home_dir().map(|p| p.join(".codex")))
                 .context("Cannot locate Codex home")?
                 .join("hooks.json"),
@@ -51,7 +61,7 @@ impl Agent {
     }
 
     // Installed files hold this exact template. When it changes,
-    // `other_installation` must keep recognizing the previous one.
+    // `installation` must keep recognizing the previous one.
     // Use this installation, even when neither okena nor okena-cli is on PATH.
     // The reporter reads OKENA_PROFILE from the pane, never from the installer.
     fn group(self, exe: &Path) -> Result<Value> {
@@ -100,7 +110,12 @@ impl Agent {
 pub enum Status {
     Missing,
     Installed,
-    OtherInstallation(PathBuf),
+    NeedsTrust,
+    Modified,
+    OtherInstallation {
+        registered: PathBuf,
+        current: PathBuf,
+    },
     External,
     Plugin,
     /// `installed` keeps our own registration removable.
@@ -112,6 +127,16 @@ pub enum Status {
 }
 
 impl Status {
+    pub fn removable(&self) -> bool {
+        matches!(
+            self,
+            Self::Installed
+                | Self::NeedsTrust
+                | Self::Modified
+                | Self::Disabled { installed: true }
+        )
+    }
+
     pub fn configured(&self) -> bool {
         matches!(self, Self::Installed | Self::External | Self::Plugin)
     }
@@ -122,13 +147,20 @@ impl Status {
                 "No saved session. Install the hook in Settings → Terminal → Agent hooks."
             }
             Self::Disabled { .. } => {
-                "Hooks are disabled. Enable them in the agent, then resume the session."
+                "Hooks are disabled. Enable the hook in /hooks or in the agent settings."
             }
-            Self::Error(_) | Self::Review | Self::OtherInstallation(_) => {
+            Self::NeedsTrust => "No saved session. Review Okena session recovery in /hooks.",
+            Self::Modified => {
+                "No saved session. Check the approval of Okena session recovery in /hooks."
+            }
+            Self::OtherInstallation { .. } => {
+                "The hook points to another Okena. Replace it in Settings → Terminal → Agent hooks."
+            }
+            Self::Error(_) | Self::Review | Self::External => {
                 "No saved session. Check Settings → Terminal → Agent hooks."
             }
             _ if agent == Agent::Codex => {
-                "No saved session. Check trust in /hooks, then use /resume and send a prompt."
+                "No saved session. Send a prompt or reopen this chat with codex resume --no-daemon."
             }
             _ => "No saved session. Check /hooks, then use /resume.",
         }
@@ -144,6 +176,8 @@ pub struct Check {
 
 #[derive(Default)]
 pub struct RecoveryHooks {
+    /// Hide recovery UI immediately, even while a check or daemon update is pending.
+    pub enabled: bool,
     pub checks: Vec<Check>,
     pub busy: bool,
     pub recheck: bool,
@@ -181,13 +215,21 @@ impl RecoveryHooks {
         Ok(())
     }
 
-    pub fn for_terminal(&self, id: &str) -> &[Check] {
+    pub fn for_terminal<'a>(
+        &'a self,
+        remote: &'a RemoteSyncState,
+        id: &str,
+    ) -> (AgentRecovery<'a>, &'a [Check]) {
         use okena_transport::client::{LOCAL_DAEMON_CONNECTION_ID, is_remote_terminal};
-        if is_remote_terminal(id, LOCAL_DAEMON_CONNECTION_ID) {
-            &self.checks
+        if !self.enabled {
+            return (AgentRecovery::Unavailable, &[]);
+        }
+        let checks = if is_remote_terminal(id, LOCAL_DAEMON_CONNECTION_ID) {
+            self.checks.as_slice()
         } else {
             &[]
-        }
+        };
+        (remote.agent_recovery(id), checks)
     }
 }
 
@@ -240,6 +282,34 @@ fn present<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<&'de RawValu
     <&RawValue>::deserialize(d).map(Some)
 }
 
+// Codex 0.180 discovery::hook_hash and config::version_for_toml for our
+// single, synchronous SessionStart command only. Compare, never grant trust.
+fn codex_trust(state: Option<&toml::Value>, mut handler: Value) -> Status {
+    use sha2::{Digest, Sha256};
+    let field = |key: &str| state.and_then(|s| s.get(key));
+    if field("enabled").and_then(toml::Value::as_bool) == Some(false) {
+        return Status::Disabled { installed: true };
+    }
+    let Some(saved) = field("trusted_hash").and_then(toml::Value::as_str) else {
+        return Status::NeedsTrust;
+    };
+    if let Some(command) = handler
+        .as_object_mut()
+        .and_then(|h| h.remove("commandWindows"))
+    {
+        handler["command"] = command;
+    }
+    handler["async"] = json!(false);
+    let mut identity = json!({"event_name": "session_start", "hooks": [handler]});
+    identity.sort_all_objects();
+    let digest = Sha256::digest(identity.to_string().as_bytes());
+    if saved == format!("sha256:{digest:x}") {
+        Status::Installed
+    } else {
+        Status::Modified
+    }
+}
+
 fn inspect(agent: Agent, path: &Path, exe: &Path, edit: Option<&Status>) -> Result<Status> {
     let owned = agent.group(exe)?;
     let source = read(path)?;
@@ -255,19 +325,29 @@ fn inspect(agent: Agent, path: &Path, exe: &Path, edit: Option<&Status>) -> Resu
     let groups: Vec<&RawValue> =
         serde_json::from_str(array).context("Expected a SessionStart array")?;
     let mut status = Status::Missing;
-    let mut own_index = None;
+    let mut registration = None;
     for (i, raw) in groups.iter().enumerate() {
         let group: Value = serde_json::from_str(raw.get()).context("Invalid SessionStart entry")?;
-        if group == owned {
-            own_index = Some(i);
-            status = Status::Installed;
-        } else if let Some(previous) = other_installation(agent, &group) {
-            if own_index.is_none() {
-                own_index = Some(i);
-                status = Status::OtherInstallation(previous);
+        if let Some(registered) = installation(agent, &group) {
+            let found = if registered == exe {
+                Status::Installed
+            } else {
+                Status::OtherInstallation {
+                    registered,
+                    current: exe.to_owned(),
+                }
+            };
+            if registration.is_none() {
+                registration = Some((i, group));
+                status = found;
+            } else if found != status {
+                // Never pick between two installations. An identical copy is
+                // harmless, and removing the first one leaves the other.
+                status = Status::Review;
+                break;
             }
         } else if let Some(found) = other_hook(agent, &group)?
-            && own_index.is_none()
+            && registration.is_none()
         {
             status = found;
         }
@@ -281,7 +361,8 @@ fn inspect(agent: Agent, path: &Path, exe: &Path, edit: Option<&Status>) -> Resu
         } else if status == Status::Missing && doc.plugins["okena-lifecycle@okena"] == true {
             status = Status::Plugin;
         }
-    } else if let Some(config) = read(&path.with_file_name("config.toml"))? {
+    } else {
+        let config = read(&path.with_file_name("config.toml"))?.unwrap_or_default();
         let config =
             toml::from_str::<toml::Table>(&config).context("Cannot check Codex config.toml")?;
         if config
@@ -293,6 +374,15 @@ fn inspect(agent: Agent, path: &Path, exe: &Path, edit: Option<&Status>) -> Resu
             status = Status::Disabled {
                 installed: status == Status::Installed,
             };
+        } else if status == Status::Installed
+            && let Some((i, group)) = &mut registration
+        {
+            let key = format!("{}:session_start:{i}:0", path.display());
+            let state = config
+                .get("hooks")
+                .and_then(|v| v.get("state"))
+                .and_then(|v| v.get(&key));
+            status = codex_trust(state, group["hooks"][0].take());
         } else if status == Status::Missing
             && let Some(entries) = config.get("hooks").and_then(|v| v.get("SessionStart"))
         {
@@ -319,7 +409,12 @@ fn inspect(agent: Agent, path: &Path, exe: &Path, edit: Option<&Status>) -> Resu
         let start = part.as_ptr() as usize - text.as_ptr() as usize;
         start..start + part.len()
     };
-    let own = || own_index.context("Missing registration");
+    let own = || {
+        registration
+            .as_ref()
+            .map(|(i, _)| *i)
+            .context("Missing registration")
+    };
     let (range, replacement) = match status {
         Status::Missing => {
             if let Some(last) = groups.last() {
@@ -337,19 +432,24 @@ fn inspect(agent: Agent, path: &Path, exe: &Path, edit: Option<&Status>) -> Resu
                 (span(root.get()), add_key(root.get(), "hooks", &value))
             }
         }
-        Status::OtherInstallation(_) => (span(groups[own()?].get()), new_group),
-        Status::Installed | Status::Disabled { installed: true } => {
+        Status::OtherInstallation { .. } => (span(groups[own()?].get()), new_group),
+        _ if status.removable() => {
             let index = own()?;
             let entry = span(groups[index].get());
-            // One separating comma goes with the entry.
-            let range = if index > 0 {
-                span(groups[index - 1].get()).end..entry.end
-            } else if let Some(next) = groups.get(1) {
-                entry.start..span(next.get()).start
+            // Keep the indices used by subsequent Codex approval and enablement keys.
+            if agent == Agent::Codex && index + 1 < groups.len() {
+                (entry, r#"{"hooks":[]}"#.to_owned())
             } else {
-                entry
-            };
-            (range, String::new())
+                // One separating comma goes with the entry.
+                let range = if index > 0 {
+                    span(groups[index - 1].get()).end..entry.end
+                } else if let Some(next) = groups.get(1) {
+                    entry.start..span(next.get()).start
+                } else {
+                    entry
+                };
+                (range, String::new())
+            }
         }
         _ => bail!("Only Okena's own registration can be changed here"),
     };
@@ -365,9 +465,9 @@ fn add_key(object: &str, key: &str, value: &str) -> String {
     format!("{prefix}{comma}\n  \"{key}\": {value}\n}}")
 }
 
-// Recognize our complete template with a different executable. Never run,
+// Recognize only our complete template. Never run,
 // stat or overwrite a custom command based on its name or a substring.
-fn other_installation(agent: Agent, group: &Value) -> Option<PathBuf> {
+fn installation(agent: Agent, group: &Value) -> Option<PathBuf> {
     let handler = &group["hooks"][0];
     let path = if cfg!(windows) {
         handler
@@ -483,6 +583,88 @@ mod tests {
     use std::fs;
 
     #[test]
+    fn codex_approval_matches_the_effective_command() {
+        // Independent fixture for Codex 0.180, effective command "example".
+        let state = toml::Value::try_from(serde_json::json!({
+            "trusted_hash": "sha256:438bfbfd9790d07001232082b0922dd2bb60d060143b4e9af3548d41cddcb53f"
+        })).unwrap();
+        let mut handler = json!({"command": "example", "statusMessage": "Okena session recovery",
+                                 "timeout": 5, "type": "command"});
+        if cfg!(windows) {
+            handler["commandWindows"] = handler["command"].take();
+            handler["command"] = json!("ignored");
+        }
+        assert_eq!(
+            codex_trust(Some(&state), handler.clone()),
+            Status::Installed
+        );
+        handler[if cfg!(windows) {
+            "commandWindows"
+        } else {
+            "command"
+        }] = json!("changed");
+        assert_eq!(codex_trust(Some(&state), handler), Status::Modified);
+    }
+
+    #[test]
+    fn codex_approval_is_scoped_to_the_file_and_handler_index() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("hooks.json");
+        let config = dir.path().join("config.toml");
+        let exe = dir.path().join("okena");
+        let check = |edit| inspect(Agent::Codex, &path, &exe, edit);
+        fs::write(&path, r#"{"hooks":{"SessionStart":[{"hooks":[]}]}}"#).unwrap();
+        check(Some(&Status::Missing)).unwrap();
+        let state = |index, entry| {
+            format!(
+                "[hooks.state.'{}:session_start:{index}:0']\n{entry}\n",
+                path.display()
+            )
+        };
+        fs::write(&config, state(0, "enabled = false")).unwrap();
+        assert_eq!(check(None).unwrap(), Status::NeedsTrust);
+        fs::write(&config, state(1, "trusted_hash = 'old'")).unwrap();
+        assert_eq!(check(None).unwrap(), Status::Modified);
+        let disabled = state(1, "enabled = false");
+        fs::write(&config, &disabled).unwrap();
+        assert!(check(Some(&Status::Modified)).is_err());
+        let status = check(None).unwrap();
+        assert_eq!(status, Status::Disabled { installed: true });
+        check(Some(&status)).unwrap();
+        assert_eq!(fs::read_to_string(config).unwrap(), disabled);
+    }
+
+    #[test]
+    fn removing_codex_does_not_shift_other_approval_keys() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("hooks.json");
+        let config = dir.path().join("config.toml");
+        let exe = dir.path().join("okena");
+        let own = Agent::Codex.group(&exe).unwrap();
+        let other = json!({"hooks":[{"type":"command","command":"other"}]});
+        let original = json!({"hooks":{"SessionStart":[own, other]}});
+        fs::write(&path, original.to_string()).unwrap();
+        let state = format!(
+            "[hooks.state.'{}:session_start:0:0']\nenabled = false",
+            path.display()
+        );
+        fs::write(&config, &state).unwrap();
+        inspect(
+            Agent::Codex,
+            &path,
+            &exe,
+            Some(&Status::Disabled { installed: true }),
+        )
+        .unwrap();
+        let edited: Value = serde_json::from_str(&fs::read_to_string(path).unwrap()).unwrap();
+        assert_eq!(
+            edited["hooks"]["SessionStart"],
+            json!([{"hooks":[]}, other])
+        );
+        assert_eq!(fs::read_to_string(config).unwrap(), state);
+    }
+
+    #[test]
     fn install_and_remove_one_registration_without_touching_siblings() {
         let dir = tempfile::tempdir().unwrap();
         let exe = dir.path().join("O'Kena $test & tools").join("okena.exe");
@@ -499,7 +681,12 @@ mod tests {
             let installed = fs::read_to_string(&path).unwrap();
             assert!(check(Some(&Status::Missing)).is_err());
             assert_eq!(fs::read_to_string(&path).unwrap(), installed);
-            assert_eq!(check(None).unwrap(), Status::Installed);
+            let expected = if agent == Agent::Codex {
+                Status::NeedsTrust
+            } else {
+                Status::Installed
+            };
+            assert_eq!(check(None).unwrap(), expected);
             let root: Value = serde_json::from_str(&installed).unwrap();
             let groups = root["hooks"]["SessionStart"].as_array().unwrap();
             assert_eq!(groups.len(), 2);
@@ -519,7 +706,7 @@ mod tests {
             } else {
                 "O'\\''Kena"
             }));
-            check(Some(&Status::Installed)).unwrap();
+            check(Some(&expected)).unwrap();
             assert_eq!(fs::read_to_string(&path).unwrap(), source);
         }
     }
@@ -636,6 +823,44 @@ mod tests {
     }
 
     #[test]
+    fn conflicting_installations_require_manual_review_in_either_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let exe = dir.path().join("okena");
+        let mut groups = [
+            Agent::Claude.group(&exe).unwrap(),
+            Agent::Claude.group(&dir.path().join("old")).unwrap(),
+        ];
+        for _ in 0..2 {
+            let source = json!({"hooks":{"SessionStart":groups}}).to_string();
+            fs::write(&path, &source).unwrap();
+            let check = |edit| inspect(Agent::Claude, &path, &exe, edit);
+            assert_eq!(check(None).unwrap(), Status::Review);
+            assert!(check(Some(&Status::Installed)).is_err());
+            assert_eq!(fs::read_to_string(&path).unwrap(), source);
+            groups.reverse();
+        }
+    }
+
+    #[test]
+    fn an_identical_second_copy_can_be_removed_one_at_a_time() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let exe = dir.path().join("okena");
+        let own = Agent::Claude.group(&exe).unwrap();
+        let other = json!({"hooks":[{"type":"command","command":"other"}]});
+        let source = json!({"hooks":{"SessionStart":[own, other, own]}});
+        fs::write(&path, source.to_string()).unwrap();
+        let check = |edit| inspect(Agent::Claude, &path, &exe, edit);
+        for left in [json!([other, own]), json!([other])] {
+            check(Some(&Status::Installed)).unwrap();
+            let saved: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+            assert_eq!(saved["hooks"]["SessionStart"], left);
+        }
+        assert_eq!(check(None).unwrap(), Status::Missing);
+    }
+
+    #[test]
     fn replace_only_an_exact_registration_for_another_installation() {
         let dir = tempfile::tempdir().unwrap();
         let old = dir.path().join("O'Kena old").join("okena");
@@ -644,12 +869,22 @@ mod tests {
             let path = dir.path().join(agent.id());
             inspect(agent, &path, &old, Some(&Status::Missing)).unwrap();
             let moved = inspect(agent, &path, &exe, None).unwrap();
-            assert_eq!(moved, Status::OtherInstallation(old.clone()));
+            assert_eq!(
+                moved,
+                Status::OtherInstallation {
+                    registered: old.clone(),
+                    current: exe.clone(),
+                }
+            );
             assert!(!moved.configured());
             inspect(agent, &path, &exe, Some(&moved)).unwrap();
             assert_eq!(
                 inspect(agent, &path, &exe, None).unwrap(),
-                Status::Installed
+                if agent == Agent::Codex {
+                    Status::NeedsTrust
+                } else {
+                    Status::Installed
+                }
             );
             let mut custom = agent.group(&old).unwrap();
             custom["hooks"][0]["timeout"] = json!(9);
@@ -709,7 +944,14 @@ mod tests {
             assert!(fs::symlink_metadata(&link).unwrap().is_symlink());
             let text = fs::read_to_string(dotfiles.join(name)).unwrap();
             assert!(text.contains(r#""model":"x""#) && text.contains("agent report"));
-            assert_eq!(inspect(agent, &link, exe, None).unwrap(), Status::Installed);
+            assert_eq!(
+                inspect(agent, &link, exe, None).unwrap(),
+                if agent == Agent::Codex {
+                    Status::NeedsTrust
+                } else {
+                    Status::Installed
+                }
+            );
         }
         let broken = home.join("broken.json");
         symlink("missing.json", &broken).unwrap();
@@ -855,8 +1097,25 @@ mod tests {
     }
 
     #[test]
-    fn local_settings_are_not_evidence_for_other_daemons() {
-        let hooks = RecoveryHooks {
+    fn disabling_recovery_hides_stale_sessions_and_warnings_across_panes() {
+        use okena_core::api::ApiAgentAttachment;
+        let mut remote = RemoteSyncState::new();
+        let saved = ApiAgentAttachment {
+            agent: "codex".into(),
+            session_id: "12345678-9abc-4def-8901-234567890abc".into(),
+        };
+        assert!(!remote.has_recovery_snapshot());
+        remote
+            .agent_recovery
+            .insert("local-daemon".into(), Default::default());
+        assert!(remote.has_recovery_snapshot());
+        remote
+            .agent_recovery
+            .get_mut("local-daemon")
+            .unwrap()
+            .insert("a".into(), saved.clone());
+        let mut hooks = RecoveryHooks {
+            enabled: true,
             checks: vec![Check {
                 agent: Agent::Codex,
                 path: PathBuf::new(),
@@ -864,7 +1123,25 @@ mod tests {
             }],
             ..Default::default()
         };
-        assert_eq!(hooks.for_terminal("remote:local-daemon:id").len(), 1);
-        assert!(hooks.for_terminal("remote:other:id").is_empty());
+        let a = "remote:local-daemon:a";
+        let b = "remote:local-daemon:b";
+        assert_eq!(
+            hooks.for_terminal(&remote, a).0,
+            AgentRecovery::Attached(&saved)
+        );
+        assert_eq!(hooks.for_terminal(&remote, b).0, AgentRecovery::Missing);
+        assert_eq!(hooks.for_terminal(&remote, b).1.len(), 1);
+        assert!(hooks.for_terminal(&remote, "remote:other:id").1.is_empty());
+        hooks.enabled = false;
+        for id in [a, b] {
+            let (recovery, checks) = hooks.for_terminal(&remote, id);
+            assert_eq!(recovery, AgentRecovery::Unavailable);
+            assert!(checks.is_empty());
+        }
+        hooks.enabled = true;
+        assert_eq!(
+            hooks.for_terminal(&remote, a).0,
+            AgentRecovery::Attached(&saved)
+        );
     }
 }

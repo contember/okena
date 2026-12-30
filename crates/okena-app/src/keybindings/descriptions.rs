@@ -2,8 +2,8 @@ use std::collections::HashMap;
 
 use super::types::ActionDescription;
 use super::{
-    AddTab, Cancel, CheckForUpdates, ClearFocus, CloseSearch, CloseTerminal,
-    CollapseActiveProjects, Copy, CreateWorktree, DetachTerminal, EqualizeLayout,
+    AddTab, Cancel, CheckAgentSessionLinks, CheckForUpdates, ClearFocus, CloseSearch,
+    CloseTerminal, CollapseActiveProjects, Copy, CreateWorktree, DetachTerminal, EqualizeLayout,
     ExpandActiveProjects, ExportTerminalBuffer, FocusActiveProject, FocusDown, FocusLeft,
     FocusNextTerminal, FocusPrevTerminal, FocusRight, FocusSidebar, FocusUp,
     FullscreenNextTerminal, FullscreenPrevTerminal, InstallUpdate, JumpToNextFailedCommand,
@@ -666,6 +666,15 @@ pub fn get_action_descriptions() -> HashMap<&'static str, ActionDescription> {
         },
     );
 
+    map.insert(
+        "CheckAgentSessionLinks",
+        ActionDescription {
+            name: "Check Agent Session Links",
+            description: "Recheck Auto-Resume hooks and show saved and missing sessions across all windows",
+            category: "Global",
+            factory: || Box::new(CheckAgentSessionLinks),
+        },
+    );
     map.insert(
         "CheckForUpdates",
         ActionDescription {
