@@ -1,9 +1,10 @@
-//! What a client says about itself when it pairs, for the paired-device list.
+//! What a client says about itself when it pairs or refreshes its token, for the
+//! paired-device list.
 //!
 //! Sent as a header, not in the pairing body: older servers reject a body with
 //! unknown fields. It is display text only; no permission may depend on it.
 
-/// Header of `POST /v1/pair` holding [`client_header`].
+/// Header of `POST /v1/pair` and `POST /v1/refresh` holding [`client_header`].
 pub const CLIENT_HEADER: &str = "x-okena-client";
 
 const MAX_OS_LEN: usize = 40;
@@ -14,10 +15,17 @@ pub enum ClientKind {
     Mobile,
     Web,
     Terminal,
+    Cli,
 }
 
 impl ClientKind {
-    const ALL: [Self; 4] = [Self::Desktop, Self::Mobile, Self::Web, Self::Terminal];
+    const ALL: [Self; 5] = [
+        Self::Desktop,
+        Self::Mobile,
+        Self::Web,
+        Self::Terminal,
+        Self::Cli,
+    ];
 
     fn label(self) -> &'static str {
         match self {
@@ -25,6 +33,7 @@ impl ClientKind {
             Self::Mobile => "Mobile",
             Self::Web => "Web",
             Self::Terminal => "Terminal",
+            Self::Cli => "CLI",
         }
     }
 }
@@ -78,6 +87,7 @@ mod tests {
                 "Desktop \u{b7} Windows 11 (26100)",
             ),
             (ClientKind::Web, "", "Web"),
+            (ClientKind::Cli, "Windows 11", "CLI \u{b7} Windows 11"),
         ] {
             assert_eq!(
                 client_label(&client_header(kind, os)).as_deref(),

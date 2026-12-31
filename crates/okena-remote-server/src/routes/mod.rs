@@ -20,10 +20,11 @@ use crate::pty_broadcaster::PtyBroadcaster;
 use axum::Router;
 use axum::extract::DefaultBodyLimit;
 use axum::extract::Request;
-use axum::http::StatusCode;
+use axum::http::{HeaderMap, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::Response;
 use okena_core::api::{ApiGitStatus, ApiToast, ApiWindow};
+use okena_core::client_label::{CLIENT_HEADER, client_label};
 use okena_core::git_poll::GitPollTrigger;
 use okena_core::ws::ClientPresentationRequest;
 use rust_embed::RustEmbed;
@@ -41,6 +42,15 @@ use std::time::Instant;
 #[folder = "$CARGO_MANIFEST_DIR/../../web/dist"]
 #[allow_missing = true]
 struct WebAssets;
+
+/// What the caller says it is, for the device list only. `None` when the header
+/// is missing or malformed.
+fn sent_client_label(headers: &HeaderMap) -> Option<String> {
+    headers
+        .get(CLIENT_HEADER)
+        .and_then(|value| value.to_str().ok())
+        .and_then(client_label)
+}
 
 /// Shared state available to all route handlers.
 #[derive(Clone)]
@@ -1455,13 +1465,13 @@ mod tests {
 
         // The first ten-minute check finds a fresh token.
         let (event_tx, event_rx) = async_channel::unbounded();
-        assert!(!try_refresh_token(&config, &event_tx).await);
+        assert!(!try_refresh_token(&config, "desktop", &event_tx).await);
 
         // A refresh that is due.
         config.token_obtained_at = config
             .token_obtained_at
             .map(|at| at - TOKEN_REFRESH_AGE_SECS);
-        assert!(try_refresh_token(&config, &event_tx).await);
+        assert!(try_refresh_token(&config, "desktop", &event_tx).await);
         let Ok(ConnectionEvent::TokenRefreshed { token, .. }) = event_rx.try_recv() else {
             panic!("a due refresh reports the new token");
         };
@@ -1529,6 +1539,120 @@ mod tests {
         assert!(name.is_some_and(|name| name.chars().count() < 60));
     }
 
+    /// Refresh over HTTP with the given client header; the new token.
+    async fn refresh_as(router: &mut Router, token: &str, client: Option<&[u8]>) -> String {
+        let mut builder = axum::http::Request::builder()
+            .method("POST")
+            .uri("/v1/refresh")
+            .header("authorization", format!("Bearer {token}"));
+        if let Some(client) = client {
+            builder = builder.header("x-okena-client", client);
+        }
+        let mut req = builder.body(Body::empty()).expect("build request");
+        req.extensions_mut().insert(OFF_HOST);
+        let response = router.call(req).await.expect("the router is infallible");
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("read the body");
+        let body: serde_json::Value = serde_json::from_slice(&body).expect("a JSON body");
+        body["token"].as_str().expect("a new token").to_string()
+    }
+
+    /// okena#451: a paired client used to keep the label it paired with.
+    #[tokio::test]
+    async fn a_refresh_shows_what_the_client_is_now() {
+        let dir = tempfile::tempdir().expect("temp config dir");
+        let store = Arc::new(AuthStore::open_in(dir.path()));
+        let mut router = test_router(store.clone());
+        let unnamed = paired_token(&store);
+        let paired = store.list_tokens();
+        assert_eq!(paired[0].name, None);
+
+        for (client, label) in [
+            ("mobile; Android 15", "Mobile · Android 15"),
+            ("mobile; Android 16", "Mobile · Android 16"),
+        ] {
+            refresh_as(&mut router, &unnamed, Some(client.as_bytes())).await;
+
+            // The previous tokens are still valid and older.
+            for store in [&store, &Arc::new(AuthStore::open_in(dir.path()))] {
+                let listed = store.list_tokens();
+                assert_eq!(listed.len(), 1);
+                assert_eq!(listed[0].id, paired[0].id);
+                assert_eq!(listed[0].name.as_deref(), Some(label));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_refresh_without_valid_details_keeps_the_latest_label() {
+        let long = format!("fridge; {}", "x".repeat(4000));
+        for client in [
+            None,
+            Some(&b""[..]),
+            Some(b"mobile; \xff\xfe"),
+            Some(long.as_bytes()),
+        ] {
+            let dir = tempfile::tempdir().expect("temp config dir");
+            let store = Arc::new(AuthStore::open_in(dir.path()));
+            let mut router = test_router(store.clone());
+            let code = store.generate_fresh_code();
+            let first = store
+                .try_pair(
+                    &code,
+                    IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+                    Some("Mobile · Android 15".to_string()),
+                )
+                .expect("pairing succeeds");
+            let latest = refresh_as(&mut router, &first, Some(b"mobile; Android 16")).await;
+
+            // `first` itself still carries the old label.
+            for token in [&first, &latest] {
+                let refreshed = refresh_as(&mut router, token, client).await;
+                assert!(store.validate_token(&refreshed));
+                for store in [&store, &Arc::new(AuthStore::open_in(dir.path()))] {
+                    let listed = store.list_tokens();
+                    assert_eq!(listed.len(), 1);
+                    assert_eq!(listed[0].name.as_deref(), Some("Mobile · Android 16"));
+                }
+            }
+        }
+    }
+
+    /// The label is the client's own claim: it moves no token between devices
+    /// and does not hide or reveal the desktop.
+    #[tokio::test]
+    async fn a_label_changes_nothing_but_the_text() {
+        let dir = tempfile::tempdir().expect("temp config dir");
+        let desktop = crate::local::mint_local_token_in(dir.path(), true)
+            .expect("mint")
+            .token;
+        let store = Arc::new(AuthStore::open_in(dir.path()));
+        let mut router = test_router(store.clone());
+        let phone = paired_token(&store);
+        let other = paired_token(&store);
+        let expires_at = store.authenticate(&phone).expect("valid").expires_at;
+
+        let refreshed = refresh_as(&mut router, &phone, Some(b"desktop; Same 1")).await;
+        refresh_as(&mut router, &other, Some(b"desktop; Same 1")).await;
+        store
+            .refresh_token(&desktop, true, Some("Desktop · Same 1".to_string()))
+            .expect("refresh");
+
+        let listed = store.list_tokens();
+        assert_eq!(listed.len(), 2, "one row per pairing, none for the desktop");
+        assert_eq!(
+            store.authenticate(&phone).expect("valid").expires_at,
+            expires_at
+        );
+        store.revoke_token(&listed[0].id);
+        assert!(!store.validate_token(&phone));
+        assert!(!store.validate_token(&refreshed));
+        assert!(store.validate_token(&other));
+        assert!(store.validate_token(&desktop));
+    }
+
     /// A desktop token used from another host must not stay out of sight.
     #[tokio::test]
     async fn an_off_host_refresh_of_a_desktop_token_is_listed() {
@@ -1574,9 +1698,14 @@ mod tests {
             .expect("mint")
             .token;
         let store = Arc::new(AuthStore::open_in(dir.path()));
-        let refreshed = store.refresh_token(&cli, true).expect("refresh");
+        let refreshed = store.refresh_token(&cli, true, None).expect("refresh");
         let listed = store.list_tokens();
         assert_eq!(listed.len(), 1);
+        let name = listed[0].name.as_deref();
+        assert!(
+            name.is_some_and(|name| name.starts_with("CLI · ")),
+            "{name:?}"
+        );
 
         store.revoke_token(&listed[0].id);
 

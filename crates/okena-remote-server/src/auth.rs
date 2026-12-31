@@ -477,7 +477,7 @@ impl AuthStore {
 
     /// List the paired devices, one entry per pairing, except the local desktop.
     /// An entry spans the device's valid tokens: created with the oldest,
-    /// expiring with the newest.
+    /// expiring with the newest, named by the newest that has a name.
     pub fn list_tokens(&self) -> Vec<TokenInfo> {
         let inner = self.inner.lock();
         let now = SystemTime::now();
@@ -494,6 +494,10 @@ impl AuthStore {
                 device.created_at = device.created_at.min(created_at);
                 device.expires_at = device.expires_at.max(expires_at);
                 device.last_used_at = device.last_used_at.max(last_used_at);
+                // Tokens are kept oldest first.
+                if record.name.is_some() {
+                    device.name = record.name.clone();
+                }
             } else {
                 devices.push(TokenInfo {
                     id: id.to_string(),
@@ -602,10 +606,14 @@ impl AuthStore {
     /// A local desktop token refreshed from this host stays one; for any other
     /// caller the new token is a listed device of its own. Every other refresh
     /// stays in its pairing; a token without one gets none.
+    ///
+    /// `name` is only shown in the device list; without one the device keeps
+    /// its latest.
     pub fn refresh_token(
         &self,
         current_token: &str,
         from_this_host: bool,
+        name: Option<String>,
     ) -> Result<String, &'static str> {
         let mut inner = self.inner.lock();
         let candidate_hmac = compute_hmac(&inner.app_secret, current_token.as_bytes());
@@ -619,7 +627,15 @@ impl AuthStore {
             return Err("invalid or expired token");
         };
         let local_desktop = current.local_desktop && from_this_host;
-        let name = current.name.clone();
+        // Not just the current token's: another refresh of it may have brought a
+        // newer label.
+        let name = name.or_else(|| {
+            let device_id = current.device_id();
+            let mut newest_first = inner.tokens.iter().rev();
+            newest_first
+                .find(|token| token.device_id() == device_id && token.name.is_some())
+                .and_then(|token| token.name.clone())
+        });
         let pairing_id = if current.local_desktop && !from_this_host {
             Some(new_pairing_id())
         } else {
@@ -892,7 +908,8 @@ pub struct PersistedToken {
     /// this host, so it is not a paired device. Absent means a paired device.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub local_desktop: bool,
-    /// What the client said it is when it paired, e.g. `Mobile · Android 15`.
+    /// What the client said it is when it paired or last refreshed, e.g.
+    /// `Mobile · Android 15`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
     /// Shared by all tokens of one paired device: set when it pairs, carried
@@ -1232,7 +1249,7 @@ mod tests {
         let original = pair_token(&store);
 
         let refreshed = store
-            .refresh_token(&original, true)
+            .refresh_token(&original, true, None)
             .expect("refresh should succeed");
         assert_ne!(
             original, refreshed,
@@ -1243,7 +1260,7 @@ mod tests {
     #[test]
     fn refresh_invalid_token_returns_err() {
         let store = test_store();
-        let result = store.refresh_token("totally-bogus-token", true);
+        let result = store.refresh_token("totally-bogus-token", true, None);
         assert!(result.is_err(), "refreshing invalid token should fail");
     }
 
@@ -1253,7 +1270,7 @@ mod tests {
         let original = pair_token(&store);
 
         let refreshed = store
-            .refresh_token(&original, true)
+            .refresh_token(&original, true, None)
             .expect("refresh should succeed");
 
         assert!(
@@ -1620,8 +1637,8 @@ mod tests {
         let store = test_store();
         let token = pair_token(&store);
 
-        let refreshed = store.refresh_token(&token, true).unwrap();
-        store.refresh_token(&refreshed, false).unwrap();
+        let refreshed = store.refresh_token(&token, true, None).unwrap();
+        store.refresh_token(&refreshed, false, None).unwrap();
 
         assert!(store.reload_tokens());
         assert_eq!(store.list_tokens().len(), 1, "one row per device");
@@ -1633,7 +1650,7 @@ mod tests {
         let token = pair_token(&store);
         let before = store.authenticate(&token).unwrap().expires_at;
 
-        store.refresh_token(&token, true).unwrap();
+        store.refresh_token(&token, true, None).unwrap();
 
         assert_eq!(store.authenticate(&token).unwrap().expires_at, before);
     }
@@ -1874,7 +1891,7 @@ mod tests {
         let code = store.get_or_create_code();
         let label = Some("Mobile · Android 15".to_string());
         let token = store.try_pair(&code, test_ip(), label.clone()).unwrap();
-        store.refresh_token(&token, false).unwrap();
+        store.refresh_token(&token, false, None).unwrap();
 
         // What a restarted daemon loads.
         store.inner.lock().tokens = load_tokens_from(&store.tokens_path).unwrap();
@@ -1882,6 +1899,21 @@ mod tests {
         let inner = store.inner.lock();
         let names: Vec<_> = inner.tokens.iter().map(|t| t.name.clone()).collect();
         assert_eq!(names, [label.clone(), label]);
+    }
+
+    /// Tokens without a pairing id stay one entry each, whatever their label.
+    #[test]
+    fn older_entries_with_the_same_label_stay_separate() {
+        let store = test_store();
+        let token = pair_token(&store);
+        store.inner.lock().tokens[0].pairing_id = None;
+        let label = Some("Mobile · Android 16".to_string());
+
+        store.refresh_token(&token, false, label.clone()).unwrap();
+        store.refresh_token(&token, false, label.clone()).unwrap();
+
+        let names: Vec<_> = store.list_tokens().into_iter().map(|t| t.name).collect();
+        assert_eq!(names, [None, label.clone(), label]);
     }
 
     #[test]
@@ -1913,8 +1945,8 @@ mod tests {
     fn a_device_row_spans_its_valid_tokens() {
         let store = test_store();
         let first = pair_token(&store);
-        store.refresh_token(&first, false).unwrap();
-        store.refresh_token(&first, false).unwrap();
+        store.refresh_token(&first, false, None).unwrap();
+        store.refresh_token(&first, false, None).unwrap();
         for (index, days) in [(0, 10), (1, 6), (2, 1)] {
             set_age(&store, index, days * DAY);
         }
@@ -1944,7 +1976,7 @@ mod tests {
     fn removing_a_device_holds_after_a_restart() {
         let store = test_store();
         let phone = pair_token(&store);
-        let refreshed = store.refresh_token(&phone, false).unwrap();
+        let refreshed = store.refresh_token(&phone, false, None).unwrap();
         let other = pair_token(&store);
         restart(&store);
         let id = store.list_tokens()[0].id.clone();
@@ -1962,7 +1994,7 @@ mod tests {
     fn a_token_id_removes_its_whole_device() {
         let store = test_store();
         let phone = pair_token(&store);
-        let refreshed = store.refresh_token(&phone, false).unwrap();
+        let refreshed = store.refresh_token(&phone, false, None).unwrap();
         let token_id = store.authenticate(&phone).unwrap().token_id;
 
         assert_eq!(store.revoke_token(&token_id), Revocation::Revoked);
@@ -1976,7 +2008,7 @@ mod tests {
     fn removing_a_device_drops_tokens_only_the_file_holds() {
         let store = test_store();
         let phone = pair_token(&store);
-        let refreshed = store.refresh_token(&phone, false).unwrap();
+        let refreshed = store.refresh_token(&phone, false, None).unwrap();
         store.inner.lock().tokens.remove(0);
         let id = store.list_tokens()[0].id.clone();
 
@@ -1991,7 +2023,7 @@ mod tests {
     fn a_device_removal_the_file_missed_survives_a_reload() {
         let store = test_store();
         let phone = pair_token(&store);
-        let refreshed = store.refresh_token(&phone, false).unwrap();
+        let refreshed = store.refresh_token(&phone, false, None).unwrap();
         let id = store.list_tokens()[0].id.clone();
         let blocker = store.tokens_path.with_extension("json.tmp");
         std::fs::create_dir(&blocker).unwrap();
@@ -2015,7 +2047,7 @@ mod tests {
         let phone = pair_token(&store);
         store.inner.lock().tokens[0].pairing_id = None;
 
-        let refreshed = store.refresh_token(&phone, false).unwrap();
+        let refreshed = store.refresh_token(&phone, false, None).unwrap();
         let listed = store.list_tokens();
         assert_eq!(listed.len(), 2);
 
@@ -2028,7 +2060,7 @@ mod tests {
     fn a_file_rewritten_by_an_older_cli_keeps_the_pairing() {
         let store = test_store();
         let phone = pair_token(&store);
-        store.refresh_token(&phone, false).unwrap();
+        store.refresh_token(&phone, false, None).unwrap();
         let id = store.list_tokens()[0].id.clone();
         let mut tokens = load_persisted_unlocked(&store.tokens_path).unwrap();
         for token in &mut tokens {
@@ -2063,7 +2095,7 @@ mod tests {
 
         let store = test_store();
         let phone = pair_token(&store);
-        let refreshed = store.refresh_token(&phone, false).unwrap();
+        let refreshed = store.refresh_token(&phone, false, None).unwrap();
         let file = std::fs::read_to_string(&store.tokens_path).unwrap();
         let old: Vec<TokenOf0490> = serde_json::from_str(&file).unwrap();
         assert_eq!(old.len(), 2);
@@ -2091,7 +2123,7 @@ mod tests {
         let busy = pair_token(&store);
         let mut newest = busy.clone();
         for _ in 0..MAX_TOKENS + 5 {
-            newest = store.refresh_token(&newest, false).unwrap();
+            newest = store.refresh_token(&newest, false, None).unwrap();
         }
 
         for _ in 0..2 {
@@ -2126,7 +2158,7 @@ mod tests {
             .collect();
         store.inner.lock().tokens.splice(0..0, records);
 
-        store.refresh_token(&phone, false).unwrap();
+        store.refresh_token(&phone, false, None).unwrap();
 
         assert!(store.session_is_live(&session));
         assert!(store.validate_token(&phone));

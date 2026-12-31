@@ -124,6 +124,9 @@ pub fn reconnect_now(conn_id: String) {
 ///
 /// `token_obtained_at` is the saved token's [`SavedToken::obtained_at`]; `None`
 /// (unknown age) makes the engine refresh the token once connected.
+///
+/// `os` is as in [`pair`]; a token refresh sends it, so the server's device list
+/// follows a system upgrade.
 #[uniffi::export]
 pub fn connect(
     host: String,
@@ -132,15 +135,16 @@ pub fn connect(
     tls: bool,
     pinned_cert_fingerprint: Option<String>,
     token_obtained_at: Option<i64>,
+    os: String,
 ) -> String {
     let mgr = ConnectionManager::get();
     let conn_id = mgr.add_connection(
         &host,
         port,
-        saved_token,
-        token_obtained_at,
+        saved_token.map(|token| (token, token_obtained_at)),
         tls,
         pinned_cert_fingerprint,
+        &os,
     );
     mgr.connect(&conn_id);
     conn_id

@@ -8,6 +8,7 @@
 
 import { createSavedServer, listToJson } from '../models/savedServer';
 import type { ProjectInfo } from '../native/okena';
+import { osLabel } from '../native/osLabel';
 import {
   configureConnectionStore,
   SAVED_SERVERS_KEY,
@@ -100,7 +101,7 @@ describe('loadAndRestore', () => {
     });
     await loadAndRestore();
 
-    expect(connect).toHaveBeenCalledWith('mac.lan', 19100, 'tok', true, 'fp', undefined);
+    expect(connect).toHaveBeenCalledWith('mac.lan', 19100, 'tok', true, 'fp', undefined, osLabel());
     expect(useConnectionStore.getState().activeServer?.host).toBe('mac.lan');
   });
 

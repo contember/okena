@@ -2754,9 +2754,10 @@ impl<H: ConnectionHandler> Drop for RemoteClient<H> {
 
 /// Refresh a token older than [`TOKEN_REFRESH_AGE_SECS`], or of unknown age.
 /// On success, sends a `TokenRefreshed` event and returns true. On failure,
-/// logs a warning.
+/// logs a warning. `client_header` is as in [`RemoteClient::pair`].
 pub async fn try_refresh_token(
     config: &RemoteConnectionConfig,
+    client_header: &str,
     event_tx: &async_channel::Sender<ConnectionEvent>,
 ) -> bool {
     let token = match &config.saved_token {
@@ -2797,6 +2798,7 @@ pub async fn try_refresh_token(
 
     match client
         .post(format!("{}/v1/refresh", base_url))
+        .header(okena_core::client_label::CLIENT_HEADER, client_header)
         .header("Authorization", format!("Bearer {}", token))
         .timeout(std::time::Duration::from_secs(10))
         .send()

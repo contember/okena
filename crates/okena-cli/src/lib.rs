@@ -12,8 +12,10 @@ pub mod status;
 pub use startup::StartupArgs;
 
 use clap::Parser as _;
+use okena_core::client_label::{CLIENT_HEADER, ClientKind};
 use okena_core::process::is_process_alive;
 use okena_transport::client::{LocalEndpoint, RemoteConnectionConfig, TOKEN_REFRESH_AGE_SECS};
+use okena_transport::native_client::native_client_header;
 use okena_workspace::persistence::config_dir;
 use parser::{
     AgentCmd, AiCmd, ClaudeCmd, ClaudeHookCmd, ClaudeRemoteCmd, Cli, Command, FolderCmd,
@@ -711,7 +713,9 @@ fn check_cli_token(server: &DiscoveredServer, config: &CliConfig, now: u64) -> C
         return CliTokenStatus::Keep;
     };
     let request = if refresh_due {
-        client.post(&url)
+        client
+            .post(&url)
+            .header(CLIENT_HEADER, native_client_header(ClientKind::Cli))
     } else {
         client.get(&url)
     };
@@ -1004,6 +1008,7 @@ mod token_tests {
         assert_eq!(status, CliTokenStatus::Refreshed("new-token".to_string()));
         let head = request.join().unwrap();
         assert!(head.starts_with("post /v1/refresh "), "{head}");
+        assert!(head.contains("x-okena-client: cli; "), "{head}");
         assert!(
             head.contains("authorization: bearer cached-token"),
             "{head}"

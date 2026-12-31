@@ -1,5 +1,5 @@
 use crate::auth::TOKEN_TTL_SECS;
-use crate::routes::{AppState, PeerInfo};
+use crate::routes::{AppState, PeerInfo, sent_client_label};
 use axum::Json;
 use axum::extract::{Extension, State};
 use axum::http::StatusCode;
@@ -25,10 +25,11 @@ pub async fn post_refresh(
         }
     };
 
-    match state
-        .auth_store
-        .refresh_token(token, peer.is_local_trusted())
-    {
+    match state.auth_store.refresh_token(
+        token,
+        peer.is_local_trusted(),
+        sent_client_label(req.headers()),
+    ) {
         Ok(new_token) => (
             StatusCode::OK,
             Json(serde_json::json!({
