@@ -14,6 +14,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Instant;
 
 /// How long a conversation keeps preferring the account that served it last.
 const AFFINITY_TTL_MS: i64 = 6 * 60 * 60 * 1000;
@@ -57,7 +58,7 @@ struct StoredAccounts {
 struct Runtime {
     cooldown_until_ms: Option<i64>,
     /// When the last 429 set the cooldown; a usage reading taken before it cannot end it.
-    cooldown_set_ms: i64,
+    cooldown_set_at: Option<Instant>,
     five_hour: Option<AiUsage>,
     seven_day: Option<AiUsage>,
     requests: u64,
@@ -82,12 +83,12 @@ impl Runtime {
 
     /// A 429 cooldown can last until a weekly reset days away; the provider can lift
     /// the limit sooner, so a reading taken after the 429 with room in every window ends it.
-    fn clear_cooldown_with_room(&mut self, now: i64, read_at: i64) {
+    fn clear_cooldown_with_room(&mut self, now: i64, read_at: Instant) {
         let exhausted = [self.five_hour.as_ref(), self.seven_day.as_ref()]
             .into_iter()
             .flatten()
             .any(|usage| usage.is_exhausted(now));
-        if !exhausted && self.cooldown_set_ms < read_at {
+        if !exhausted && self.cooldown_set_at.is_none_or(|set_at| set_at < read_at) {
             self.cooldown_until_ms = None;
         }
     }
@@ -750,7 +751,7 @@ impl Accounts {
         }
         if status == 429 {
             account.runtime.cooldown_until_ms = Some(cooldown_until(headers, now));
-            account.runtime.cooldown_set_ms = now;
+            account.runtime.cooldown_set_at = Some(Instant::now());
         }
     }
 
@@ -798,7 +799,7 @@ impl Accounts {
                 }
             };
             self.learn_plan(&id, &selected.access_token).await;
-            let read_at = now_ms();
+            let read_at = Instant::now();
             match oauth::fetch_usage(&self.http, &self.upstream, &selected.access_token).await {
                 Ok(usage) if usage.five_hour.is_none() && usage.seven_day.is_none() => {
                     log::warn!("[ai-proxy] usage poll for {id} reported no window; kept the last");
@@ -926,6 +927,7 @@ fn cooldown_until(headers: &HeaderMap, now: i64) -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
 
     fn headers(pairs: &[(&'static str, &str)]) -> HeaderMap {
         let mut map = HeaderMap::new();
@@ -1023,14 +1025,19 @@ mod tests {
 
     #[test]
     fn a_reading_taken_before_the_429_keeps_its_cooldown() {
+        let read_before = Instant::now();
+        let set_at = read_before + Duration::from_micros(1);
         let mut runtime = Runtime {
             cooldown_until_ms: Some(10_000),
-            cooldown_set_ms: 2_000,
+            cooldown_set_at: Some(set_at),
             ..Runtime::default()
         };
-        runtime.clear_cooldown_with_room(3_000, 1_000);
-        assert_eq!(runtime.cooldown_until_ms, Some(10_000));
-        runtime.clear_cooldown_with_room(3_000, 2_500);
+        for read_at in [read_before, set_at] {
+            runtime.clear_cooldown_with_room(3_000, read_at);
+            assert_eq!(runtime.cooldown_until_ms, Some(10_000));
+        }
+        // Less than a millisecond later is still later.
+        runtime.clear_cooldown_with_room(3_000, set_at + Duration::from_micros(1));
         assert_eq!(runtime.cooldown_until_ms, None);
     }
 
