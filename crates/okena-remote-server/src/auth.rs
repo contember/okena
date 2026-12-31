@@ -1009,7 +1009,8 @@ fn normalize_persisted_tokens(tokens: &mut Vec<PersistedToken>) {
             index += 1;
         }
     }
-    tokens.sort_by_key(|token| token.created_at);
+    // Kept in the order they were issued, like in memory: `created_at` misleads
+    // after the clock stepped back.
     evict_over_limit(
         tokens,
         |token| token.local_desktop,
@@ -1899,6 +1900,27 @@ mod tests {
         let inner = store.inner.lock();
         let names: Vec<_> = inner.tokens.iter().map(|t| t.name.clone()).collect();
         assert_eq!(names, [label.clone(), label]);
+    }
+
+    /// The clock stepped back between two refreshes.
+    #[test]
+    fn the_latest_label_survives_a_clock_step_back_and_a_restart() {
+        let store = test_store();
+        let now = SystemTime::now();
+        for (name, age) in [("Mobile · Android 15", 60), ("Mobile · Android 16", 120)] {
+            let token = PersistedToken {
+                name: Some(name.to_string()),
+                pairing_id: Some("phone".to_string()),
+                ..persisted(name, now - Duration::from_secs(age), false)
+            };
+            append_persisted_token(&store.tokens_path, token).unwrap();
+        }
+
+        restart(&store);
+
+        let listed = store.list_tokens();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].name.as_deref(), Some("Mobile · Android 16"));
     }
 
     /// Tokens without a pairing id stay one entry each, whatever their label.
