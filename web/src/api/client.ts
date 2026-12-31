@@ -42,12 +42,17 @@ function osName({ userAgent, maxTouchPoints }: Navigator): string {
   return systems.find(([pattern]) => pattern.test(userAgent))?.[1] ?? "";
 }
 
+/** Names this browser in the device list. */
+function clientHeader(): Record<string, string> {
+  return { "X-Okena-Client": `web; ${osName(navigator)}` };
+}
+
 export async function pair(code: string): Promise<PairResponse> {
   const res = await fetch(`${baseUrl()}/v1/pair`, {
     method: "POST",
     headers: {
       "Content-Type": "application/json",
-      "X-Okena-Client": `web; ${osName(navigator)}`,
+      ...clientHeader(),
     },
     body: JSON.stringify({ code }),
   });
@@ -86,7 +91,7 @@ export async function postAction(action: ActionRequest): Promise<unknown> {
 export async function refresh(): Promise<void> {
   const res = await fetch(`${baseUrl()}/v1/refresh`, {
     method: "POST",
-    headers: authHeaders(),
+    headers: { ...authHeaders(), ...clientHeader() },
   });
   if (!res.ok) throw new Error(`HTTP ${res.status}`);
   const data: PairResponse = await res.json();

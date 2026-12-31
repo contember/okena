@@ -14,8 +14,10 @@
 
 use crate::auth::{self, PersistedToken, TokenInfo};
 use base64::Engine as _;
+use okena_core::client_label::{ClientKind, client_label};
 pub use okena_core::process::is_process_alive;
 use okena_transport::client::{LOCAL_DAEMON_CONNECTION_ID, LocalEndpoint, RemoteConnectionConfig};
+use okena_transport::native_client::native_client_header;
 use okena_workspace::persistence::config_dir;
 use rand::Rng as _;
 use serde::Deserialize;
@@ -271,7 +273,7 @@ impl MintedToken {
 
 /// Mint a local bearer token in an explicit config dir (testable core).
 /// `local_desktop` marks it as the desktop's own connection, which is not
-/// listed among the paired devices.
+/// listed among the paired devices; any other token is the CLI's and labelled so.
 ///
 /// Loads or creates `remote_secret`, generates a random token in the same format
 /// as `AuthStore::try_pair`, and appends its HMAC to `remote_tokens.json`
@@ -302,7 +304,11 @@ pub(crate) fn mint_local_token_in(dir: &Path, local_desktop: bool) -> Result<Min
         created_at,
         last_used_at: None,
         local_desktop,
-        name: None,
+        name: if local_desktop {
+            None
+        } else {
+            client_label(&native_client_header(ClientKind::Cli))
+        },
         pairing_id: (!local_desktop).then(auth::new_pairing_id),
     };
     auth::append_persisted_token(&dir.join("remote_tokens.json"), persisted)
@@ -1787,6 +1793,11 @@ mod tests {
             .encode(auth::compute_hmac(&secret, minted.token.as_bytes()));
         assert_eq!(persisted[0].token_hmac, expected);
         assert_eq!(persisted[0].id, minted.token_id);
+        let name = persisted[0].name.as_deref();
+        assert!(
+            name.is_some_and(|name| name.starts_with("CLI · ")),
+            "{name:?}"
+        );
     }
 
     #[test]

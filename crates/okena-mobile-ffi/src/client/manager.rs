@@ -49,6 +49,8 @@ struct MobileConnection {
     /// A `/v1/refresh` request is in flight, or its new token is not applied
     /// yet; a second one would mint a token nobody keeps.
     token_refresh_running: Arc<AtomicBool>,
+    /// What a refresh tells the server this phone is.
+    client_header: String,
     _event_task: Option<tokio::task::JoinHandle<()>>,
     _token_refresh_task: Option<tokio::task::JoinHandle<()>>,
 }
@@ -71,8 +73,9 @@ impl MobileConnection {
         let config = self.client.read().config().clone();
         let running = self.token_refresh_running.clone();
         let event_tx = self.event_tx.clone();
+        let client_header = self.client_header.clone();
         mgr.runtime.spawn(async move {
-            if !try_refresh_token(&config, &event_tx).await {
+            if !try_refresh_token(&config, &client_header, &event_tx).await {
                 running.store(false, Ordering::Release);
             }
         });
@@ -570,10 +573,10 @@ impl ConnectionManager {
         &self,
         host: &str,
         port: u16,
-        saved_token: Option<String>,
-        token_obtained_at: Option<i64>,
+        saved_token: Option<(String, Option<i64>)>,
         tls: bool,
         pinned_cert_sha256: Option<String>,
+        os: &str,
     ) -> String {
         // Replace any existing connection targeting the same server. We collect
         // matching ids first (read lock), then remove them (which takes its own
@@ -594,13 +597,14 @@ impl ConnectionManager {
             self.remove_connection(&id);
         }
 
+        let (saved_token, token_obtained_at) = saved_token.unzip();
         let config = RemoteConnectionConfig {
             id: uuid::Uuid::new_v4().to_string(),
             name: format!("{}:{}", host, port),
             host: host.to_string(),
             port,
             saved_token,
-            token_obtained_at,
+            token_obtained_at: token_obtained_at.flatten(),
             tls,
             pinned_cert_sha256,
             local_endpoint: None,
@@ -646,6 +650,7 @@ impl ConnectionManager {
             usage_revision: AtomicU32::new(0),
             event_tx,
             token_refresh_running: Arc::new(AtomicBool::new(false)),
+            client_header: client_header(ClientKind::Mobile, os),
             _event_task: None,
             _token_refresh_task: None,
         };
@@ -1471,7 +1476,7 @@ mod tests {
     fn connect_publishes_connecting_before_any_native_event() {
         ConnectionManager::init();
         let mgr = ConnectionManager::get();
-        let conn_id = mgr.add_connection(UNREACHABLE_HOST, 19100, None, None, true, None);
+        let conn_id = mgr.add_connection(UNREACHABLE_HOST, 19100, None, true, None, "Android 16");
         assert!(matches!(
             mgr.get_status(&conn_id),
             ConnectionStatus::Disconnected
@@ -1490,8 +1495,8 @@ mod tests {
     fn usage_is_stored_per_connection_with_a_revision() {
         ConnectionManager::init();
         let mgr = ConnectionManager::get();
-        let first = mgr.add_connection(UNREACHABLE_HOST, 19103, None, None, true, None);
-        let second = mgr.add_connection(UNREACHABLE_HOST, 19104, None, None, true, None);
+        let first = mgr.add_connection(UNREACHABLE_HOST, 19103, None, true, None, "Android 16");
+        let second = mgr.add_connection(UNREACHABLE_HOST, 19104, None, true, None, "Android 16");
         assert_eq!(mgr.get_usage(&first), None);
         assert_eq!(mgr.usage_revision(&first), 0);
 
@@ -1550,7 +1555,7 @@ mod tests {
     fn refresh_snapshot_only_replaces_an_older_streamed_one() {
         ConnectionManager::init();
         let mgr = ConnectionManager::get();
-        let conn_id = mgr.add_connection(UNREACHABLE_HOST, 19105, None, None, true, None);
+        let conn_id = mgr.add_connection(UNREACHABLE_HOST, 19105, None, true, None, "Android 16");
         let store = |usage: ApiUsage| {
             mgr.connections.read()[&conn_id].store_usage_if_newer(usage);
         };
@@ -1577,14 +1582,14 @@ mod tests {
         let pinned = mgr.add_connection(
             UNREACHABLE_HOST,
             19101,
-            Some("token".to_string()),
-            None,
+            Some(("token".to_string(), None)),
             true,
             Some("abc123".to_string()),
+            "Android 16",
         );
         assert_eq!(mgr.get_cert_fingerprint(&pinned).as_deref(), Some("abc123"));
 
-        let unpinned = mgr.add_connection(UNREACHABLE_HOST, 19102, None, None, true, None);
+        let unpinned = mgr.add_connection(UNREACHABLE_HOST, 19102, None, true, None, "Android 16");
         assert_eq!(mgr.get_cert_fingerprint(&unpinned), None);
         assert_eq!(mgr.get_cert_fingerprint("missing"), None);
 
@@ -1699,7 +1704,7 @@ mod tests {
         let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
         let port = listener.local_addr().unwrap().port();
         let server = serve_once(listener, refresh_response());
-        let conn_id = mgr.add_connection("127.0.0.1", port, None, None, false, None);
+        let conn_id = mgr.add_connection("127.0.0.1", port, None, false, None, "Android 16");
 
         mgr.pair(&conn_id, "K7M2-9QFP", "Android 15\n");
 
@@ -1730,10 +1735,10 @@ mod tests {
         let conn_id = mgr.add_connection(
             "127.0.0.1",
             port,
-            Some("old-token".to_string()),
-            Some(fifteen_days_ago),
+            Some(("old-token".to_string(), Some(fifteen_days_ago))),
             false,
             None,
+            "Android 16",
         );
 
         // The connect edge, as the transport reports it.
@@ -1742,6 +1747,10 @@ mod tests {
         let head = server.join().unwrap().to_ascii_lowercase();
         assert!(head.starts_with("post /v1/refresh "), "{head}");
         assert!(head.contains("authorization: bearer old-token"), "{head}");
+        assert!(
+            head.contains("x-okena-client: mobile; android 16\r\n"),
+            "{head}"
+        );
         wait_until("the refreshed token", || {
             mgr.get_token(&conn_id).as_deref() == Some("fresh-token")
         });
@@ -1772,10 +1781,10 @@ mod tests {
         let conn_id = mgr.add_connection(
             "127.0.0.1",
             port,
-            Some("old-token".to_string()),
-            None,
+            Some(("old-token".to_string(), None)),
             false,
             None,
+            "Android 16",
         );
 
         mgr.set_app_in_background(true);
@@ -1819,10 +1828,10 @@ mod tests {
         let conn_id = mgr.add_connection(
             "127.0.0.1",
             port,
-            Some("old-token".to_string()),
-            Some(fifteen_days_ago),
+            Some(("old-token".to_string(), Some(fifteen_days_ago))),
             false,
             None,
+            "Android 16",
         );
 
         report_connected(mgr, &conn_id);
@@ -1858,10 +1867,10 @@ mod tests {
         let conn_id = mgr.add_connection(
             "127.0.0.1",
             port,
-            Some("recent-token".to_string()),
-            Some(unix_now() - 3600),
+            Some(("recent-token".to_string(), Some(unix_now() - 3600))),
             false,
             None,
+            "Android 16",
         );
 
         let running = {

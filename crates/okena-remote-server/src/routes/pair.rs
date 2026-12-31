@@ -1,11 +1,10 @@
 use crate::auth::{PairError, TOKEN_TTL_SECS};
-use crate::routes::{AppState, PeerInfo};
+use crate::routes::{AppState, PeerInfo, sent_client_label};
 use crate::types::{PairRequest, PairResponse};
 use axum::Json;
 use axum::extract::{ConnectInfo, Extension, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::IntoResponse;
-use okena_core::client_label::{CLIENT_HEADER, client_label};
 use std::net::SocketAddr;
 
 pub async fn post_pair(
@@ -14,10 +13,7 @@ pub async fn post_pair(
     headers: HeaderMap,
     Json(req): Json<PairRequest>,
 ) -> impl IntoResponse {
-    let name = headers
-        .get(CLIENT_HEADER)
-        .and_then(|value| value.to_str().ok())
-        .and_then(client_label);
+    let name = sent_client_label(&headers);
     match state.auth_store.try_pair(&req.code, addr.ip(), name) {
         Ok(token) => {
             #[allow(

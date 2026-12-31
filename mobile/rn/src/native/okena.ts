@@ -418,6 +418,9 @@ export interface OkenaNative {
    * `tokenObtainedAt` is the saved token's {@link SavedToken.obtainedAt}. The
    * engine refreshes the token through `/v1/refresh` once it is a few days
    * old, and one of unknown age (`undefined`) right after connecting.
+   *
+   * `os` is the system name and version a refresh reports for the server's
+   * device list, e.g. `Android 15`.
    */
   connect(
     host: string,
@@ -426,6 +429,7 @@ export interface OkenaNative {
     tls: boolean,
     pinnedCertFingerprint: string | undefined,
     tokenObtainedAt: number | undefined,
+    os: string,
   ): ConnId;
 
   /** Current auth token for a connection, if paired. */
@@ -1057,7 +1061,7 @@ export function getOkenaNative(): OkenaNative {
       getCertFingerprint: (connId: ConnId) =>
         pinsReadable ? gen.getCertFingerprint(connId) : undefined,
       // The binding takes and returns the age as an i64 (`bigint`). One built
-      // before token refresh ignores the extra argument.
+      // before token refresh, or before `os`, ignores the extra arguments.
       connect: (
         host: string,
         port: number,
@@ -1065,6 +1069,7 @@ export function getOkenaNative(): OkenaNative {
         tls: boolean,
         pinnedCertFingerprint: string | undefined,
         tokenObtainedAt: number | undefined,
+        os: string,
       ) =>
         gen.connect(
           host,
@@ -1073,6 +1078,7 @@ export function getOkenaNative(): OkenaNative {
           tls,
           pinnedCertFingerprint,
           tokenObtainedAt === undefined ? undefined : BigInt(tokenObtainedAt),
+          os,
         ),
       getSavedToken: (connId: ConnId): SavedToken | undefined => {
         if (typeof gen.getSavedToken !== 'function') {

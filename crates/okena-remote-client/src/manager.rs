@@ -7,6 +7,7 @@ use okena_workspace::state::{ProjectLayoutMode, WindowId};
 use okena_workspace::toast::{Toast, ToastManager};
 
 use okena_core::api::{ActionRequest, ApiSystemStats, ApiWindow, StateResponse};
+use okena_core::client_label::ClientKind;
 use okena_core::soft_close::{
     SOFT_CLOSE_KILL_PREFIX, SOFT_CLOSE_UNDO_PREFIX, decode_action, encode_action,
 };
@@ -16,6 +17,7 @@ use okena_transport::client::{
     ConnectionEvent, ConnectionStatus, LOCAL_DAEMON_CONNECTION_ID, RemoteConnectionConfig,
     is_remote_terminal, make_prefixed_id, strip_prefix,
 };
+use okena_transport::native_client::native_client_header;
 
 use gpui::*;
 use std::collections::{HashMap, HashSet};
@@ -1364,7 +1366,8 @@ impl RemoteConnectionManager {
                 for config in configs {
                     let event_tx = event_tx.clone();
                     runtime.spawn(async move {
-                        let _ = try_refresh_token(&config, &event_tx).await;
+                        let client_header = native_client_header(ClientKind::Desktop);
+                        let _ = try_refresh_token(&config, &client_header, &event_tx).await;
                     });
                 }
             }

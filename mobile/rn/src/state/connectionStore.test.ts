@@ -13,6 +13,7 @@ import {
   type SavedServer,
 } from '../models/savedServer';
 import type { ConnectionStatus } from '../native/okena';
+import { osLabel } from '../native/osLabel';
 import { createMemoryPersistence, type Persistence } from './persistence';
 import {
   configureConnectionStore,
@@ -89,6 +90,7 @@ describe('connectSavedServer', () => {
       true,
       undefined,
       undefined,
+      osLabel(),
     );
   });
 
@@ -109,6 +111,7 @@ describe('connectSavedServer', () => {
       false,
       undefined,
       undefined,
+      osLabel(),
     );
   });
 
@@ -129,6 +132,7 @@ describe('connectSavedServer', () => {
       true,
       undefined,
       undefined,
+      osLabel(),
     );
   });
 
@@ -150,6 +154,7 @@ describe('connectSavedServer', () => {
       true,
       'fp-abc',
       undefined,
+      osLabel(),
     );
   });
 });
@@ -173,6 +178,7 @@ describe('connectSavedServer token age', () => {
       true,
       'fp',
       1_700_000_000,
+      osLabel(),
     );
 
     connectSavedServer({ connect }, createSavedServer(saved));
@@ -183,6 +189,7 @@ describe('connectSavedServer token age', () => {
       true,
       undefined,
       undefined,
+      osLabel(),
     );
   });
 });

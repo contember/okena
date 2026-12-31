@@ -269,6 +269,7 @@ export function connectSavedServer(
     server.tls,
     server.fingerprint,
     trusted ? server.tokenObtainedAt : undefined,
+    osLabel(),
   );
 }
 

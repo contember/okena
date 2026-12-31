@@ -1,5 +1,6 @@
 import { createSavedServer } from '../src/models/savedServer';
 import type { OkenaNative } from '../src/native/okena';
+import { osLabel } from '../src/native/osLabel';
 import { connectSavedServer } from '../src/state/connectionStore';
 
 describe('connectSavedServer', () => {
@@ -22,6 +23,7 @@ describe('connectSavedServer', () => {
       true,
       'sha256:certificate-pin',
       undefined,
+      osLabel(),
     );
   });
 
@@ -42,6 +44,7 @@ describe('connectSavedServer', () => {
       false,
       undefined,
       undefined,
+      osLabel(),
     );
   });
 });
